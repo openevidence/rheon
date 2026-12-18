@@ -14,6 +14,7 @@ from .geometry import (
     nystrom_lift_streaming,
     _project_linear_streaming,
     _read_rows_dense,
+    _canonical_norm_subsample,
 )
 from .topology import weighted_rips_h1
 from .transport import (
@@ -398,8 +399,11 @@ class Rheon:
                     omega_c = w_vel_c if omega_c is None else (omega_c + w_vel_c)
 
             if len(cell_c) > 16384:
-                _rng_st = np.random.default_rng(self.random_state + comp["cid"])
-                _X_st = _read_rows_dense(X, _rng_st.choice(cell_c, size=16384, replace=False), dtype=np.float64)
+                if len(cell_c) == N and gd.get("sub_idx") is not None:
+                    _sub_st = gd["sub_idx"]
+                else:
+                    _sub_st = _canonical_norm_subsample(sub["X_den"], cell_c, max_rows=16384)
+                _X_st = _read_rows_dense(X, _sub_st, dtype=np.float64)
             else:
                 _X_st = _read_rows_dense(X, cell_c, dtype=np.float64)
 

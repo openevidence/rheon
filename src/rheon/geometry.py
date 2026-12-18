@@ -58,16 +58,86 @@ def _read_rows_dense(X, idx_or_slice, dtype=np.float64) -> np.ndarray:
     return arr[u_inv][inv]
 
 
+def _sparse_col_sum_f64(blk, D: int) -> np.ndarray:
+    """Exact float64 sparse column sum across SciPy versions (avoids float32 reduction on scipy <= 1.16)."""
+    if getattr(blk, "format", None) == "csr":
+        return np.bincount(
+            blk.indices,
+            weights=np.asarray(blk.data, dtype=np.float64),
+            minlength=D,
+        ).reshape(1, D)
+    coo = blk.tocoo()
+    return np.bincount(
+        coo.col,
+        weights=np.asarray(coo.data, dtype=np.float64),
+        minlength=D,
+    ).reshape(1, D)
+
+
+def _canonical_norm_subsample(
+    X,
+    row_idx: np.ndarray | None = None,
+    max_rows: int = 16384,
+    mean: np.ndarray | None = None,
+    rank_seed: int | None = None,
+) -> np.ndarray:
+    """
+    Streaming byte-budgeted row-permutation-, orthogonal-rotation-, and scale-invariant
+    deterministic subsample of `max_rows` indices via centered squared-norm ranks.
+    Uses mid-stratum quantiles by default, or a fixed-seed deterministic subset of
+    norm ranks when `rank_seed` is provided (avoiding 1-D lattice bias in TWO-NN).
+    """
+    N_tot = X.shape[0] if row_idx is None else len(row_idx)
+    D = X.shape[1]
+    if N_tot <= max_rows:
+        return np.arange(N_tot, dtype=np.int64) if row_idx is None else np.asarray(row_idx, dtype=np.int64)
+
+    # Cap dense chunk working set at ~128 MB regardless of feature dimension D
+    chunk = max(1024, min(65536, int(16_000_000 // max(D, 1))))
+
+    if mean is None:
+        mean = np.zeros((1, D), dtype=np.float64)
+        for s0 in range(0, N_tot, chunk):
+            s1 = min(N_tot, s0 + chunk)
+            if row_idx is None:
+                blk = X[s0:s1]
+                if sp.issparse(blk):
+                    mean += _sparse_col_sum_f64(blk, D)
+                else:
+                    mean += np.asarray(blk, dtype=np.float64).sum(axis=0, keepdims=True)
+            else:
+                xb = _read_rows_dense(X, row_idx[s0:s1], dtype=np.float64)
+                mean += xb.sum(axis=0, keepdims=True)
+        mean /= float(N_tot)
+
+    norms = np.empty(N_tot, dtype=np.float64)
+    for s0 in range(0, N_tot, chunk):
+        s1 = min(N_tot, s0 + chunk)
+        sel = slice(s0, s1) if row_idx is None else row_idx[s0:s1]
+        xb = _read_rows_dense(X, sel, dtype=np.float64) - mean
+        norms[s0:s1] = np.einsum("ij,ij->i", xb, xb)
+    order_n = np.argsort(norms, kind="mergesort")
+    if rank_seed is None:
+        step_idx = ((np.arange(max_rows, dtype=np.int64) * N_tot) + (N_tot // 2)) // max_rows
+    else:
+        step_idx = np.random.default_rng(rank_seed).choice(N_tot, size=max_rows, replace=False)
+    loc = order_n[step_idx]
+    return loc if row_idx is None else np.asarray(row_idx, dtype=np.int64)[loc]
+
+
 def _canonical_cell_order(X_proj: np.ndarray) -> np.ndarray:
     """
     Deterministic O(N log N) canonical cell ordering that is strictly invariant to BOTH
     cell-row permutations AND ambient orthogonal rotations: sorts by quantized squared norm
-    ||x_i||^2 (exact orthogonal invariant) with skewness-canonical projected coords as tiebreakers.
+    ||x_i||^2 (exact orthogonal invariant) with skewness-canonical projected coords and exact
+    float64 tiebreakers so bin collisions never fall back to raw input row indices.
     """
     X64 = np.asarray(X_proj, dtype=np.float64)
-    r2 = np.sum(X64 * X64, axis=1)
+    r2 = np.einsum("ij,ij->i", X64, X64)
     k_cols = min(X64.shape[1], 3)
-    keys = [np.round(X64[:, j] * 1e4).astype(np.int64) for j in range(k_cols - 1, -1, -1)]
+    keys = [X64[:, j] for j in range(k_cols - 1, -1, -1)]
+    keys.append(r2)
+    keys.extend(np.round(X64[:, j] * 1e4).astype(np.int64) for j in range(k_cols - 1, -1, -1))
     keys.append(np.round(r2 * 1e4).astype(np.int64))
     ord_c = np.lexsort(keys)
     # Apply a fixed deterministic permutation so the canonical order is spatially uncorrelated
@@ -115,28 +185,21 @@ def gavish_donoho_denoise(
     """
     N, D = X.shape
     mean = np.zeros((1, D), dtype=np.float64)
-    chunk = 65536
+    chunk = max(1024, min(65536, int(16_000_000 // max(D, 1))))
     for s0 in range(0, N, chunk):
         s1 = min(N, s0 + chunk)
         blk = X[s0:s1]
         if sp.issparse(blk):
-            mean += np.asarray(blk.sum(axis=0), dtype=np.float64).reshape(1, D)
+            mean += _sparse_col_sum_f64(blk, D)
         else:
             mean += np.asarray(blk, dtype=np.float64).sum(axis=0, keepdims=True)
     mean /= max(N, 1)
 
+    sub_idx_gd = None
     if N > max_rows:
         # Row-permutation-invariant deterministic subsample via cell-norm quantile ordering
-        norms = np.empty(N, dtype=np.float64)
-        for s0 in range(0, N, chunk):
-            s1 = min(N, s0 + chunk)
-            xb = _read_rows_dense(X, slice(s0, s1), dtype=np.float64) - mean
-            norms[s0:s1] = np.sum(xb * xb, axis=1)
-        norms_mean = max(float(np.mean(norms)), 1e-300)
-        order_n = np.argsort(np.round((norms / norms_mean) * 1e4), kind="mergesort")
-        step_idx = np.linspace(0, N - 1, num=max_rows, dtype=np.int64)
-        idx = order_n[step_idx]
-        Xs_raw = _read_rows_dense(X, idx, dtype=np.float64) - mean
+        sub_idx_gd = _canonical_norm_subsample(X, None, max_rows=max_rows, mean=mean)
+        Xs_raw = _read_rows_dense(X, sub_idx_gd, dtype=np.float64) - mean
     else:
         Xs_raw = _read_rows_dense(X, slice(0, N), dtype=np.float64) - mean
 
@@ -284,7 +347,7 @@ def gavish_donoho_denoise(
         return {
             "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
             "s": s, "r_gd": r_nz, "r_mp": 0, "r_subspace": r_nz,
-            "sigma_mp2": 0.0, "tau_gd": float(tau_gd),
+            "sigma_mp2": 0.0, "tau_gd": float(tau_gd), "sub_idx": sub_idx_gd,
         }
 
     y = s[:r_gd] / (np.sqrt(n_big_final) * sigma_mp + 1e-12)
@@ -297,7 +360,7 @@ def gavish_donoho_denoise(
     return {
         "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
         "s": s, "r_gd": r_gd, "r_mp": r_gd, "r_subspace": r_gd,
-        "sigma_mp2": sigma_mp2, "tau_gd": float(tau_gd),
+        "sigma_mp2": sigma_mp2, "tau_gd": float(tau_gd), "sub_idx": sub_idx_gd,
     }
 
 
@@ -1323,8 +1386,7 @@ def build_mesoscopic_substrate(
         # Subsample indices before indexing X_den[cell_c] to avoid O(N_c * r) full component copy
         if len(cell_c) >= 16:
             if len(cell_c) > 16384:
-                rng_tw = np.random.default_rng(seed + cid)
-                sub_c_idx = rng_tw.choice(cell_c, size=16384, replace=False)
+                sub_c_idx = _canonical_norm_subsample(X_den, cell_c, max_rows=16384, rank_seed=seed + cid)
                 d_c = twonn_intrinsic_dim(X_den[sub_c_idx], seed=seed + cid)
             else:
                 d_c = twonn_intrinsic_dim(X_den[cell_c], seed=seed + cid)
@@ -1383,12 +1445,12 @@ def test_component_static_null(
         return {"is_static": True, "reason": "degenerate_size", "delta_bic": -10.0}
 
     if N_c > 16384:
-        rng = np.random.default_rng(seed)
-        X_sub = _read_rows_dense(X_orig_c, rng.choice(N_c, size=16384, replace=False), dtype=np.float64)
+        sub_idx = _canonical_norm_subsample(X_orig_c, None, max_rows=16384)
+        X_sub = _read_rows_dense(X_orig_c, sub_idx, dtype=np.float64)
     else:
         X_sub = _read_rows_dense(X_orig_c, slice(0, N_c), dtype=np.float64)
 
-    gd_c = gavish_donoho_denoise(X_sub, seed=seed, device="cpu")
+    gd_c = gavish_donoho_denoise(X_sub, max_rows=X_sub.shape[0], seed=seed, device="cpu")
     r_gd = gd_c.get("r_subspace", gd_c["r_gd"])
     if r_gd == 0 or gd_c["rms_scale"] <= 0.0:
         return {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
