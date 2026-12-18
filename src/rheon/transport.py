@@ -335,10 +335,21 @@ def calibrate_velocity_prior(
 
     if omega_time is not None:
         mask = (Kc > 1e-4) & (~np.eye(Mc, dtype=bool))
-        a = omega_vel[mask]
-        b = omega_time[mask]
-        denom = float(np.linalg.norm(a) * np.linalg.norm(b)) + 1e-12
-        cos_agree = float(np.dot(a, b) / denom)
+        a = np.asarray(omega_vel[mask], dtype=np.float64)
+        b = np.asarray(omega_time[mask], dtype=np.float64)
+        if a.size == 0 or not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+            return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+        max_a = float(np.max(np.abs(a)))
+        max_b = float(np.max(np.abs(b)))
+        if max_a <= 0.0 or max_b <= 0.0:
+            return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+        a_s = a / max_a
+        b_s = b / max_b
+        norm_a = float(np.linalg.norm(a_s))
+        norm_b = float(np.linalg.norm(b_s))
+        if norm_a <= 0.0 or norm_b <= 0.0:
+            return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+        cos_agree = float(np.clip(np.dot(a_s / norm_a, b_s / norm_b), -1.0, 1.0))
         w = max(0.0, cos_agree) ** 2
         return w * omega_vel, float(w)
 
@@ -348,10 +359,22 @@ def calibrate_velocity_prior(
     if valid_cells.sum() < 2:
         return np.zeros((Mc, Mc), dtype=np.float64), 0.0
     local_ids = np.array([lm_map[int(g)] for g in argmax_lm_cells[valid_cells]], dtype=int)
-    v_sub = vel_den_cells[valid_cells]
-    resid = v_sub - vel_lm[local_ids]
+    v_sub = np.asarray(vel_den_cells[valid_cells], dtype=np.float64)
+    v_lm = np.asarray(vel_lm, dtype=np.float64)
+    if not (np.all(np.isfinite(v_sub)) and np.all(np.isfinite(v_lm))):
+        return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+    max_sub = float(np.max(np.abs(v_sub)))
+    max_lm = float(np.max(np.abs(v_lm)))
+    if max_sub <= 0.0 or max_lm <= 0.0:
+        return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+    v_scale = max(max_sub, max_lm)
+    v_sub_s = v_sub / v_scale
+    v_lm_s = v_lm / v_scale
+    sig_var = float(np.mean(np.sum(v_lm_s ** 2, axis=1)))
+    if sig_var <= 0.0 or not np.isfinite(sig_var):
+        return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+    resid = v_sub_s - v_lm_s[local_ids]
     resid_var = float(np.mean(np.sum(resid ** 2, axis=1)))
-    sig_var = float(np.mean(np.sum(vel_lm ** 2, axis=1)))
-    n_eff = max(1.0, float(len(v_sub)) / max(Mc, 1))
-    w = float(max(0.0, 1.0 - (resid_var / n_eff) / (sig_var + 1e-12)))
+    n_eff = max(1.0, float(len(v_sub_s)) / max(Mc, 1))
+    w = float(max(0.0, 1.0 - (resid_var / n_eff) / sig_var))
     return w * omega_vel, w
