@@ -699,11 +699,8 @@ class Rheon:
         if gd["r_gd"] > 0 and rms > 0.0:
             proj = gd["V_r"] * (gd["shrink"] / rms)[None, :]
             X_den_new = _project_linear_streaming(X_new, gd["mean"], proj, device=self.sub_["device"])
-        elif rms > 0.0:
-            proj = np.eye(self.sub_["D"]) / rms
-            X_den_new = _project_linear_streaming(X_new, gd["mean"], proj, device=self.sub_["device"])
         else:
-            X_den_new = np.zeros((N_new, 1), dtype=np.float64)
+            X_den_new = np.zeros((N_new, self.sub_["Z"].shape[1]), dtype=np.float64)
 
         lifted = nystrom_lift_streaming(
             X_den_new, self.sub_["Z"], self.sub_["eps_a"],

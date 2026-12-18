@@ -1164,12 +1164,9 @@ def build_mesoscopic_substrate(
     X_den = gd["X_den"]
 
     vel_den = None
-    if velocity_prior is not None:
-        rms = max(float(gd["rms_scale"]), 1e-12)
-        if gd["r_gd"] > 0:
-            proj = gd["V_r"] * (gd["shrink"] / rms)[None, :]
-        else:
-            proj = np.eye(D) / rms
+    rms_raw = float(gd["rms_scale"])
+    if velocity_prior is not None and gd["r_gd"] > 0 and rms_raw > 0.0:
+        proj = gd["V_r"] * (gd["shrink"] / rms_raw)[None, :]
         vel_den = _project_linear_streaming(velocity_prior, np.zeros((1, D), dtype=np.float64), proj, device=dev)
 
     if gd["r_gd"] == 0:
