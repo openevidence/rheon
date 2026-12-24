@@ -778,6 +778,10 @@ def solve_tpt_and_pseudotime(
 
         q_plus_seq = [None] * T_c
         q_plus_seq[T_c - 1] = q_eq.copy()
+        if K >= 2:
+            for c_idx, s_c in enumerate(sinks):
+                q_plus_seq[T_c - 1][s_c, :] = 0.0
+                q_plus_seq[T_c - 1][s_c, c_idx] = 1.0
         q_pt_seq = [None] * T_c
         q_pt_seq[T_c - 1] = q_eq_tot.copy()
         for k in range(T_c - 2, -1, -1):
