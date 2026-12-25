@@ -191,19 +191,46 @@ def _partition_components(X, population: Projection, *, device: str = "cpu") -> 
         comp_labels = np.arange(n_sites, dtype=np.int64)
         n_comp = n_sites
     else:
-        idx_all, _ = nearest(p_all.scores, k_sites, device=device, indices_only=True)
+        count_nn = min(k_sites + 1, n_sites - 1)
+        idx_all, d2_all = nearest(p_all.scores, count_nn, device=device)
+        d_sc = p_all.scores.shape[1]
+        max_r2 = float(np.max(squared_norm(p_all.scores))) if d_sc else 0.0
+        err = max(n_sites, d_sc) * EPS * float(np.sqrt(max_r2))
+        zero = (2.0 * err) ** 2
+        d2_all[d2_all <= zero] = 0.0
+        gamma = (d_sc + 2) * EPS / (1.0 - (d_sc + 2) * EPS)
+        tol = 2.0 * 4.0 * max_r2 * gamma
+        if k_sites < count_nn:
+            amb = need_sites[d2_all[need_sites, k_sites] - d2_all[need_sites, k_sites - 1] <= tol]
+        else:
+            amb = np.empty(0, dtype=np.int64)
+        idx_k = idx_all[:, :k_sites]
         if len(need_sites) == n_sites:
             indptr = np.arange(0, n_sites * k_sites + 1, k_sites, dtype=np.int64)
             adj = sparse.csr_matrix(
-                (np.ones(n_sites * k_sites, dtype=np.int8), idx_all.ravel(), indptr),
+                (np.ones(n_sites * k_sites, dtype=np.int8), idx_k.ravel(), indptr),
                 shape=(n_sites, n_sites),
             )
         else:
-            idx_mat = idx_all[need_sites]
+            idx_mat = idx_k[need_sites]
             rows = np.repeat(need_sites, idx_mat.shape[1])
             cols = idx_mat.ravel()
             adj = sparse.csr_matrix(
                 (np.ones(len(rows), dtype=np.int8), (rows, cols)),
+                shape=(n_sites, n_sites),
+            )
+        if len(amb):
+            ii, jj = [], []
+            for row in amb:
+                dist = squared_norm(p_all.scores - p_all.scores[row])
+                dist[dist <= zero] = 0.0
+                dist[row] = np.inf
+                sel = np.flatnonzero(dist <= d2_all[row, k_sites - 1] + tol)
+                ii.append(np.full(len(sel), row, dtype=np.int64))
+                jj.append(sel)
+            cols_amb = np.concatenate(jj)
+            adj = adj + sparse.csr_matrix(
+                (np.ones(len(cols_amb), dtype=np.int8), (np.concatenate(ii), cols_amb)),
                 shape=(n_sites, n_sites),
             )
         n_comp, comp_labels = connected_components(adj, directed=False)
@@ -213,14 +240,14 @@ def _partition_components(X, population: Projection, *, device: str = "cpu") -> 
     site_orig_comp = p_all.inverse_rows(comp_labels)
     cell_comp = site_orig_comp if sim_all is None else site_orig_comp[sim_all]
     # Canonical order-invariant component ordering: largest first, tie-broken by centroid squared norm
+    inv_pop = np.empty(n, dtype=np.int64)
+    inv_pop[population.order] = np.arange(n, dtype=np.int64)
     comps = []
     for cid in range(n_comp):
         idx = np.flatnonzero(cell_comp == cid).astype(np.int64)
         if len(idx) == 0:
             continue
         # Use population.scores centroid norm as a permutation-invariant tie-breaker
-        inv_pop = np.empty(n, dtype=np.int64)
-        inv_pop[population.order] = np.arange(n, dtype=np.int64)
         c_norm = float(np.sum(population.scores[inv_pop[idx]].mean(axis=0) ** 2))
         comps.append((-len(idx), c_norm, idx))
     comps.sort(key=lambda t: (t[0], t[1]))
@@ -1155,12 +1182,42 @@ class Rheon:
         mean = np.zeros((n, table.shape[1]), dtype=np.float64)
         closest = np.zeros(n, dtype=np.int64)
         share = np.ones(n, dtype=np.float64)
+        row_static = self.is_static_[rows]
+        has_static = bool(np.any(row_static))
+        has_active = bool(np.any(~row_static))
+        mixed_ref = has_static and has_active
+        static = np.full(n, has_static, dtype=bool)
+        if mixed_ref:
+            n_ref, d_ref = metric.shape
+            rad_ref = float(np.sqrt(np.max(squared_norm(metric)))) if n_ref and d_ref else 0.0
+            scale_factor = max(n_ref, d_ref) * EPS
+
+            def _resolve_static(q_row, cand_idx):
+                st_cand = row_static[cand_idx]
+                if bool(np.all(st_cand)):
+                    return True
+                if not bool(np.any(st_cand)):
+                    return False
+                d2_c = squared_norm(metric[cand_idx] - q_row)
+                d2_min = float(np.min(d2_c))
+                q_scale = max(rad_ref, float(np.sqrt(float(q_row @ q_row)))) if d_ref else rad_ref
+                err_q = scale_factor * q_scale
+                tol_d2 = 4.0 * err_q * float(np.sqrt(d2_min)) + 4.0 * err_q * err_q
+                st_top = st_cand[d2_c <= d2_min + tol_d2]
+                return int(np.count_nonzero(st_top)) * 2 >= len(st_top)
+
         if not metric.shape[1] or len(rows) <= 1:
             mean[:] = table.mean(axis=0)
+            if mixed_ref:
+                static[:] = int(np.count_nonzero(row_static)) * 2 >= len(row_static)
         elif len(rows) < 4:
+            all_ref = np.arange(len(rows), dtype=np.int64)
             for row, near, mass in interpolation(metric, queries):
                 mean[row], closest[row], share[row] = mass @ table[near], near[int(np.argmax(mass))], float(mass.max())
+                if mixed_ref:
+                    static[row] = _resolve_static(queries[row], all_ref)
         else:
+            all_ref = np.arange(len(rows), dtype=np.int64) if mixed_ref else None
             for sl, index, weight in shares(metric, queries, device=self.device_):
                 size = index.shape[1]
                 clear = np.isfinite(weight[:, 0])
@@ -1171,11 +1228,23 @@ class Rheon:
                 mean[sl] = action(sums, "cpu") @ table
                 best = weight.argmax(axis=1)
                 closest[sl], share[sl] = index[np.arange(len(index)), best], weight[np.arange(len(index)), best]
+                if mixed_ref:
+                    st_blk = row_static[index]
+                    st_out = row_static[closest[sl]].copy()
+                    w_max = share[sl]
+                    w_min = np.min(weight, axis=1)
+                    all_tied = clear & (w_min >= w_max * (1.0 - 1e-9))
+                    mixed_blk = clear & np.any(st_blk, axis=1) & ~np.all(st_blk, axis=1)
+                    for r in np.flatnonzero(mixed_blk | all_tied):
+                        cand = all_ref if all_tied[r] else index[r]
+                        st_out[r] = _resolve_static(queries[sl.start + r], cand)
+                    static[sl] = st_out
                 rest = sl.start + np.flatnonzero(~clear)
                 for row, near, mass in interpolation(metric, queries[rest]):
                     row = rest[row]
                     mean[row], closest[row], share[row] = mass @ table[near], near[int(np.argmax(mass))], float(mass.max())
-        static = self.is_static_[rows[closest]]
+                    if mixed_ref:
+                        static[row] = _resolve_static(queries[row], near)
         with np.errstate(divide="ignore", invalid="ignore"):
             root_distance = mean[:, 1] / mean[:, 0]
             mean[:, 3:] /= mean[:, [2]]
