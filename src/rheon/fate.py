@@ -181,12 +181,14 @@ def _cell_graph_tip_barrier(phi: np.ndarray, graph_csr: sparse.csr_matrix, tips:
     for at, is_tip, u, v in events:
         if is_tip:
             v = root(v)
-            top = leader.setdefault(v, [u])[0]
-            if top != u:
-                if tips[top] == tips[u]:
-                    leader[v].append(u)
-                elif phi[tips[u]] < phi[tips[top]] - tol:
+            if v not in leader:
+                leader[v] = [u]
+            else:
+                top = leader[v][0]
+                if phi[tips[u]] < phi[tips[top]] - tol:
                     barrier[u] = 0.0
+                else:
+                    leader[v].append(u)
             continue
         u, v = root(u), root(v)
         if u == v:
@@ -196,8 +198,10 @@ def _cell_graph_tip_barrier(phi: np.ndarray, graph_csr: sparse.csr_matrix, tips:
                 u, v = v, u
             low, high = tips[leader[v][0]], tips[leader[u][0]]
             if phi[low] < phi[high] - tol:
-                for k in leader[v]:
-                    barrier[k] = min(barrier[k], float(phi[low] - phi[cell[at]]))
+                for k in leader.pop(v):
+                    barrier[k] = min(barrier[k], float(phi[tips[k]] - phi[cell[at]]))
+            else:
+                leader[u].extend(leader.pop(v))
         elif v in leader:
             u, v = v, u
         parent[v] = u
@@ -372,7 +376,7 @@ def fates(
                 np.logical_or.at(
                     has_higher,
                     w_coo.row,
-                    s_means[labels[w_coo.col]] > s_means[labels[w_coo.row]],
+                    s_means[labels[w_coo.col]] > s_means[labels[w_coo.row]] + tol_m,
                 )
             tips = {}
             for k in cand:

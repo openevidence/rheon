@@ -185,7 +185,7 @@ def _scatter(share, squared, tube, dims):
     """
     near = np.flatnonzero(squared <= tube * tube)
     near = near[np.argsort(squared[near], kind="stable")]
-    step = (share[near] * GRID).astype(np.int64)
+    step = (share[near] * GRID).astype(np.int64) % GRID
     vote = np.cumsum(1 / np.bincount(step)[step])
     half = squared[near[np.searchsorted(vote, vote[-1] / 2)]] if len(near) else np.inf
     return float(min(half / max(2 * gammaincinv(dims / 2, 0.5), np.finfo(float).tiny), tube * tube))
