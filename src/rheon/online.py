@@ -673,17 +673,24 @@ class Calibration:
         counts = self.sorted_score.searchsorted(bounds, side="right").astype(np.int64)
         gamma = (d + 3) * EPS
         err_fac = 4.0 * gamma / max(1.0 - gamma, 0.5)
-        x_norm = squared_norm(self.x)
-        q_norm = squared_norm(queries)
+        # Screen in double precision: the margin above assumes it, and the
+        # in-place updates below would round float64 terms into a float32 product.
+        x = np.asarray(self.x, dtype=np.float64)
+        q = np.asarray(queries, dtype=np.float64)
+        x_norm = squared_norm(x)
+        q_norm = squared_norm(q)
+
+        # |q-x|^2 + r2 <= radius + error + err_fac * (|q|^2 + |x|^2), with the
+        # row and column terms moved aside so only the product is a full block.
+        x_side = (1.0 - err_fac) * x_norm - (self.radius + self.error)
+        q_side = (err_fac - 1.0) * q_norm - residual2
 
         for sl in blocks(m, n, item_bytes=16):
-            q_blk = queries[sl]
-            qn_blk = q_norm[sl]
-            r2_blk = residual2[sl]
-            scale = qn_blk[:, None] + x_norm[None, :]
-            est = scale - 2.0 * (q_blk @ self.x.T) + r2_blk[:, None]
-            qi_local, ri_all = np.nonzero(est <= (self.radius + self.error)[None, :] + err_fac * scale)
-            del scale, est
+            est = q[sl] @ x.T
+            est *= -2.0
+            est += x_side
+            qi_local, ri_all = np.divmod(np.flatnonzero(est <= q_side[sl, None]), n)
+            del est
             if not len(qi_local):
                 continue
             qi_global = sl.start + qi_local

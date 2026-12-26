@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 from scipy.spatial.distance import cdist
 
+from rheon import geometry
 from rheon.geometry import project, squared_norm
 from rheon.graph import tract_size
 from rheon.online import (Calibration, interpolation, projected_queries,
@@ -100,3 +101,30 @@ def test_cupy_pvalues_exact_matches_host_on_training_copies_ties_and_high_dim():
     p_hi_host = cal_hi.pvalues(q_hi, r2_hi, device="cpu")
     p_hi_gpu = cal_hi.pvalues(q_hi, r2_hi, device="cuda")
     np.testing.assert_array_equal(p_hi_gpu, p_hi_host)
+
+
+def test_blocked_screen_matches_direct_insertion_with_ties_and_copies(monkeypatch):
+    # Seven query rows per block, so block offsets and a short last block are used.
+    monkeypatch.setattr(geometry, "BLOCK_BYTES", 16 * 400 * 7)
+    rng = np.random.default_rng(11)
+    x = rng.integers(-2, 3, size=(400, 3)).astype(float)
+    q = np.vstack((x[:100], rng.integers(-3, 4, size=(100, 3)).astype(float),
+                   rng.normal(size=(100, 3))))
+    residual2 = np.where(np.arange(len(q)) % 3, 0.0, 0.5)
+    calibration = Calibration.fit(x)
+    tolerance = 8 * np.finfo(float).eps * (x.shape[1] + calibration.k + 2)
+    np.testing.assert_array_equal(
+        calibration.pvalues(q, residual2),
+        calibration._pvalues_exact_block(q, residual2, tolerance))
+
+
+def test_blocked_screen_keeps_double_precision_for_float32_tables():
+    rng = np.random.default_rng(777)
+    x = (rng.normal(size=(2000, 5)) + 1000).astype(np.float32)
+    q = (rng.normal(size=(200, 5)) + 1000).astype(np.float32)
+    residual2 = np.zeros(len(q))
+    calibration = Calibration.fit(x)
+    tolerance = 8 * np.finfo(float).eps * (x.shape[1] + calibration.k + 2)
+    np.testing.assert_array_equal(
+        calibration.pvalues(q, residual2),
+        calibration._pvalues_exact_block(q, residual2, tolerance))
