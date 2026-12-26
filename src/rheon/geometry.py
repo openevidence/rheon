@@ -85,10 +85,20 @@ def _canonical_axes(scores: np.ndarray, axes: np.ndarray, values: np.ndarray,
             axes[:, tied] = axes[:, tied] @ rotation
             scores[:, tied] = scores[:, tied] @ rotation
     if len(values):
-        anchor = np.empty(len(values), dtype=np.intp)
-        for sl in blocks(len(values), len(scores)):
-            anchor[sl] = np.argmax(np.abs(scores[:, sl]), axis=0)
-        sign = np.sign(scores[anchor, np.arange(len(anchor))])
+        def peaks(sl):
+            return np.argmax(np.abs(scores[sl]), axis=0) + sl.start
+
+        panels = list(blocks(len(scores), len(values)))
+        cols = np.arange(len(values))
+        if len(panels) * len(values) <= rows_per_block(1):
+            index = np.stack(_slices(scores, panels, peaks))
+            pick = np.argmax(np.abs(scores[index, cols]), axis=0)
+            anchor = index[pick, cols]
+        else:
+            anchor = np.empty(len(values), dtype=np.intp)
+            for sl in blocks(len(values), len(scores)):
+                anchor[sl] = np.argmax(np.abs(scores[:, sl]), axis=0)
+        sign = np.sign(scores[anchor, cols])
         axes *= sign
         scores *= sign
 
@@ -180,6 +190,20 @@ def _ordered(x, ids):
     return dense(x[ids[perm]])[np.argsort(perm, kind="stable")]
 
 
+def _spectrum(core, n, d):
+    """Resolve singular values on the small triangular core."""
+    from scipy.linalg import svd
+
+    try:
+        u, s, vt = svd(core, full_matrices=False, lapack_driver="gesdd")
+    except np.linalg.LinAlgError:
+        u, s, vt = svd(core, full_matrices=False, lapack_driver="gesvd")
+    variance = s * s / n
+    precision = max(n, d) * EPS * variance[0]
+    keep = variance > precision
+    return u, variance, vt, precision, keep
+
+
 def _reduction(x, center, scale, order):
     """Reduce the longer side by Householder QR without squaring condition.
 
@@ -187,7 +211,6 @@ def _reduction(x, center, scale, order):
     path the measured axes are left singular vectors, so retain the thin
     Q factors and apply their product to the final core eigenframe.
     """
-    from scipy.linalg import svd
 
     n, d = x.shape
     dual = d > n
@@ -226,18 +249,23 @@ def _reduction(x, center, scale, order):
         return lift(right, values[length:], split)
 
     try:
-        core, tree = factor(0, max(n, d))
+        # Independent Householder panels. Budget a slab for the source,
+        # its extended-precision copy and QR work. A tree bounds memory
+        # when all triangular factors together do not fit in one slab.
+        unit = 2 * np.dtype(float).itemsize + np.dtype(np.longdouble).itemsize
+        slab = max(width, rows_per_block(width, item_bytes=unit))
+        pieces = (n + slab - 1) // slab
+        if dual or pieces == 1 or pieces * width > slab:
+            core, tree = factor(0, max(n, d))
+        else:
+            panels = (slice(i, min(i + slab, n)) for i in range(0, n, slab))
+            parts = _slices(x, panels, lambda sl: np.linalg.qr(panel(sl), mode="r"))
+            core = np.linalg.qr(np.vstack(parts), mode="r")
     finally:
         # A recursive closure references itself. Otherwise factor keeps
         # panel and the entire input alive until cyclic collection.
         del factor
-    try:
-        u, s, vt = svd(core, full_matrices=False, lapack_driver="gesdd")
-    except np.linalg.LinAlgError:
-        u, s, vt = svd(core, full_matrices=False, lapack_driver="gesvd")
-    variance = s * s / n
-    precision = max(n, d) * EPS * variance[0]
-    keep = variance > precision
+    u, variance, vt, precision, keep = _spectrum(core, n, d)
     try:
         if dual:
             axes = np.empty((d, keep.sum()))
@@ -317,16 +345,26 @@ def project(x, *, visits=None) -> Projection:
                           np.empty((n, 0)), order, 0.0)
     values, axes, precision = _reduction(x, center, scale, order)
     scores = np.empty((n, len(values)))
-    destination = np.empty_like(order)
-    destination[order] = np.arange(n)
 
-    def score(sl):
-        raw = _scaled(dense(x[sl]), center, scale)
-        scores[destination[sl]] = raw @ axes
+    def quotient(sl, record=True):
+        # Materialize the high part only once, for both the row scores
+        # and the unrounded Rayleigh quotients. An isolated axis changes
+        # at most its sign under registration, leaving its square intact.
+        raw = _ordered(x, order[sl]).astype(np.longdouble)
+        raw -= center
+        raw /= scale
+        hi = raw.astype(float)
+        raw -= hi
+        lo = raw.astype(float)
+        del raw
+        high = np.matmul(hi, axes, out=scores[sl] if record else None)
+        z = high.astype(np.longdouble)
+        z += lo @ axes
+        z *= z
+        return z.sum(axis=0)
 
-    for sl in blocks(n, d):
-        score(sl)
-    del destination
+    panels = list(blocks(n, d, item_bytes=2 * unit))
+    sums = _slices(x, panels, quotient)
     # Enforce bit-for-bit identical scores for bit-for-bit identical rows regardless of BLAS SIMD blocking.
     if n > 1 and len(values):
         ord_rad = radii[order]
@@ -345,24 +383,12 @@ def project(x, *, visits=None) -> Projection:
                     scores[lo + members] = rep_row @ axes
     _canonical_axes(scores, axes, values, precision, None if visits is None else visits[order])
 
-    # Re-evaluate the Rayleigh quotients only after the axes satisfy
-    # the measured symmetries. Form the small excess before rounding.
-    def quotient(sl):
-        raw = _ordered(x, order[sl]).astype(np.longdouble)
-        raw -= center
-        raw /= scale
-        hi = raw.astype(np.float64)
-        raw -= hi
-        lo = raw.astype(np.float64)
-        del raw
-        z = (hi @ axes).astype(np.longdouble)
-        z += (lo @ axes).astype(np.longdouble)
-        z *= z
-        return z.sum(axis=0)
-
+    # Recompute the quotients after a rotation within a multiple
+    # eigenspace. Retain the exactly pooled public scores above.
+    if np.any(np.diff(values) == 0):
+        sums = _slices(x, panels, lambda sl: quotient(sl, record=False))
     numerator = np.zeros(len(values), dtype=np.longdouble)
-    for sl in blocks(n, d, item_bytes=unit):
-        part = quotient(sl)
+    for part in sums:
         numerator += part
     denominator = np.sum(axes.astype(np.longdouble) * axes, axis=0)
     refined = numerator / (denominator * n)

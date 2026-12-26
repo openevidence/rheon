@@ -99,14 +99,21 @@ def _ambiguity(scores, values, noise):
     """
     n, d = scores.shape
     variance = np.minimum(values, noise)
-    floor = 2.0 * float(variance @ variance)
-    if n <= d or not floor:
+    if not variance.any():
         return 0.0
+    # Having fitted the mean, covariance spectrum and affine radius,
+    # n-1-d residual directions remain. Conditional on that spectrum,
+    # fourth and sixth moments of an orthogonal frame give the exact
+    # finite-sample trace floor below. When n-1-d <= 0, n centered
+    # points always lie on a sphere (zero residual degrees of freedom
+    # to refute sphericity), so deficit is 1.0.
+    spread = variance @ variance - variance.sum()**2 / (n + 1)
+    floor = 2 * n * (n - 1 - d) / (n + 3) * spread
     energy = squared_norm(scores)
     energy -= energy.mean()
     center = (energy @ scores) / (2 * n * values)
     energy -= scores @ (2 * center)
-    deficit = max(0.0, 1.0 - (energy @ energy) / (n - d) / floor)**2
+    deficit = max(0.0, 1.0 - float(energy @ energy) / floor)**2 if floor > 0 else 1.0
     return float(deficit / (1.0 + (variance @ (center * center)) / (values.sum() * variance.sum())))
 
 
@@ -527,6 +534,44 @@ def _packet_keys(x, visits):
     return _refine(counts, distance, radius)[0]
 
 
+def _separate(v, power, tau):
+    return all(np.count_nonzero(_packet_weights(v, power, tau, j)) == 1 for j in range(len(v)))
+
+
+def _diagonal_chart(projection, visits, scale, gamma, power, tau):
+    """If every packet is one axis, registration fixes signs only.
+
+    Both extremes of a column determine whether the tie mechanism
+    matters. Resolve an ambiguous sign with precisely the same radial
+    class and registered order as on overlapping packets.
+    """
+    from .frame import registered_order
+
+    n, d = projection.scores.shape
+    v = projection.values
+    if not d or not _separate(v, power, tau):
+        return None
+    scores = projection.scores / scale
+    positive, negative = scores.max(0), -scores.min(0)
+    peak = np.maximum(positive, negative)
+    radius = gamma * np.sqrt(n) * (1 + np.sqrt(n)) * scale[0] / scale
+    sign = np.where(positive >= negative, 1.0, -1.0)
+    competing = np.minimum(positive, negative) * (1 + 2 * radius / peak) >= peak
+    keys = None
+    for j in np.flatnonzero(competing):
+        if keys is None:
+            keys = _packet_keys(projection.scores, visits)
+        length = np.abs(scores[:, j])
+        rows = np.flatnonzero(length * (1 + 2 * radius[j] / peak[j]) >= peak[j])
+        first = rows[keys[rows] == keys[rows].min()]
+        if len(first) > 1:
+            order, _ = registered_order(projection.scores, visits, np.zeros(d, dtype=int))
+            keys[order] = np.arange(n)
+        sign[j] = np.sign(float(scores[rows[keys[rows].argmin()], j]))
+    scores *= scale * sign
+    return replace(projection, scores=scores)
+
+
 def _chart(projection, visits, *, residual=False):
     """Resolve frequency packets by one-observation angular uncertainty."""
     from .frame import registered_order
@@ -534,12 +579,15 @@ def _chart(projection, visits, *, residual=False):
     x, v = projection.scores, projection.values
     n, d = x.shape
     s = np.sqrt(v)
-    scores = x / s
     ray = np.empty((d, d))
     keys = None
     unit = max(n, d, len(projection.center)) * EPS
     gamma = unit / (1 - unit)
     power, tau = _frequencies(projection, residual)
+    simple = _diagonal_chart(projection, visits, s, gamma, power, tau)
+    if simple is not None:
+        return simple
+    scores = x / s
     for j, (weight, upper) in enumerate(_packet_bounds(scores, v, power, tau)):
         basis = ray[:j]
         radius = gamma * np.sqrt(n) * (1 + np.sqrt(n)) * s[0] / s[j]

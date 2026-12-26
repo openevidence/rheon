@@ -168,7 +168,21 @@ def _leading_sv_safe(op: LinearOperator, v_hint: np.ndarray, frob_sq: float) -> 
     except ArpackNoConvergence as exc:
         lam = float(np.max(exc.eigenvalues)) if len(exc.eigenvalues) > 0 else 0.0
     except ArpackError:
-        return 0.0
+        # Deterministic power-iteration fallback on unexpected ARPACK error (never silently 0.0)
+        vec = v0.copy()
+        lam = 0.0
+        for _ in range(128):
+            nxt = np.asarray(op.matvec(vec), dtype=np.float64)
+            nrm = float(np.linalg.norm(nxt))
+            if not np.isfinite(nrm) or nrm <= 0.0:
+                lam = 0.0
+                break
+            lam_new = float(np.dot(vec, nxt))
+            vec = nxt / nrm
+            if abs(lam_new - lam) <= 1e-9 * max(abs(lam_new), 1.0):
+                lam = lam_new
+                break
+            lam = lam_new
     return float(np.sqrt(max(lam, 0.0)))
 
 
@@ -239,7 +253,7 @@ class _PoissonResidualOp:
             self.frob_sq_nz = float(np.sum(s_data * s_data - 2.0 * s_data * m_nz))
             csr.data = s_data
             self.S_csr = csr
-            self.S_csc = csr.tocsc()
+            self._S_csc = None
             self.is_sparse = True
         else:
             # Dense counts: still evaluate exact S via streaming blocks without allocating n x n!
@@ -261,6 +275,8 @@ class _PoissonResidualOp:
             )
         )
         self.frob_sq = max(self.frob_sq_nz + frob_M, 0.0)
+        self._gram = None
+        self._kern = None
 
     def m_matmat(self, V: np.ndarray) -> np.ndarray:
         """Exact M @ V for 1D or 2D V (shape (g,) or (g, k)) in O((n + g) * k)."""
@@ -312,9 +328,15 @@ class _PoissonResidualOp:
             out[i0:i1] = s_b @ V2
         return out[:, 0] if is_1d else out
 
+    @property
+    def S_csc(self):
+        if self._S_csc is None:
+            self._S_csc = self.S_csr.tocsc()
+        return self._S_csc
+
     def s_rmatmat(self, U: np.ndarray) -> np.ndarray:
         if self.is_sparse:
-            return np.asarray(self.S_csc.T @ U, dtype=np.float64)
+            return np.asarray(self.S_csr.T @ U, dtype=np.float64)
         is_1d = U.ndim == 1
         U2 = U[:, None] if is_1d else np.asarray(U, dtype=np.float64)
         out = np.zeros((self.g, U2.shape[1]), dtype=np.float64)
@@ -347,28 +369,41 @@ class _PoissonResidualOp:
 
     def leading_sv(self) -> float:
         """Exact leading singular value sigma_1(R), strictly row- and column-permutation invariant."""
-        if self.n <= 512 and self.n <= self.g:
-            K = np.zeros((self.n, self.n), dtype=np.float64)
-            c_blk = max(1, (32 * 1024 * 1024) // max(self.n * 8, 1))
-            for j0 in range(0, self.g, c_blk):
-                j1 = min(self.g, j0 + c_blk)
-                mu_b = np.outer(self.L_scaled, self.gsum[j0:j1])
-                cb = self.S_csc[:, j0:j1].toarray() if self.is_sparse else (
-                    self.S_dense[:, j0:j1] / np.sqrt(np.maximum(mu_b, 1.0))
-                )
-                rb = cb - np.minimum(mu_b, np.sqrt(mu_b))
-                K += rb @ rb.T
-            K = 0.5 * (K + K.T)
-            return float(np.sqrt(max(float(eigh(K, eigvals_only=True)[-1]), 0.0)))
-
-        if self.g <= 512:
-            G = self._gram_cols(0, self.g)
-            G = 0.5 * (G + G.T)
-            return float(np.sqrt(max(float(eigh(G, eigvals_only=True)[-1]), 0.0)))
-
         if self.frob_sq <= 0.0:
             return 0.0
-        # Large n and g: exact matrix-free symmetric Lanczos with kernel-guarded starting vector
+        if self.n <= 2048 and self.n <= self.g:
+            c_blk = max(1, (32 * 1024 * 1024) // max(self.n * 8, 1))
+            if self.is_sparse and c_blk >= self.g:
+                mu_b = np.outer(self.L_scaled, self.gsum)
+                rb = self.S_csr.toarray() - np.minimum(mu_b, np.sqrt(mu_b))
+                K = rb @ rb.T
+            else:
+                K = np.zeros((self.n, self.n), dtype=np.float64)
+                for j0 in range(0, self.g, c_blk):
+                    j1 = min(self.g, j0 + c_blk)
+                    mu_b = np.outer(self.L_scaled, self.gsum[j0:j1])
+                    cb = self.S_csc[:, j0:j1].toarray() if self.is_sparse else (
+                        self.S_dense[:, j0:j1] / np.sqrt(np.maximum(mu_b, 1.0))
+                    )
+                    rb = cb - np.minimum(mu_b, np.sqrt(mu_b))
+                    K += rb @ rb.T
+            K = 0.5 * (K + K.T)
+            self._kern = K
+            if self.n <= 256:
+                ev_top = eigh(K, eigvals_only=True, subset_by_index=[self.n - 1, self.n - 1])[0]
+                return float(np.sqrt(max(float(ev_top), 0.0)))
+            return _leading_sv_safe(LinearOperator(K.shape, matvec=K.__matmul__, dtype=np.float64), np.sqrt(self.L) + 1.0, self.frob_sq)
+
+        if self.g <= 2048:
+            G = self._gram_cols(0, self.g)
+            G = 0.5 * (G + G.T)
+            self._gram = G
+            if self.g <= 256:
+                ev_top = eigh(G, eigvals_only=True, subset_by_index=[self.g - 1, self.g - 1])[0]
+                return float(np.sqrt(max(float(ev_top), 0.0)))
+            return _leading_sv_safe(LinearOperator(G.shape, matvec=G.__matmul__, dtype=np.float64), np.sqrt(self.gsum) + 1.0, self.frob_sq)
+
+        # Large n and g (> 2048 each): exact matrix-free symmetric Lanczos with kernel-guarded starting vector
         if self.g <= self.n:
             op = LinearOperator((self.g, self.g), matvec=lambda v: self.rmatmat(self.matmat(v)), dtype=np.float64)
             v_hint = np.sqrt(self.gsum) + 1.0
@@ -379,12 +414,16 @@ class _PoissonResidualOp:
 
     def _gram_cols(self, j0: int, j1: int) -> np.ndarray:
         """Exact (R^T R)[:, j0:j1] (shape g x (j1 - j0)) in bounded RAM."""
+        use_dense_blk = not self.is_sparse
         if self.is_sparse:
-            # S^T S_blk (exact sparse-sparse) + M^T M_blk (closed-form O(g*b)) - M^T S_blk - S^T M_blk
+            dens = float(self.S_csr.nnz) / max(float(self.n) * float(self.g), 1.0)
+            if dens > 0.02 or (self.g <= 2048 and self.n <= 8192):
+                use_dense_blk = True
+        if not use_dense_blk:
+            # Ultra-sparse counts (density <= 2%): exact sparse-sparse S^T S + closed-form M^T M
             s_blk = self.S_csc[:, j0:j1]
             g_blk = (self.S_csc.T @ s_blk).toarray()
             g_blk += self.mtm_cols(j0, j1)
-            # Stream M^T S_blk and S^T M_blk cleanly in small sub-blocks <= 32 MiB
             sub_b = max(1, min(j1 - j0, (32 * 1024 * 1024) // max(self.n * 8, 1)))
             for k0 in range(0, j1 - j0, sub_b):
                 k1 = min(j1 - j0, k0 + sub_b)
@@ -396,18 +435,36 @@ class _PoissonResidualOp:
                 g_blk[:, k0:k1] -= self.s_rmatmat(m_sub)
                 del mu_sub, m_sub
             return g_blk
-        # Dense counts: stream rows in <= 32 MiB blocks
+        # Dense or moderately dense sparse counts: stream rows in <= 32 MiB blocks via BLAS DGEMM
         g_blk = np.zeros((self.g, j1 - j0), dtype=np.float64)
         r_blk = max(1, (32 * 1024 * 1024) // max(self.g * 8, 1))
         for i0 in range(0, self.n, r_blk):
             i1 = min(self.n, i0 + r_blk)
             mu_all = np.outer(self.L_scaled[i0:i1], self.gsum)
-            r_all = (self.S_dense[i0:i1] - mu_all) / np.sqrt(np.maximum(mu_all, 1.0))
-            g_blk += r_all.T @ r_all[:, j0:j1]
+            if self.is_sparse:
+                r_all = self.S_csr[i0:i1].toarray() - np.minimum(mu_all, np.sqrt(mu_all))
+            else:
+                r_all = (self.S_dense[i0:i1] - mu_all) / np.sqrt(np.maximum(mu_all, 1.0))
+            if j0 == 0 and j1 == self.g:
+                g_blk += r_all.T @ r_all
+            else:
+                g_blk += r_all.T @ r_all[:, j0:j1]
         return g_blk
 
-    def trace_sq_residualized(self, RT_Qb: np.ndarray) -> float:
+    def trace_sq_residualized(self, RT_Qb: np.ndarray, q_b: np.ndarray | None = None) -> float:
         """Exact ||(I - Q_b Q_b^T) R R^T (I - Q_b Q_b^T)||_F^2 = ||R^T R - (R^T Q_b)(R^T Q_b)^T||_F^2."""
+        if self._gram is not None:
+            g_blk = self._gram - RT_Qb @ RT_Qb.T
+            return float(np.vdot(g_blk, g_blk))
+        if self._kern is not None and q_b is not None:
+            K_q = self._kern @ q_b
+            qKq = q_b.T @ K_q
+            k_f2 = float(np.vdot(self._kern, self._kern))
+            val = k_f2 - 2.0 * float(np.vdot(K_q, K_q)) + float(np.vdot(qKq, qKq))
+            if val >= 1e-6 * k_f2:
+                return val
+            K_res = self._kern - K_q @ q_b.T - q_b @ K_q.T + q_b @ (qKq @ q_b.T)
+            return float(np.vdot(K_res, K_res))
         total = 0.0
         col_b = max(1, min(self.g, (64 * 1024 * 1024) // max(self.g * 8, 1)))
         for j0 in range(0, self.g, col_b):
@@ -429,7 +486,7 @@ class _BinaryResidualOp:
         self.eta_cap = -float(np.log(np.finfo(np.float64).eps))
         self.is_sparse = sp.issparse(Cs)
         self.Cs_csr = Cs.tocsr() if self.is_sparse else np.asarray(Cs, dtype=np.float64)
-        self.Cs_csc = self.Cs_csr.tocsc() if self.is_sparse else None
+        self._Cs_csc = None
 
         # Choose tile size <= 32 MiB
         self.r_blk = max(1, min(self.n, (32 * 1024 * 1024) // max(self.g * 8, 1)))
@@ -452,6 +509,8 @@ class _BinaryResidualOp:
         self.col_vsum = np.zeros(self.g, dtype=np.float64)
         self.p_col_mean = np.zeros(self.g, dtype=np.float64)
         self.frob_sq = 0.0
+        self._gram = None
+        self._kern = None
         if self.inv_sd > 0.0:
             for i0 in range(0, self.n, self.r_blk):
                 i1 = min(self.n, i0 + self.r_blk)
@@ -468,6 +527,12 @@ class _BinaryResidualOp:
                     self.frob_sq += float(np.sum(rb * rb))
             self.p_col_mean /= float(self.n)
         self.col_vmax = float(np.max(self.col_vsum)) if self.g > 0 else 0.0
+
+    @property
+    def Cs_csc(self):
+        if self._Cs_csc is None and self.is_sparse:
+            self._Cs_csc = self.Cs_csr.tocsc()
+        return self._Cs_csc
 
     def matmat(self, V: np.ndarray) -> np.ndarray:
         is_1d = V.ndim == 1
@@ -500,6 +565,38 @@ class _BinaryResidualOp:
     def leading_sv(self) -> float:
         if self.frob_sq <= 0.0:
             return 0.0
+        if self.n <= 2048 and self.n <= self.g:
+            K = np.zeros((self.n, self.n), dtype=np.float64)
+            c_blk = max(1, (32 * 1024 * 1024) // max(self.n * 8, 1))
+            for j0 in range(0, self.g, c_blk):
+                j1 = min(self.g, j0 + c_blk)
+                eta = np.minimum(np.outer(self.alpha, self.beta[j0:j1]), self.eta_cap)
+                pb = -np.expm1(-eta)
+                cb = self.Cs_csc[:, j0:j1].toarray().astype(np.float64, copy=False) if self.is_sparse else self.Cs_csr[:, j0:j1]
+                rb = (cb - pb) * self.inv_sd
+                K += rb @ rb.T
+            K = 0.5 * (K + K.T)
+            self._kern = K
+            if self.n <= 256:
+                ev_top = eigh(K, eigvals_only=True, subset_by_index=[self.n - 1, self.n - 1])[0]
+                return float(np.sqrt(max(float(ev_top), 0.0)))
+            return _leading_sv_safe(LinearOperator(K.shape, matvec=K.__matmul__, dtype=np.float64), np.sqrt(self.alpha) + 1.0, self.frob_sq)
+        if self.g <= 2048:
+            G = np.zeros((self.g, self.g), dtype=np.float64)
+            r_blk = max(1, (32 * 1024 * 1024) // max(self.g * 8, 1))
+            for i0 in range(0, self.n, r_blk):
+                i1 = min(self.n, i0 + r_blk)
+                eta = np.minimum(np.outer(self.alpha[i0:i1], self.beta), self.eta_cap)
+                pb = -np.expm1(-eta)
+                cb = self.Cs_csr[i0:i1].toarray().astype(np.float64, copy=False) if self.is_sparse else self.Cs_csr[i0:i1]
+                rb = (cb - pb) * self.inv_sd
+                G += rb.T @ rb
+            G = 0.5 * (G + G.T)
+            self._gram = G
+            if self.g <= 256:
+                ev_top = eigh(G, eigvals_only=True, subset_by_index=[self.g - 1, self.g - 1])[0]
+                return float(np.sqrt(max(float(ev_top), 0.0)))
+            return _leading_sv_safe(LinearOperator(G.shape, matvec=G.__matmul__, dtype=np.float64), np.sqrt(self.beta) + 1.0, self.frob_sq)
         if self.g <= self.n:
             op = LinearOperator((self.g, self.g), matvec=lambda v: self.rmatmat(self.matmat(v)), dtype=np.float64)
             v_hint = np.sqrt(self.beta) + 1.0
@@ -600,7 +697,19 @@ class _BinaryResidualOp:
         V_k = evecs[:, keep]
         return pc_mat(V_k) / np.sqrt(evals[keep])[None, :]
 
-    def trace_sq_residualized(self, RT_Qb: np.ndarray) -> float:
+    def trace_sq_residualized(self, RT_Qb: np.ndarray, q_b: np.ndarray | None = None) -> float:
+        if self._gram is not None:
+            g_blk = self._gram - RT_Qb @ RT_Qb.T
+            return float(np.vdot(g_blk, g_blk))
+        if self._kern is not None and q_b is not None:
+            K_q = self._kern @ q_b
+            qKq = q_b.T @ K_q
+            k_f2 = float(np.vdot(self._kern, self._kern))
+            val = k_f2 - 2.0 * float(np.vdot(K_q, K_q)) + float(np.vdot(qKq, qKq))
+            if val >= 1e-6 * k_f2:
+                return val
+            K_res = self._kern - K_q @ q_b.T - q_b @ K_q.T + q_b @ (qKq @ q_b.T)
+            return float(np.vdot(K_res, K_res))
         total = 0.0
         col_b = max(1, min(self.g, (64 * 1024 * 1024) // max(self.g * 8, 1)))
         for j0 in range(0, self.g, col_b):
@@ -627,12 +736,57 @@ class _BinaryResidualOp:
         return total
 
 
+def _primitive_rows(sites, counts):
+    """Integer frequencies of (measurement, mark) up to a common factor.
+
+    A record copied k times supplies k visits, not k independent
+    measurements. If the site frequencies have no common divisor,
+    neither can the finer frequencies of the marked sites. Otherwise
+    compare the marks exactly, keeping just one site in memory.
+    """
+    if sites is None:
+        return None
+    size = np.bincount(sites)
+    factor = np.gcd.reduce(size)
+    if factor == 1:
+        return None
+    is_sparse = sp.issparse(counts)
+    if is_sparse:
+        counts = counts.tocsr(copy=True)
+        counts.sum_duplicates()
+        counts.eliminate_zeros()
+        counts.sort_indices()
+    rows = np.argsort(sites, kind="stable")
+    first, multiplicity = [], []
+    pos = 0
+    for total in size:
+        frequencies = {}
+        for i in rows[pos:pos + total]:
+            if is_sparse:
+                a, b = counts.indptr[i:i + 2]
+                key = counts.indices[a:b].tobytes(), counts.data[a:b].tobytes()
+            else:
+                key = counts[i].tobytes()
+            if key not in frequencies:
+                frequencies[key] = len(first)
+                first.append(i)
+                multiplicity.append(0)
+            multiplicity[frequencies[key]] += 1
+        pos += total
+        for j in frequencies.values():
+            factor = np.gcd(factor, multiplicity[j])
+        if factor == 1:
+            return None
+    return np.repeat(first, np.asarray(multiplicity) // factor)
+
+
 def _is_poisson_compositional_null(
     X_sub: np.ndarray,
     counts,
     counts_idx: np.ndarray | None = None,
     seed: int = 0,
     device: str = "cpu",
+    sites: np.ndarray | None = None,
 ) -> dict:
     """
     Exact all-row test of whether an embedding ``X_sub`` is an unstabilized-normalization depth
@@ -687,6 +841,9 @@ def _is_poisson_compositional_null(
         else:
             return {"is_null": False, "count_mode": res_c.mode}
 
+    rows = _primitive_rows(sites, Cs)
+    if rows is not None:
+        Cs, Xs = Cs[rows], Xs[rows]
     is_sp = sp.issparse(Cs)
     if is_sp:
         Cs.sum_duplicates()
@@ -798,7 +955,7 @@ def _is_poisson_compositional_null(
 
     RT_Qb = op.rmatmat(q_b)
     tr_r = max(op.frob_sq - float(np.sum(RT_Qb * RT_Qb)), 0.0)
-    sum_sq_kr = op.trace_sq_residualized(RT_Qb)
+    sum_sq_kr = op.trace_sq_residualized(RT_Qb, q_b=q_b)
     vr = max(sum_sq_kr - (tr_r * tr_r) / m_dof, 0.0)
     if vx <= 1e-30 or vr <= 1e-30:
         return {"is_null": False, "poisson_mp_ratio": mp_ratio}
@@ -811,10 +968,50 @@ def _is_poisson_compositional_null(
     if z_rv <= float(norm.isf(0.001)):
         return {"is_null": False, "poisson_mp_ratio": mp_ratio, "counts_coupling_z": z_rv}
 
-    if is_binary:
-        Xr = Xr / np.sqrt(np.maximum(row_vsum, 1e-12))[:, None]
     from .geometry import Projection, project
     from .support import certify
+
+    # Canonical feature-space Johnstone-Wachter CCA deflation for binary count nulls:
+    # identifies embedding directions whose squared canonical correlation with the
+    # certified null count span C_r = (I - Q_b Q_b^T) Cs exceeds the exact Jacobi
+    # Tracy-Widom 99.9% bulk edge. If all directions are count-coupled, Xr is null;
+    # if a strict subset is count-coupled, deflate only those <= d canonical directions
+    # and certify the count-orthogonal complement directly without row_vsum distortion.
+    if is_binary and m_dof > float(op.g) + 2.0:
+        U_x, s_x, _ = np.linalg.svd(Xr, full_matrices=False)
+        s_max = float(s_x[0]) if len(s_x) else 0.0
+        keep_x = s_x > (1e-10 * max(s_max, 1e-30))
+        r_x = int(np.count_nonzero(keep_x))
+        if r_x > 0 and m_dof > float(op.g + r_x) + 1.0:
+            Q_x = U_x[:, keep_x]
+            Q_x = Q_x - q_b @ (q_b.T @ Q_x)
+            Q_x, _ = np.linalg.qr(Q_x, mode="reduced")
+            C_mat = Cs.tocsr() if is_sp else np.asarray(Cs, dtype=np.float64)
+            P_Qx, rank_c = _project_cr_subspace(C_mat, q_b, Q_x, is_sp)
+            if rank_c > 0:
+                c2_hi = _wachter_cca_edge(m_dof, rank_c, r_x)
+                if c2_hi < 1.0:
+                    M_cca = Q_x.T @ P_Qx
+                    M_cca = 0.5 * (M_cca + M_cca.T)
+                    c2, V_cca = eigh(M_cca)
+                    null_dirs = c2 > c2_hi
+                    if bool(np.all(null_dirs)):
+                        return {"is_null": True, "poisson_mp_ratio": mp_ratio, "counts_coupling_z": z_rv}
+                    if bool(np.any(null_dirs)):
+                        Q_null = Q_x @ V_cca[:, null_dirs]
+                        Xr_indep = Xr - Q_null @ (Q_null.T @ Xr)
+                        tr_indep = float(np.sum(Xr_indep * Xr_indep))
+                        if tr_indep <= 1e-10 * max(tr_x, 1e-30):
+                            return {"is_null": True, "poisson_mp_ratio": mp_ratio, "counts_coupling_z": z_rv}
+                        sup_indep = certify(project(Xr_indep), device=device)
+                        return {
+                            "is_null": bool(not sup_indep.active),
+                            "poisson_mp_ratio": mp_ratio,
+                            "counts_coupling_z": z_rv,
+                        }
+
+    if is_binary:
+        Xr = Xr / np.sqrt(np.maximum(row_vsum, 1e-12))[:, None]
     pr = project(Xr)
     tw_noise = _mp_tw_bulk_noise(pr.values, int(round(m_dof)), int(Xr.shape[1]))
     pr_exc = Projection(
@@ -834,6 +1031,129 @@ def _is_poisson_compositional_null(
         "poisson_mp_ratio": mp_ratio,
         "counts_coupling_z": z_rv,
     }
+
+
+
+def _wachter_cca_edge(m_dof: float, rank_c: int, r_x: int) -> float:
+    """Exact Johnstone (2008) Jacobi / Wachter 99.9% upper bulk edge for canonical correlations.
+
+    Between independent subspaces of dimensions rank_c and r_x inside R^{m_dof},
+    squared canonical correlations follow the Jacobi ensemble with Wachter upper
+    edge sin^2((gamma + phi) / 2) and Tracy-Widom F_1 logit scale sigma_W.
+    Returns 1.0 when rank_c + r_x >= m_dof (subspaces necessarily intersect).
+    """
+    n_eff = float(m_dof)
+    if rank_c <= 0 or r_x <= 0 or n_eff <= float(rank_c + r_x) + 1.0:
+        return 1.0
+    p_c = max(float(rank_c) - 0.5, 0.5) / (n_eff - 1.0)
+    p_x = max(float(r_x) - 0.5, 0.5) / (n_eff - 1.0)
+    if p_c >= 1.0 or p_x >= 1.0:
+        return 1.0
+    half_sum = float(np.arcsin(np.sqrt(p_c)) + np.arcsin(np.sqrt(p_x)))
+    if half_sum >= 0.5 * np.pi - 1e-9:
+        return 1.0
+    gamma = 2.0 * float(np.arcsin(np.sqrt(p_c)))
+    phi = 2.0 * float(np.arcsin(np.sqrt(p_x)))
+    mu_w = 2.0 * float(np.log(np.tan(half_sum)))
+    denom = (np.sin(gamma + phi) ** 2) * np.sin(gamma) * np.sin(phi)
+    if denom <= 1e-18:
+        return 1.0
+    sigma_w = float((16.0 / (((n_eff - 1.0) ** 2) * denom)) ** (1.0 / 3.0))
+    # F_1 99.9% quantile (3.2724; conservative finite-sample 99.9% null edge)
+    logit_hi = mu_w + 3.2724 * sigma_w
+    if logit_hi >= 35.0:
+        return 1.0
+    return float(1.0 / (1.0 + np.exp(-logit_hi)))
+
+
+def _project_cr_subspace(
+    C_mat,
+    q_b: np.ndarray,
+    Q_x: np.ndarray,
+    is_sp: bool,
+) -> tuple[np.ndarray, int]:
+    """Compute exact orthogonal projection P_{C_r} Q_x onto span((I - Q_b Q_b^T) C_mat).
+
+    Uses exact <=32 MiB dense Gram eigendecomposition for g <= 2048 and exact
+    column-preconditioned matrix-free block CGLS for g > 2048 (<=1e-12 parity,
+    O(r_x * nnz) memory, zero g-cutoff discontinuity).
+    """
+    n, g = C_mat.shape
+    r_x = Q_x.shape[1]
+    Ct_Qb = np.asarray(C_mat.T @ q_b, dtype=np.float64)
+    Ct_Qx = np.asarray(C_mat.T @ Q_x, dtype=np.float64)
+
+    if g <= 2048:
+        if is_sp and (float(C_mat.nnz) / max(float(n) * float(g), 1.0) > 0.02):
+            G_C = np.zeros((g, g), dtype=np.float64)
+            r_blk = max(1, (32 * 1024 * 1024) // max(g * 8, 1))
+            for i0 in range(0, n, r_blk):
+                cb = C_mat[i0:min(n, i0 + r_blk)].toarray().astype(np.float64, copy=False)
+                G_C += cb.T @ cb
+        elif is_sp:
+            G_C = (C_mat.T @ C_mat).toarray().astype(np.float64, copy=False)
+        else:
+            G_C = C_mat.T @ C_mat
+        G_C = G_C - Ct_Qb @ Ct_Qb.T
+        G_sym = 0.5 * (G_C + G_C.T)
+        ev_g, U_g = eigh(G_sym)
+        ev_max = float(ev_g[-1]) if len(ev_g) else 0.0
+        keep_g = ev_g > (1e-10 * max(ev_max, 1e-30))
+        rank_c = int(np.count_nonzero(keep_g))
+        if rank_c == 0:
+            return np.zeros_like(Q_x), 0
+        W_hat = (U_g[:, keep_g] / ev_g[keep_g][None, :]) @ (U_g[:, keep_g].T @ Ct_Qx)
+        CW = np.asarray(C_mat @ W_hat, dtype=np.float64)
+        return CW - q_b @ (q_b.T @ CW), rank_c
+
+    # Matrix-free column-preconditioned block CGLS for g > 2048
+    if is_sp:
+        col_sq = np.asarray(C_mat.multiply(C_mat).sum(axis=0), dtype=np.float64).ravel()
+    else:
+        col_sq = np.einsum("ij,ij->j", C_mat, C_mat)
+    col_sq = np.maximum(col_sq - np.einsum("ij,ij->i", Ct_Qb, Ct_Qb), 0.0)
+    cmax = float(np.max(col_sq)) if g > 0 else 0.0
+    active_c = col_sq > (1e-12 * max(cmax, 1e-30))
+    rank_c = int(np.count_nonzero(active_c))
+    if rank_c == 0:
+        return np.zeros_like(Q_x), 0
+    inv_d = np.where(active_c, 1.0 / np.sqrt(np.maximum(col_sq, 1e-30)), 0.0)
+
+    def _apply_cr(V: np.ndarray) -> np.ndarray:
+        CV = np.asarray(C_mat @ (V * inv_d[:, None]), dtype=np.float64)
+        return CV - q_b @ (q_b.T @ CV)
+
+    def _apply_crt(U: np.ndarray) -> np.ndarray:
+        U_orth = U - q_b @ (q_b.T @ U)
+        return np.asarray(C_mat.T @ U_orth, dtype=np.float64) * inv_d[:, None]
+
+    Y = np.zeros((g, r_x), dtype=np.float64)
+    R = Q_x.copy()
+    S = Ct_Qx * inv_d[:, None]
+    P = S.copy()
+    gamma_k = np.einsum("ij,ij->j", S, S)
+    gamma0 = np.maximum(gamma_k.copy(), 1e-30)
+    max_iter = min(max(rank_c, 64), 400)
+    for _ in range(max_iter):
+        active = gamma_k > (1e-24 * gamma0)
+        if not np.any(active):
+            break
+        Q_p = _apply_cr(P[:, active])
+        denom = np.einsum("ij,ij->j", Q_p, Q_p)
+        good = denom > 1e-30
+        if not np.any(good):
+            break
+        act_idx = np.flatnonzero(active)[good]
+        Q_g = Q_p[:, good]
+        alpha_k = gamma_k[act_idx] / denom[good]
+        Y[:, act_idx] += P[:, act_idx] * alpha_k[None, :]
+        R[:, act_idx] -= Q_g * alpha_k[None, :]
+        S_new = _apply_crt(R[:, act_idx])
+        gamma_new = np.einsum("ij,ij->j", S_new, S_new)
+        beta_k = gamma_new / np.maximum(gamma_k[act_idx], 1e-30)
+        P[:, act_idx] = S_new + P[:, act_idx] * beta_k[None, :]
+        gamma_k[act_idx] = gamma_new
+    return _apply_cr(Y), rank_c
 
 
 def _mp_median(beta: float) -> float:
