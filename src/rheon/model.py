@@ -285,14 +285,15 @@ def _partition_components(X, population: Projection, *, device: str = "cpu", nea
     # Map site component labels back to original cell indices
     site_orig_comp = p_all.inverse_rows(comp_labels)
     cell_comp = site_orig_comp if sim_all is None else site_orig_comp[sim_all]
-    # Canonical order-invariant component ordering: largest first, tie-broken by centroid squared norm
+    # Largest first, then the earliest site in radial order. Equal-size
+    # parts of a two-component sample always have antipodal centroids,
+    # and hence equal centroid norms up to roundoff.
     comps = []
     inv_pop = np.empty(n, dtype=np.int64)
     inv_pop[population.order] = np.arange(n, dtype=np.int64)
     order = np.argsort(cell_comp, kind="stable")
     for idx in np.split(order, np.cumsum(np.bincount(cell_comp))[:-1]):
-        c_norm = float(np.sum(population.scores[inv_pop[idx]].mean(axis=0) ** 2))
-        comps.append((-len(idx), c_norm, idx))
+        comps.append((-len(idx), int(inv_pop[idx].min()), idx))
     comps.sort(key=lambda t: (t[0], t[1]))
     return [t[2] for t in comps]
 
@@ -428,6 +429,7 @@ class Rheon:
             if is_active or (support.groups <= 1 and len(p.order) >= 8):
                 poisson_meta = _is_poisson_compositional_null(
                     X_sub_cn, resolved_counts, counts_idx=c_idx, seed=self.random_state, device=device,
+                    sites=None if site_index_map is None else site_index_map[pop_c.order],
                 )
                 if poisson_meta.get("is_null", False):
                     is_counts_null = True

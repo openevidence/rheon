@@ -270,6 +270,11 @@ def _cuda_windowed_self_search(x, count, rank):
             if use_f32:
                 r2_init = (r2_init + err_coeff * float(norm32[s0:s1].max().item() + norm32[w0:w1].max().item()) + err_abs) * scale2
             rad = float(np.sqrt(max(r2_init, 0.0))) * (1.0 + 1e-4) + 1e-11
+            if not np.isfinite(rad):
+                del c_mat, ref, norm64, ord_g
+                if use_f32:
+                    del ref32, norm32
+                return None
             j_lo = int(np.searchsorted(c0, c0[s0] - rad, side="left"))
             j_hi = int(np.searchsorted(c0, c0[s1 - 1] + rad, side="right"))
             pilot_fracs.append((j_hi - j_lo) / float(n))

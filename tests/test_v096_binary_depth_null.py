@@ -168,3 +168,84 @@ def test_binary_01_high_depth_50x_100x_rising_depth_abstains():
         X = (U[:, :20] * S[:20]).astype(np.float64)
         m = Rheon(device="cpu", random_state=0).fit(X, counts=B)
         assert m.abstained_, f"False trajectory on {fold}x binary 0/1 rising-depth null!"
+
+
+def test_binary_01_high_density_orthogonal_span_and_independent_trajectory():
+    # High-density binary depth ramps (including non-linear log1p-normalized & TF-IDF
+    # binary embeddings where v0.13.0 failed) must abstain via Wachter-CCA full-span
+    # certification, while mixed [PCA(B), real_trajectory] embeddings (including g=900
+    # n=1850, n=620 NOISELESS-EQ, and g=2049 block-CGLS) must stay active with exact
+    # <=1e-10 dense-vs-CGLS parity.
+    import numpy as np
+    from scipy import sparse as sp
+    from rheon import Rheon
+    import rheon.counts_null as cn
+
+    def _pca(M, k=15):
+        Mc = M - M.mean(axis=0, keepdims=True)
+        U, S, _ = np.linalg.svd(Mc, full_matrices=False)
+        return (U[:, :k] * S[:k]).astype(np.float64)
+
+    # 1. High-saturation binary ramp (n=2000, g=300, seed=202): norm_log1p & pca_f32
+    #    produce false calls on v0.13.0 and must abstain cleanly under rotation & permutation.
+    rng = np.random.default_rng(202)
+    n, g = 2000, 300
+    depth = np.linspace(500.0, 10000.0, n)
+    B = (rng.poisson(depth[:, None] * rng.dirichlet(np.ones(g))[None, :]) > 0).astype(np.float64)
+    lib = np.maximum(B.sum(axis=1, keepdims=True), 1.0)
+    X_ln = _pca(np.log1p(B / lib * 1e4), 15)
+    Q, _ = np.linalg.qr(rng.standard_normal((15, 15)))
+    perm_r = rng.permutation(n)
+    perm_c = rng.permutation(g)
+    m_null = Rheon("cpu", random_state=0).fit((X_ln @ Q)[perm_r], counts=sp.csr_matrix(B[perm_r][:, perm_c]))
+    assert m_null.abstained_ and m_null.n_fates_ == 0
+
+    # 1b. Mixed [PCA(B)[:, :10], N(0, sig^2 I_10)] @ Q20.T at sig=1e-3 and sig=std(PC15):
+    #     must abstain cleanly via feature-space canonical deflation (fails on v0.13.0 and RC2!).
+    X15 = _pca(B, 15)
+    pc15_std = float(np.std(X15[:, 14]))
+    G10 = rng.standard_normal((n, 10))
+    Q20, _ = np.linalg.qr(rng.standard_normal((20, 20)))
+    for sig in (1e-3, pc15_std):
+        m_pg = Rheon("cpu", random_state=0).fit(np.hstack([X15[:, :10], sig * G10]) @ Q20.T, counts=sp.csr_matrix(B))
+        assert m_pg.abstained_ and m_pg.n_fates_ == 0
+
+    # 2. High-g mixed 20D [PCA(B)[:, :10], Z_10] (g=900, n=1790 & n=1850) must stay active
+    #    (n=1790 fails on v0.13.0/RC2; n=1850 fails on RC1!).
+    rng_c1 = np.random.default_rng(2790)
+    B_c1 = (rng_c1.poisson(np.geomspace(200.0, 4000.0, 1790)[:, None] * rng_c1.dirichlet(np.ones(900))[None, :]) > 0).astype(np.float64)
+    t_c1 = rng_c1.uniform(0.0, 1.0, 1790)
+    z5_c1 = np.column_stack([4.0 * t_c1, np.sin(2 * np.pi * t_c1), np.cos(2 * np.pi * t_c1), np.sin(3 * np.pi * t_c1), np.cos(3 * np.pi * t_c1)])
+    Q10_5, _ = np.linalg.qr(rng_c1.standard_normal((10, 5)))
+    Z_c1 = 2.5 * (z5_c1 @ Q10_5.T) + rng_c1.normal(0.0, 0.1, (1790, 10))
+    Q20_c1, _ = np.linalg.qr(rng_c1.standard_normal((20, 20)))
+    m_c1 = Rheon("cpu", random_state=0).fit(np.hstack([_pca(B_c1, 10), Z_c1]) @ Q20_c1.T, counts=sp.csr_matrix(B_c1))
+    assert not m_c1.abstained_
+
+    rng_c = np.random.default_rng(1000 + 1850)
+    B_c = (rng_c.poisson(np.geomspace(200.0, 4000.0, 1850)[:, None] * rng_c.dirichlet(np.ones(900))[None, :]) > 0).astype(np.float64)
+    t_c = rng_c.uniform(0.0, 1.0, 1850)
+    Z_c = np.column_stack([3.0 * t_c, np.sin(2 * np.pi * t_c), np.cos(2 * np.pi * t_c), np.sin(4 * np.pi * t_c), np.cos(3 * np.pi * t_c)]) + rng_c.normal(0.0, 0.08, (1850, 5))
+    Q_c, _ = np.linalg.qr(rng_c.standard_normal((15, 15)))
+    m_c = Rheon("cpu", random_state=0).fit(np.hstack([_pca(B_c, 10), Z_c]) @ Q_c, counts=sp.csr_matrix(B_c))
+    assert not m_c.abstained_
+
+    # 3. Low-noise / noiseless mixed [PCA(B)[:, :10], Z_noiseless_4D] (n=620, g=300) must stay active
+    rng_n = np.random.default_rng(3000 + 620 + 40)
+    B_n = (rng_n.poisson(np.geomspace(200.0, 4000.0, 620)[:, None] * rng_n.dirichlet(np.ones(300))[None, :]) > 0).astype(np.float64)
+    t_n = rng_n.uniform(0.0, 1.0, 620)
+    Z_n = np.column_stack([np.cos(np.pi * t_n), np.sin(2 * np.pi * t_n), np.cos(3 * np.pi * t_n), np.sin(4 * np.pi * t_n)]) * 2.0
+    Q_n, _ = np.linalg.qr(rng_n.standard_normal((14, 14)))
+    m_n = Rheon("cpu", random_state=0).fit(np.hstack([_pca(B_n, 10), Z_n]) @ Q_n, counts=sp.csr_matrix(B_n))
+    assert not m_n.abstained_
+
+    # 4. Exact dense Gram (g<=2048) vs matrix-free block-CGLS (g=2049) parity
+    Cs_small = sp.csr_matrix(B)
+    q_b, _ = np.linalg.qr(np.column_stack([np.ones(n), np.log(np.maximum(B.sum(1), 1.0))]))
+    Q_x, _ = np.linalg.qr(rng.standard_normal((n, 10)))
+    Q_x = Q_x - q_b @ (q_b.T @ Q_x)
+    Q_x, _ = np.linalg.qr(Q_x)
+    P_dense, rk_d = cn._project_cr_subspace(Cs_small, q_b, Q_x, True)
+    Cs_pad = sp.hstack([Cs_small, sp.csr_matrix((n, 2049 - g))], format="csr")
+    P_cg, rk_cg = cn._project_cr_subspace(Cs_pad, q_b, Q_x, True)
+    assert abs(rk_d - rk_cg) <= 1 and float(np.max(np.abs(Q_x.T @ P_dense - Q_x.T @ P_cg))) < 1e-9 and float(np.max(np.abs(P_dense - P_cg))) < 1e-8

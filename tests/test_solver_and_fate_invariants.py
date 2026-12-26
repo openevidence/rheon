@@ -63,36 +63,39 @@ def test_large_n_three_branch_star_10000():
 
 
 def test_symmetric_two_long_one_short_trident_permutation_invariant():
-    # Two exactly equal-length long arms + one short arm near start -> exact permutation invariance!
+    # Active 20D full-rank mirror-symmetric trident (2 equal-length long arms + 1 short arm near start)
+    # exercising ends()'s symmetric far tie-breaking non-vacuously under arbitrary row permutations.
     rng = np.random.default_rng(77)
-    n_arm = 160
-    s_l = np.linspace(0.05, 1.0, n_arm)
-    s_s = np.linspace(0.05, 0.35, 60)
-    pts = np.vstack([
-        np.zeros((20, 2)),
-        np.column_stack([s_l, s_l]),
-        np.column_stack([s_l, -s_l]),
-        np.column_stack([-s_s, np.zeros_like(s_s)]),
-    ])
-    X = pts + rng.normal(0.0, 0.02, pts.shape)
-    # Mirror-symmetrize long arms so their lengths tie exactly!
-    X_sym = np.vstack([
-        np.zeros((20, 2)),
-        np.column_stack([s_l, s_l]),
-        np.column_stack([s_l, -s_l]),
-        np.column_stack([-s_s, np.zeros_like(s_s)]),
-    ])
-    X_sym += np.vstack([
-        np.zeros((20, 2)),
-        np.column_stack([np.sin(np.arange(n_arm)) * 0.005, np.cos(np.arange(n_arm)) * 0.005]),
-        np.column_stack([np.sin(np.arange(n_arm)) * 0.005, -np.cos(np.arange(n_arm)) * 0.005]),
-        np.column_stack([np.sin(np.arange(len(s_s))) * 0.005, np.zeros(len(s_s))]),
-    ])
+    n_arm, n_short, n_hub = 200, 70, 30
+    s_l = np.linspace(0.05, 4.0, n_arm)
+    s_s = np.linspace(0.05, 1.0, n_short)
+    Q, _ = np.linalg.qr(rng.standard_normal((20, 20)))
+
+    def _pair_noise(m):
+        e = rng.normal(0.0, 0.25, (m, 20))
+        e2 = e.copy()
+        e2[:, 1] *= -1.0
+        return np.vstack([e, e2])
+
+    z_hub = _pair_noise(n_hub)
+    z_s = _pair_noise(n_short)
+    z_s[:, 0] -= np.concatenate([s_s, s_s])
+    z_a = rng.normal(0.0, 0.25, (n_arm, 20))
+    z_b = z_a.copy()
+    z_b[:, 1] *= -1.0
+    z_a[:, 0] += s_l
+    z_a[:, 1] += s_l
+    z_b[:, 0] += s_l
+    z_b[:, 1] -= s_l
+    X_sym = np.vstack([z_hub, z_a, z_b, z_s]) @ Q.T
     m0 = Rheon("cpu", random_state=0).fit(X_sym, root=0)
+    assert not m0.abstained_
+    assert m0.n_fates_ == 2
     perm = rng.permutation(len(X_sym))
     inv_p = np.argsort(perm)
     m1 = Rheon("cpu", random_state=0).fit(X_sym[perm], root=int(inv_p[0]))
-    assert m0.n_fates_ == m1.n_fates_
+    assert not m1.abstained_
+    assert m0.n_fates_ == m1.n_fates_ == 2
     assert np.allclose(np.sort(m0.fate_probs_, axis=1), np.sort(m1.fate_probs_[inv_p], axis=1), atol=1e-10)
 
 
@@ -230,3 +233,114 @@ def test_graph_stable_topk_breaks_ties_by_original_col_ids():
     chosen_orig = sorted(col_ids[top[0]].tolist())
     # Must pick col 0 (dist 0.0 -> orig 99) plus the TWO SMALLEST original IDs among ties (10 and 20)!
     assert chosen_orig == [10, 20, 99]
+
+
+def test_finite_sample_haar_stiefel_ambiguity():
+    # 1. Zero-dof sphericity (d == n - 1): n centered points in R^{n-1} always lie on a sphere,
+    #    so _ambiguity must return ~1.0 (curing false calls on 45-cell 44-PC binary depth ramps).
+    # 2. Finite-sample d < n - 1 (n=25, d=20): exact Haar-Stiefel trace floor eliminates the
+    #    upward Gaussian ambiguity bias present under the asymptotic Gaussian denominator.
+    from rheon import Rheon
+    from rheon.geometry import project
+    from rheon.support import _ambiguity
+
+    rng = np.random.default_rng(19)
+    p_eq = project(rng.standard_normal((25, 30)))
+    assert p_eq.scores.shape == (25, 24)
+    assert _ambiguity(p_eq.scores, p_eq.values, p_eq.noise) > 0.95
+
+    for sd in range(5):
+        r45 = np.random.default_rng(700 + sd)
+        L45 = np.geomspace(200.0, 4000.0, 45)
+        B45 = (r45.poisson(L45[:, None] * r45.dirichlet(np.ones(300))[None, :]) > 0).astype(np.float64)
+        Bc = B45 - B45.mean(axis=0, keepdims=True)
+        U, S, _ = np.linalg.svd(Bc, full_matrices=False)
+        X45 = U[:, :44] * S[:44]
+        assert Rheon("cpu", random_state=0).fit(X45).abstained_
+
+    ambs = []
+    for sd in range(20):
+        rs = np.random.default_rng(900 + sd)
+        pg = project(rs.standard_normal((25, 20)))
+        ambs.append(_ambiguity(pg.scores, pg.values, float(pg.values.max())))
+    assert float(np.mean(ambs)) < 0.15
+
+    Z_s = rng.standard_normal((200, 15))
+    Z_s /= np.linalg.norm(Z_s, axis=1, keepdims=True)
+    p_s = project(Z_s)
+    assert _ambiguity(p_s.scores, p_s.values, p_s.noise) > 0.95
+
+
+def test_joint_copy_invariance_and_antipodal_component_order():
+    # Joint 2x replication of (X, counts) must give identical poisson_mp_ratio
+    # via _primitive_rows, and antipodal equal-size components must be order-invariant.
+    from scipy import sparse as sp_mod
+    from rheon import Rheon
+    from rheon.counts_null import _is_poisson_compositional_null
+    from rheon.geometry import project
+    from rheon.locations import locations
+
+    rng = np.random.default_rng(31)
+    n, g = 300, 150
+    p_g = rng.dirichlet(np.ones(g))
+    L = np.geomspace(200.0, 4000.0, n)
+    C = rng.poisson(L[:, None] * p_g[None, :]).astype(np.float64)
+    Cn = np.log1p(C / np.maximum(C.sum(axis=1, keepdims=True), 1.0) * 1e4)
+    Cn -= Cn.mean(axis=0, keepdims=True)
+    _, ev = np.linalg.eigh(Cn.T @ Cn)
+    X = Cn @ ev[:, ::-1][:, :15]
+
+    r1 = _is_poisson_compositional_null(X, sp_mod.csr_matrix(C), device="cpu")
+    X2 = np.vstack([X, X])
+    C2 = sp_mod.csr_matrix(np.vstack([C, C]))
+    pop2 = project(X2)
+    _, sim2, _ = locations(X2, pop2)
+    r2 = _is_poisson_compositional_null(
+        pop2.scores, C2, counts_idx=pop2.order, device="cpu", sites=sim2[pop2.order],
+    )
+    assert r1["is_null"] is True and r2["is_null"] is True
+    assert abs(r1["poisson_mp_ratio"] - r2["poisson_mp_ratio"]) < 1e-12
+
+    # Equal-size tied-gain averaged() symmetry (gaps.py): reversing two equal-size
+    # connected groups (way > 0) with tied initial gain must refine both symmetrically
+    # so best estimates match to 1e-12 (fails if gaps.py alone is reverted to v0.13.0!).
+    from rheon.gaps import Groups, averaged
+
+    g_ab = Groups(
+        label=np.array([0, 1] * 8, dtype=np.int64),
+        left=np.array([0], dtype=np.int64),
+        right=np.array([1], dtype=np.int64),
+        way=np.array([0.0]),
+        size=np.array([8, 8, 16], dtype=np.int64),
+    )
+    vals_ab = {0: (0.0, 0.0, 0.0), 1: (1.8, 1.8, 1.8), 2: (0.0, 0.0, 0.0)}
+    vals_ba = {0: (1.8, 1.8, 1.8), 1: (0.0, 0.0, 0.0), 2: (0.0, 0.0, 0.0)}
+    _, _, bits_ab = averaged(g_ab, np.array([0.5, 0.5]), lambda v: vals_ab[v], decide=2.2)
+    _, _, bits_ba = averaged(g_ab, np.array([0.5, 0.5]), lambda v: vals_ba[v], decide=2.2)
+    np.testing.assert_allclose(bits_ab, bits_ba[::-1], atol=1e-12)
+
+    # Rotation-invariant equal-size 2-component ordering (model.py _partition_components):
+    # two equal-size components with exact antipodal centroids (identical ||centroid||^2)
+    # but distinct radial spread must keep identical component order across 15 orthogonal
+    # rotations (fails if model.py:296 alone is reverted to v0.13.0 centroid-norm tie-break!).
+    from rheon.geometry import project
+    from rheon.model import _partition_components
+
+    n_c = 60
+    r_c = np.random.default_rng(31)
+    c_tight = r_c.normal(0.0, 0.15, (n_c, 6))
+    c_tight -= c_tight.mean(axis=0, keepdims=True)
+    c_tight[:, 0] += 15.0
+    c_wide = r_c.normal(0.0, 1.2, (n_c, 6))
+    c_wide -= c_wide.mean(axis=0, keepdims=True)
+    c_wide[:, 0] -= 15.0
+    X_comp = np.vstack([c_tight, c_wide])
+    first_sets = []
+    for sd in range(15):
+        rq = np.random.default_rng(500 + sd)
+        Q, _ = np.linalg.qr(rq.standard_normal((6, 6)))
+        Xr = X_comp @ Q
+        comps = _partition_components(Xr, project(Xr), device="cpu")
+        assert len(comps) == 2
+        first_sets.append(frozenset(int(i) for i in comps[0]))
+    assert len(set(first_sets)) == 1

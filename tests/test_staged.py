@@ -178,13 +178,12 @@ def test_lazy_transition_recovery(gpu, monkeypatch):
     same(b.for_flow().p, a.p)
 
 
-def test_workspace_retains_pool_for_escaped_arrays():
-    cp = pytest.importorskip("cupy")
+def test_workspace_retains_pool_for_escaped_arrays(gpu):
     from rheon._cosine import _workspace
 
-    with _workspace(cp):
-        arr = cp.ones((10_000, 8), dtype=cp.float64)
-    cp.cuda.Device().synchronize()
+    with _workspace(gpu):
+        arr = gpu.ones((10_000, 8), dtype=gpu.float64)
+    gpu.cuda.Device().synchronize()
     assert float(arr.sum()) == 80_000.0
     del arr
 

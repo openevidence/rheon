@@ -617,9 +617,18 @@ def averaged(forest: Groups, share, refine, *, decide=1.0):
         if not gain.any():
             row = np.r_[0.0, np.cumsum(open_.sum(axis=1))]
             gain = (row[end] - row[begin]) * forest.size * (hi > lo) * (lo < hi[group[open_ > 0]].max())
-        v = int(np.argmax(gain))
-        a, b, best[v] = refine(v)
-        lo[v] = max(lo[v], a)
-        hi[v] = max(lo[v], min(hi[v], b))
-        rows = slice(begin[v], end[v])
+        # Equal unanswered mass has no preferred component. Refining one
+        # tie and exiting early gives a different estimate when reversing
+        # two groups of the same size, even if both decisions agree.
+        unit = max(group.shape) * EPS
+        best_gain = gain.max()
+        if best_gain > 0:
+            tied = np.flatnonzero(gain >= best_gain * (1 - 2 * unit / (1 - unit)))
+        else:
+            tied = np.array([int(np.argmax(gain))])
+        for v in tied:
+            a, b, best[v] = refine(v)
+            lo[v] = max(lo[v], a)
+            hi[v] = max(lo[v], min(hi[v], b))
+        rows = slice(begin[tied].min(), end[tied].max())
         lower[rows], upper[rows] = shared(lo, rows), shared(hi, rows)
