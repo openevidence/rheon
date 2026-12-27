@@ -199,23 +199,14 @@ def test_gaps_cells_torch_cuda_exact_parity(monkeypatch):
 
     rng = np.random.default_rng(7)
     x = rng.normal(size=(9000, 6))
-    piece = rng.integers(0, 4, size=9000, dtype=np.int64)
+    basin = rng.integers(0, 4, size=9000, dtype=np.int64)
     noise = np.ones(6, dtype=np.float64)
     monkeypatch.setattr(G, "cuda_array", lambda dev: None)
-    c_cpu = G._Cells(x, noise, piece.copy(), device="cpu")
-    c_gpu = G._Cells(x, noise, piece.copy(), device="cuda")
-    assert c_gpu._x_g is not None
+    c_cpu, c_gpu = (G._Cells(x, noise, basin, device=device) for device in ("cpu", "cuda"))
+    assert c_gpu._torch is not None and c_cpu._torch is None
     pt = x[123] + 0.1
-    r_cpu = c_cpu.reach(pt, 400, (0, 2))
-    r_gpu = c_gpu.reach(pt, 400, (0, 2))
-    assert abs(r_cpu - r_gpu) <= 1e-12 * max(1.0, abs(r_cpu))
-    w_cpu = c_cpu.within(pt, r_cpu)
-    w_gpu = c_gpu.within(pt, r_gpu)
-    np.testing.assert_array_equal(w_gpu, w_cpu)
-    mem = np.flatnonzero(piece == 1)
-    c_cpu.relabel(mem, 0)
-    c_gpu.relabel(mem, 0)
-    r_cpu2 = c_cpu.reach(pt, 500, (0, 2))
-    r_gpu2 = c_gpu.reach(pt, 500, (0, 2))
-    assert abs(r_cpu2 - r_gpu2) <= 1e-12 * max(1.0, abs(r_cpu2))
-    c_gpu.release()
+    for count, own in ((400, [0, 2]), (500, [0, 1, 2]), (3, [3])):
+        own = np.isin(np.arange(4), own)
+        r_cpu, r_gpu = c_cpu.reach(pt, count, own), c_gpu.reach(pt, count, own)
+        assert abs(r_cpu - r_gpu) <= 1e-12 * max(1.0, abs(r_cpu))
+        np.testing.assert_array_equal(c_gpu.within(pt, r_gpu), c_cpu.within(pt, r_cpu))

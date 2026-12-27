@@ -86,41 +86,17 @@ def midrank(x, uncertainty, device):
             or not np.isscalar(uncertainty) or np.asarray(uncertainty).dtype != np.float64
             or not 0 <= uncertainty <= np.finfo(float).max / 2):
         return None
-    values = np.sort(x)
     tol = np.float64(2 * uncertainty)
-    if not np.maximum(abs(values[0]), abs(values[-1])) <= np.finfo(float).max - tol:
-        return None
-    overlap = np.int32(not np.all(np.diff(values) > tol))
     try:
         with _workspace(cp):
+            rows = upload(cp, x)
+            values = cp.sort(rows)
+            known = values.get()
+            if not np.maximum(abs(known[0]), abs(known[-1])) <= np.finfo(float).max - tol:
+                return None
+            overlap = np.int32(not np.all(np.diff(known) > tol))
             out = cp.empty(len(x), cp.float64)
-            _module().get_function('rank_rows')(((len(x)+127)//128,), (128,), (
-                upload(cp, x), upload(cp, values), out, np.int32(len(x)), tol, overlap))
+            _module().get_function('rank_rows')(((len(x)+127)//128,), (128,), (rows, values, out, np.int32(len(x)), tol, overlap))
             return out.get()
     except cp.cuda.memory.OutOfMemoryError:
         return None
-
-
-def marginal(cp, column, indices):
-    """Return ordered values, optional visit permutation, and ranks in site order."""
-    n = len(column)
-    if column.dtype != np.float64 or not 0 < n < 1 << 31:
-        return None
-    values = upload(cp, column)
-    order = None
-    if indices:
-        order = cp.argsort(values)
-        sorted_values = values[order]
-        order = order.get()
-    else:
-        sorted_values = cp.sort(values)
-    x = sorted_values.get()
-    radius = n * EPS / (1 - n * EPS) * max(abs(x[0]), abs(x[-1]))
-    if not np.isfinite(radius) or radius > np.finfo(float).max/2:
-        return None
-    tol = np.float64(2 * radius)
-    overlap = np.int32(not np.all(np.diff(x) > tol))
-    out = cp.empty(n, cp.float64)
-    _module().get_function('rank_rows')(((n+127)//128,), (128,), (
-        values, sorted_values, out, np.int32(n), tol, overlap))
-    return x, order, out.get()

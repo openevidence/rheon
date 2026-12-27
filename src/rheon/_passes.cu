@@ -5,6 +5,10 @@
 // compared on the host, including all points at the boundary.
 // Four simultaneous queries share each read of a site coordinate.
 constexpr int Lanes = 4;
+extern "C" __global__ void number(const int *basin, const int *number, int *label, int n) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i<n) label[i] = number[basin[i]];
+}
 extern "C" __global__ void bins(
     const double *x, const int *owner, const double *point, const int *limits,
     int *counts, int n, int d, int m
@@ -15,7 +19,7 @@ extern "C" __global__ void bins(
     double sum[Lanes]={};
     #pragma unroll 2
     for (int c=0;c<d;++c) {
-        double z=x[c*n+i];
+        double z=x[(long long)c*n+i];
         #pragma unroll
         for (int j=0;j<Lanes;++j) {
             double diff=z-point[min(base+j,m-1)*d+c];
@@ -84,7 +88,7 @@ extern "C" __global__ void select_sites(
     }
     #pragma unroll 2
     for (int c=0;c<d;++c) {
-        double z=x[c*n+a];
+        double z=x[(long long)c*n+a];
         #pragma unroll
         for (int t=0;t<Lanes;++t) {
             int j=min(base+t,m-1)*d+c;
@@ -103,7 +107,7 @@ extern "C" __global__ void select_sites(
         unsigned keep=__ballot_sync(0xffffffffu,i<n && sum[t]<=radius[row]);
         unsigned first=__ballot_sync(0xffffffffu,i<n && (active&(1u<<t)) && low[t]<=radius[row]);
         if (!(threadIdx.x%32) && i<n) {
-            int p=2*row*w+i/32;
+            long long p=2LL*row*w+i/32;
             bits[p]=keep;bits[p+w]=first;
             length[p]=__popc(keep);length[p+w]=__popc(first);
         }

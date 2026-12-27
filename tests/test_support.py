@@ -10,6 +10,10 @@ from rheon.support import _Comparison, _evidence_inputs, certify
 from rheon.walk import Rest
 
 
+def _one_group(n):
+    return Groups(np.zeros(n, dtype=int), *np.zeros((2, 0), dtype=int), np.zeros(0), np.array([float(n)]))
+
+
 def _literal_bits(projection, *, within=True):
     """The evidence by dense matrices, from its definition."""
     views, instrument, weight = _evidence_inputs(projection, "cpu")
@@ -29,20 +33,24 @@ def _literal_bits(projection, *, within=True):
         walks.append(centering @ (u * e**(life / 2)) @ u.T @ centering)
         slowest.append(e.max()**(life / 2))
 
-    def evidence(walks, slowest, room, share=None):
+    def evidence(walks, slowest, room, left=None):
         parts = [w - room * np.vdot(w, room) / np.vdot(room, room) for w in walks]
         a, b = (p / np.linalg.norm(p) for p in parts)
         c = np.vdot(a, b)
-        if share is None:
+        if left is None:
             q = (instrument.left * instrument.inverse) @ instrument.right.T
-            bias = np.trace(q) / (n - 1)
-            share = np.clip((np.vdot(q, a @ b + b @ a) / 2 / c - bias) / (1 - bias), 0., 1.) if c > 0 else 0.
+            bias, left = np.trace(q) / (n - 1), 1.0
+            if c > 0:
+                # Exposure taken out of both walks: tr((1 - Q) A (1 - Q) B), beyond what a Q that knows nothing would do.
+                once, twice = np.vdot(q, a @ b + b @ a) / 2 / c, np.sum((q @ a @ q) * b.T) / c
+                share = np.clip((once - bias) / (1 - bias), 0, 1)
+                left = max(0.0, 1 - 2 * share + np.clip((twice - 2 * bias * once + bias**2) / (1 - bias)**2, 0, share))
             leading = np.linalg.svd(np.linalg.cholesky(walks[0] + 1e-13 * eye).T @ np.linalg.cholesky(walks[1] + 1e-13 * eye), compute_uv=False)**2
-            share = 1 - (1 - share) * (1 - instrument.ambiguity * leading[0] / leading.sum())
+            left *= (1 - instrument.ambiguity * leading[0] / leading.sum())**2
         rank = np.prod([np.trace(w) / np.linalg.norm(w) for w in walks])
-        return -0.5 * rank * np.log2(1 - weight * (1 - share)**2 * max(0., c) * np.prod(slowest)**2), share
+        return -0.5 * rank * np.log2(1 - weight * left * max(0., c) * np.prod(slowest)**2), left
 
-    full, share = evidence(walks, slowest, centering)
+    full, left = evidence(walks, slowest, centering)
     centers = condition(projection) if within else None
     if centers is None:
         return full
@@ -51,7 +59,7 @@ def _literal_bits(projection, *, within=True):
     e, u = np.linalg.eigh(residual)
     root = (u * np.sqrt(e.clip(0))) @ u.T
     walks = [root @ w @ root for w in walks]
-    local, _ = evidence(walks, [np.linalg.eigvalsh(w)[-1] for w in walks], residual, share)
+    local, _ = evidence(walks, [np.linalg.eigvalsh(w)[-1] for w in walks], residual, left)
     return (1 - centers.weight) * full + centers.weight * local
 
 
@@ -79,7 +87,7 @@ def test_support_reference(n, scale, neighbors, monkeypatch):
         # Fewer neighbors than a tract holds: the walk takes more steps.
         monkeypatch.setattr(rheon.graph, "mesh", lambda n: neighbors)
     p = project(_ring(n, scale))
-    one = Groups(np.zeros(n, dtype=int), *np.zeros((2, 0), dtype=int), np.zeros(0), np.array([float(n)]))
+    one = _one_group(n)
     ans = certify(p, tree=one)
     full = certify(p, exact=True, tree=one)
     direct = _literal_bits(p)
@@ -191,9 +199,9 @@ def test_shared_radius_does_not_preclude_order():
     x = np.column_stack((2 * np.cos(t), 2 * np.sin(t), np.sin(3 * t)))
     x /= np.linalg.norm(x, axis=1, keepdims=True)
     p = project(x)
-    result = certify(p)
+    result = certify(p, tree=_one_group(len(x)))
     assert result.active
-    exact = _literal_bits(p)
+    exact = min(_literal_bits(p), np.log2(len(x)))          # n cells are not told apart by more
     assert result.lower - 1e-10 <= exact <= result.upper + 1e-10
 
 

@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from scipy import sparse
 from scipy.spatial.distance import cdist
 from scipy.sparse import csgraph
 
@@ -108,3 +109,30 @@ def test_transfer_atom_and_singleton():
     assert np.all(w.sum(axis=1) > 0)
     assert np.isclose(np.sum(w[-1].data), np.exp(-2) * local.index.shape[1]/2)
     assert np.allclose(local.average(np.ones(len(x))), 1)
+
+
+def test_an_open_place_of_a_ring_gets_one_link():
+    from rheon.graph import _kernel, closed
+
+    n = 60
+    phase = 2 * np.pi * (np.arange(n) + 0.5) / n
+    x = np.c_[np.cos(phase), np.sin(phase)]
+    at = np.arange(n)
+    ring = sparse.csr_matrix((np.ones(n), (at, (at + 1) % n)), shape=(n, n))
+    ring = (ring + ring.T).tocsr()
+    radius = np.full(n, 0.15)
+    assert (closed(x, ring, radius, [phase]) != ring).nnz == 0
+    # The cells need not be in the order of the ring, and others lie beside it.
+    by = np.random.default_rng(0).permutation(n + 5)
+    y, angle = np.vstack([x, np.random.default_rng(1).normal(size=(5, 2)) + 9])[by], np.r_[phase, np.full(5, np.nan)][by]
+    place = np.argsort(by)
+    for gaps in ([(20, 21)], [(59, 0)], [(10, 11), (40, 41)]):
+        a, b = place[np.array(gaps)].T
+        full = sparse.block_diag([ring, sparse.csr_matrix(np.ones((5, 5)))]).tocsr()[by][:, by].tolil()
+        full[a, b] = full[b, a] = 0.0
+        opened = full.tocsr()
+        opened.eliminate_zeros()
+        result = closed(y, opened, np.full(n + 5, 0.15), [angle])
+        added = (result - opened).tocoo()
+        assert {tuple(sorted(e)) for e in zip(added.row[added.data > 0], added.col[added.data > 0])} == {tuple(sorted(e)) for e in zip(a, b)}
+        assert np.allclose(added.data[added.data > 0], _kernel(((y[a[0]] - y[b[0]])**2).sum(), 0.15, 0.15))

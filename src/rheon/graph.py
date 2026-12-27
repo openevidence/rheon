@@ -823,7 +823,7 @@ def neighborhood(x, k=None, *, device="cpu", mapped_error=0.0, near=None) -> Nei
     return Neighborhood(idx, d2, radius, edges, ambiguous, ties, stride)
 
 
-def _closest_pair(x, a, b):
+def _closest_pair(x, a, b, *, device="cpu"):
     """Exact closest pair of observations between two disjoint components."""
     i = a[int(np.argmin(squared_norm(x[a] - x[b].mean(axis=0))))]
     j = b[0]
@@ -847,13 +847,20 @@ def _closest_pair(x, a, b):
     best = (bound, int(i), int(j))
     if not len(a_f) or not len(b_f):
         return best
-    for sl in blocks(len(a_f), len(b_f)):
-        d = cdist(x[a_f[sl]], x[b_f], "sqeuclidean")
+    there = x[b_f]
+    if device == "cuda" and len(a_f) * len(b_f) * there.itemsize > BLOCK_BYTES:
+        # Only a row that is as near to the other side as any, but for rounding, can belong to the closest pair.
+        least = nearest(there, 1, x[a_f], device=device)[1][:, 0]
+        a_f = a_f[least <= least.min() * (1.0 + float(np.sqrt(EPS)))]
+    workers = cores()
+
+    def closest(sl):
+        d = cdist(x[a_f[sl]], there, "sqeuclidean")
         r, c = np.unravel_index(np.argmin(d), d.shape)
-        cand = (float(d[r, c]), int(a_f[sl][r]), int(b_f[c]))
-        if cand < best:
-            best = cand
-    return best
+        return float(d[r, c]), int(a_f[sl][r]), int(b_f[c])
+
+    with ThreadPoolExecutor(workers) as pool:
+        return min(best, *pool.map(closest, blocks(len(a_f), workers * len(b_f))))
 
 
 def _pairs_within(x, a, b, cap, hint):
@@ -993,6 +1000,52 @@ def connected(x, matrix, local):
     return graph, initial
 
 
+def closed(x, weight, radius, rings):
+    """Let walkers go all the way round every ring; `rings` holds the phases of its cells, nan for all others.
+
+    Pieces of the graph are joined where they are nearest to each other. Such links form a tree, which leaves a ring open at its widest gap, and from there on
+    its cells would be ordered in one direction. So a place of a ring that no edge leads across gets the link between the closest two cells on its two sides,
+    each of which reaches as far as a quarter of the ring.
+    """
+    first, second, squares = [], [], []
+    for phase in rings:
+        on = np.flatnonzero(np.isfinite(phase))
+        if len(on) < 3:
+            continue
+        by = on[np.argsort(phase[on], kind="stable")]
+        turn, place, m = phase[by] / (2 * np.pi), np.full(len(x), -1), len(by)
+        place[by] = np.arange(m)
+        steps = np.zeros(m, dtype=np.int64)     # the edges that lead across the place behind a cell are the sum up to it
+
+        def lead(a, b):
+            """Edges from the cells a on to the cells b."""
+            np.add.at(steps, a, 1)
+            np.add.at(steps, b, -1)
+            steps[0] += np.count_nonzero(a > b)
+
+        for sl in blocks(m, max(1, weight.nnz // len(x))):
+            part = weight[by[sl]]
+            a, b = np.repeat(np.arange(m)[sl], np.diff(part.indptr)), place[part.indices]
+            on = (b >= 0) & ((turn[b] - turn[a]) % 1.0 < 0.5)       # the shorter way round
+            lead(a[on], b[on])
+        idx_m = np.arange(m)
+        while len(at := np.flatnonzero(np.cumsum(steps) == 0)):
+            k0, k1 = int(at[0]), (int(at[0]) + 1) % m
+            before, after = (turn[k0] - turn) % 1.0, (turn - turn[k1]) % 1.0
+            left_arc = (idx_m == k0) | (((k0 - idx_m) % m <= m // 2) & (before <= 0.25))
+            right_arc = (idx_m == k1) | (((idx_m - k1) % m < m - m // 2) & (after <= 0.25) & ~left_arc)
+            near = _closest_pair(x, by[left_arc], by[right_arc])
+            for held, value in zip((squares, first, second), near):
+                held.append(value)
+            lead(*place[[[near[1]], [near[2]]]])
+    if not first:
+        return weight
+    a, b, squares = np.array(first), np.array(second), np.array(squares)
+    length = np.sqrt(squares)
+    link = sparse.csr_matrix((_kernel(squares, np.maximum(radius[a], length), np.maximum(radius[b], length)), (a, b)), shape=weight.shape)
+    return weight.maximum(link.maximum(link.T)).tocsr()
+
+
 def scale_csr_rows_inplace(data: np.ndarray, indptr: np.ndarray, scale: np.ndarray) -> None:
     """Multiply each CSR row i in data by scale[i] in bounded chunks (zero O(nnz) temp)."""
     n = len(scale)
@@ -1067,14 +1120,14 @@ class Transfer:
         return self.stride * lifetime(len(self.degree))
 
 
-def transport(x, local, *, consume_directed: bool = False) -> Transfer:
+def transport(x, local, *, consume_directed: bool = False, rings=()) -> Transfer:
     """Mutual affinity and the symmetric Fokker-Planck density correction."""
     mutual = local.directed.minimum(local.directed.T)
     if consume_directed:
         local.directed = None
     w, components = connected(x, mutual, local)
     del mutual
-    return _transfer(w, components, local.stride)
+    return _transfer(closed(x, w, local.radius, rings), components, local.stride)
 
 
 def _transfer(w, components, stride):

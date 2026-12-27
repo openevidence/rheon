@@ -73,3 +73,17 @@ def test_retained_cuts(gpu, monkeypatch):
     monkeypatch.setattr(_mesh, '_forest', reject)
     check()
     assert seen == [len(x)]
+
+
+def test_closest_pair_of_two_large_groups(gpu, monkeypatch):
+    """The device only rules out rows that are farther from the other group than the closest one."""
+    rng = np.random.default_rng(5)
+    for x in (rng.normal(size=(4000, 6)), np.round(rng.normal(size=(4000, 3)), 1), rng.normal(size=(4000, 6)) * 2.0**-90):
+        a, b = np.arange(0, 4000, 2), np.arange(1, 4000, 2)
+        x[a, 0] -= x[a, 0].max() - x[b, 0].min() + 0.5 * np.ptp(x[b, 0])
+        expected = graph._closest_pair(x, a, b)
+        monkeypatch.setattr(graph, 'BLOCK_BYTES', 1 << 16)
+        assert graph._closest_pair(x, a, b, device='cuda') == expected == graph._closest_pair(x, a, b)
+        monkeypatch.undo()
+        i, j = np.unravel_index(np.argmin(((x[a][:, None] - x[b])**2).sum(axis=2)), (2000, 2000))
+        assert expected == (pytest.approx(((x[a[i]] - x[b[j]])**2).sum(), rel=1e-12), a[i], b[j])

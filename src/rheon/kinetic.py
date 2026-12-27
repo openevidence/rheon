@@ -126,7 +126,6 @@ class Harmonics:
     lower: float
     upper: float
     modes: int
-    edge_gap: float
     bounds: np.ndarray
 
     @property
@@ -142,10 +141,6 @@ class Harmonics:
     def right(self):
         """Markov eigenfunctions normalized in stationary probability."""
         return self.vectors / np.sqrt(self.degree[:, None] / self.degree.sum())
-
-    @property
-    def weights(self):
-        return np.exp(self.time * (self.values - 1))
 
     def frequencies(self):
         """Ranges of harmonics with numerically indistinguishable rates."""
@@ -236,6 +231,5 @@ def harmonics(h, degree, time=None, *, exact=False, device='cpu') -> Harmonics:
     # sign fixed, which also fixes the barycentric coordinate convention.
     u[:, 0] = np.sqrt(degree / degree.sum())
     e[0] = 1.0
-    gap = float(e[-1] - values[rank]) if rank < len(values) else np.inf
     error = _subspace_errors(h, values, vectors, degree, rank, product=product)
-    return Harmonics(e, u, degree, time, lo, hi, len(values), gap, error)
+    return Harmonics(e, u, degree, time, lo, hi, len(values), error)

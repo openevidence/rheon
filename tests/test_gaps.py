@@ -6,7 +6,7 @@ from scipy.special import gammaln
 from scipy.stats import spearmanr
 
 from rheon import Rheon
-from rheon.gaps import Groups, _bridges, _dip, _strays, averaged, gap, groups, together
+from rheon.gaps import Groups, Looks, Plan, _bridges, _Cells, _crossing, _dip, _Line, _Pieces, _strays, averaged, gap, groups, together
 from rheon.geometry import project
 from rheon.support import certify
 
@@ -107,13 +107,15 @@ def test_odds_of_a_gap_on_a_ring_and_on_a_stretch_of_it():
 
 def test_a_dip_must_be_deeper_than_chance_makes_it():
     def odds(few, most, n, small):
-        return np.logaddexp.reduce(_dip(np.array(few, dtype=float), np.array(most, dtype=float), n, small))
+        return np.logaddexp.reduce(_dip(np.array(few, dtype=float), np.array(most, dtype=float), n, small, len(few)))
     assert odds([5], [1], 1000, 200) == -np.inf
     for few, most in ((8, 12), (12, 8), (0, 6)):
         assert odds([few], [most], 1000, 200) < 0
     assert odds([0], [30], 1000, 200) > 0 and odds([1e5], [1e6], 1e7, 1e6) > 1e4
     assert odds([9, 9], [40, 12], 1000, 200) < odds([9], [40], 1000, 200)            # the more volumes are tried, the less one of them shows
     assert odds([5], [30], 10000, 200) < odds([5], [30], 1000, 200)                  # the more places there are, the emptier is the emptiest
+    for few, most in ((1500, 600), (5120, 1317), (163840, 109214), (1e6, 3e5)):      # however many cells there are
+        assert odds([few], [most], 1e7, 1e6) < 0
 
 
 @pytest.mark.parametrize("between, peak, n", [(0, 14, 150), (1, 40, 600), (7, 95, 2000), (30, 45, 600), (12, 900, 20000)])
@@ -276,3 +278,120 @@ def test_a_root_makes_no_order_of_separate_clusters():
     for seed in range(4):
         m = Rheon(device="cpu", random_state=0).fit(_clusters(np.random.default_rng([35, seed]), 5, 10.0, 120), root=0)
         assert m.abstained_, seed
+
+
+def _bent(n, dim, noise, seed):
+    """Cells spread evenly along an S."""
+    rng = np.random.default_rng(seed)
+    way = np.sort(rng.uniform(0, 1, n))
+    z = np.zeros((n, dim))
+    z[:, 0], z[:, 1] = 3 * way, np.sin(2 * np.pi * way)
+    return z + noise * rng.standard_normal((n, dim))
+
+
+@pytest.mark.parametrize("dim,noise,seed", [(3, 0.1, 0), (3, 0.25, 1), (8, 0.25, 1)])
+def test_an_unbroken_path_of_many_cells_stays_whole(dim, noise, seed):
+    """Small pieces beside a way once left only an empty volume to be looked at, however many cells there were."""
+    tree = groups(project(_bent(10000, dim, noise, seed)))
+    assert tree.likely().max() == 0 and tree.way.min(initial=1.0) > 0.8
+
+
+def test_many_clusters_are_told_apart():
+    """The nearest cell of a third cluster must not decide how wide a slice is, nor may one wrong answer lead to the next."""
+    rng = np.random.default_rng(0)
+    centers = rng.standard_normal((20, 30)) * 8 / np.sqrt(60)
+    kind = rng.integers(0, 20, 3000)
+    p = project(centers[kind] + rng.standard_normal((3000, 30)))
+    found = groups(p).likely()
+    table = np.zeros((20, found.max() + 1))
+    np.add.at(table, (kind[p.order], found), 1)
+    assert found.max() + 1 == 20 and table.max(axis=1).sum() > 0.97 * 3000
+
+
+def test_a_plan_holds_the_sides_of_every_pass_if_all_join():
+    rng = np.random.default_rng(6)
+    for m in (2, 9, 40):
+        size, rank = rng.integers(1, 50, m), rng.permutation(1000)
+        peak = rng.choice(1000, m, replace=False)
+        edges = [(a, b) for a, b in zip(rng.permutation(m)[1:], range(m)) if a != b]
+        # The basins of every piece, and the peak: that of the larger of two that join, or of the denser one if they are equal.
+        pieces, passes, side = _Pieces(size, peak, rank), [], {b: ({b}, peak[b]) for b in range(m)}
+
+        def join(a, b):
+            held = side[a][0] | side[b][0]
+            top = max((side[a], side[b]), key=lambda s: (size[list(s[0])].sum(), -rank[s[1]]))[1]
+            for c in held:
+                side[c] = held, top
+
+        if m == 40:                 # Some pieces already hold several basins.
+            for a, b in ((3, 7), (7, 21), (30, 2)):
+                pieces.join(a, b)
+                join(a, b)
+        want = []
+        for a, b in edges:
+            if b in side[a][0]:
+                continue
+            passes.append((0, 1, a, b))
+            want.append(sorted((side[a], side[b]), key=lambda s: -rank[s[1]]))
+            join(a, b)
+        for plan, order in ((Plan.of(pieces, passes), 1), (Plan.of(pieces, passes).turned(), -1)):
+            for r, sides in enumerate(want):
+                first, middle, last = plan.edge[r]
+                for c, (held, top) in enumerate(sides[::order]):
+                    lo, hi = ((first, middle), (middle, last))[c]
+                    assert set(np.flatnonzero((plan.number >= lo) & (plan.number < hi))) == held
+                    assert plan.size[r, c] == size[list(held)].sum()
+                    assert plan.peak[r, c] == top
+
+
+def test_the_wide_volume_lies_where_a_way_crosses():
+    """Strays beside the line are no part of a way: neither do they move the place where it crosses, nor do they fill the volume there."""
+    rng = np.random.default_rng(0)
+    axis, unit = np.eye(5)[0], 2.0**30
+    way = 0.1 * rng.normal(size=(40, 5)) + 0.3 * np.eye(5)[1]
+    far = 0.1 * rng.normal(size=(12, 5)) - 6 * np.eye(5)[2]
+    np.testing.assert_allclose(_crossing(np.r_[way, far], axis, unit), way.mean(axis=0), atol=1e-8)
+    np.testing.assert_allclose(_crossing(way[:1], axis, unit), way[0], atol=1e-8)
+
+
+def test_a_way_can_be_as_thin_as_no_cell_or_one():
+    """The narrowest tube has no width if the cells between two pieces are none, one, or many at one place."""
+    rng = np.random.default_rng(1)
+    side = np.repeat([False, True], 60)
+    y = 0.2 * rng.normal(size=(120, 4)) + np.where(side, 1.0, 0.0)[:, None] * np.eye(4)[0]
+    cells = _Cells(y, np.ones(4), np.zeros(120, dtype=np.int64))
+    middle, along = np.stack([y[~side].mean(axis=0), y[side].mean(axis=0)]), y[:, 0] - y[~side, 0].mean()
+    line = _Line(9.0, 2.0**30, y, side, lambda: y[:0], middle, np.eye(4)[0], 1.0, np.sort(along), np.argsort(along), 0.16)
+    looks = object.__new__(Looks)                       # only the cells are asked for
+    looks.cells = cells
+    for between in (y[:0], y[:1], np.repeat(y[:1], 9, axis=0)):
+        assert np.isfinite(looks.empty(line, between))
+
+
+def test_the_nearest_of_copies_is_near():
+    """Rounding can put copies of one cell beyond the mean of their own distances, and then a way would cross them nowhere."""
+    rng = np.random.default_rng(2)
+    for _ in range(300):
+        n, d = int(rng.integers(2, 40)), int(rng.integers(2, 6))
+        cell, axis = 0.3 * rng.standard_normal(d), rng.standard_normal(d)
+        np.testing.assert_allclose(_crossing(np.tile(cell, (n, 1)), axis / np.linalg.norm(axis), 2.0**40), cell, atol=1e-11)
+
+
+@pytest.mark.parametrize("bridge", [False, True])
+def test_knots_of_copies_look_the_same_from_everywhere(bridge):
+    """A knot of copies between two groups is its own middle and has no width: what is found must not hang on how that is rounded."""
+    for seed in range(5):
+        rng = np.random.default_rng([seed, 9])
+        d, n = int(rng.integers(2, 8)), int(rng.integers(20, 150))
+        first = np.eye(d)[0]
+        x = [rng.standard_normal((200, d)) - 5 * first, rng.standard_normal((200, d)) + 5 * first, np.tile(0.3 * rng.standard_normal(d), (n, 1))]
+        if bridge:
+            x.append(np.linspace(-4, 4, 40)[:, None] * first + 1.2 * np.eye(d)[1] + 0.1 * rng.standard_normal((40, d)))
+        x, found = np.vstack(x), []
+        for turn in range(4):
+            q, order = np.linalg.qr(rng.standard_normal((d, d)))[0], rng.permutation(len(x))
+            tree = groups(project(x[order] @ q) if turn else project(x))
+            found.append((np.sort(tree.way), np.sort(np.bincount(tree.likely()))))
+        for way, size in found[1:]:
+            np.testing.assert_allclose(way, found[0][0], atol=1e-7)
+            np.testing.assert_array_equal(size, found[0][1])

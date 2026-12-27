@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 import gc
 import json
 import warnings
@@ -11,7 +12,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
-from .arrival import Arrival, boundary_order, conditioned, midrank, unit_interval
+from .arrival import Arrival, Axes, midrank, unit_interval
 from .counts_null import _is_poisson_compositional_null, resolve_counts_matrix
 from .device import action, cuda_array
 from .drivers import rank_driver_genes, score_switch_genes
@@ -150,34 +151,35 @@ def _from_root(arrival: np.ndarray, start: list[int]) -> np.ndarray:
     return distance
 
 
-def _motion(y, device, near):
+def _motion(y, device, near, rings=()):
     """Use the same contacts for the transition graph and for tract averages."""
     if near is not None and near.packed is not None:
         from ._motion import motion
 
-        result = motion(near.packed, y)
+        result = motion(near.packed, y, rings)
         if result is not None:
             return result
     local = neighborhood(y, device=device, near=near)
-    graph = transport(y, local, consume_directed=True)
+    graph = transport(y, local, consume_directed=True, rings=rings)
     duplicates = np.flatnonzero(local.squared[:, 0] == 0.0)
     local.squared = np.empty((0, 0), dtype=np.float64)
     return local, graph, duplicates
 
 
-def _root_distance(X, population: Projection, root: list[int], device: str, near: Contacts | None = None) -> np.ndarray:
+def _root_distance(X, population: Projection, root: list[int], device: str, near: Contacts | None = None, rings=()) -> np.ndarray:
     """How far every cell is from the root: ranks of arrival there, averaged over neighborhoods, on one graph of all cells.
 
     Pieces that no edge joins are joined at their closest pairs, so every cell has a distance, whether it takes part in an order or not.
     """
-    places, at, _ = locations(X, population)
+    places, at, one = locations(X, population, device=device)
     n, y, start = len(places.order), places.metric(), _places(root, at, places.order)
     if n < 3 or not y.shape[1]:
         distance = np.ones(n)
         distance[start] = 0.0
         distance = places.inverse_rows(distance)
     else:
-        local, graph, dup_idx = _motion(y, device, near)
+        rings = [(phase if at is None else phase[one])[places.order] for phase in rings]
+        local, graph, dup_idx = _motion(y, device, near, rings)
         walk = Arrival(graph, local, device=device)
         distance = places.inverse_rows(_from_root(local.average(walk.ranks(start) / (n + 1)), start))
         if at is None:
@@ -237,6 +239,13 @@ def _joined(near, eligible) -> np.ndarray:
     return connected_components(sparse.csr_matrix((np.ones(near.size, dtype=np.int8), near.ravel(), indptr), shape=(n, n)), directed=False)[1]
 
 
+def _among(at, values):
+    """These values in the rows `at`, and zero in all others."""
+    out = np.zeros((len(at), *values.shape[1:]))
+    out[at] = values
+    return out
+
+
 def _partition_components(X, population: Projection, *, device: str = "cpu", near: Contacts | None = None) -> list[np.ndarray]:
     """Partition observations into multiplicity-aware components of the nearest neighbors on the mesh.
 
@@ -249,7 +258,7 @@ def _partition_components(X, population: Projection, *, device: str = "cpu", nea
     n = len(population.order)
     if n < 4 or population.scores.shape[1] == 0:
         return [np.arange(n, dtype=np.int64)]
-    p_all, sim_all, _ = locations(X, population)
+    p_all, sim_all, _ = locations(X, population, device=device)
     n_sites = len(p_all.order)
     if n_sites <= 1:
         return [np.arange(n, dtype=np.int64)]
@@ -359,11 +368,11 @@ class _Part:
         return None if self.index is None else np.bincount(self.index)[self.places.order]
 
 
-def _part(X, cells=None) -> _Part:
-    cells = project(X) if cells is None else cells
+def _part(X, cells=None, *, device="cpu") -> _Part:
+    cells = project(X, device=device) if cells is None else cells
     if X.shape[0] < 3 or cells.scores.shape[1] == 0:
         return _Part(cells, cells)
-    return _Part(cells, *locations(X, cells))
+    return _Part(cells, *locations(X, cells, device=device))
 
 
 class Rheon:
@@ -387,28 +396,30 @@ class Rheon:
         comp_id: int,
         part: _Part,
         support: Support,
-        loops: tuple[int, np.ndarray, np.ndarray] | None = None,
+        loops: tuple[int, np.ndarray, np.ndarray, list[np.ndarray]] | None = None,
         factored_velocity: bool | None = None,
         keep_local_for_align: bool = False,
     ) -> dict:
         """Solve the active cells of a component.
 
         A cell is active if `support` shows an order there or if a loop runs through its group. A root is no evidence, but an order that is there begins in
-        the group of the root. If only some cells are active, they are solved by themselves: `loops` then holds the number of loops and the phases of these
-        cells, and all of them are active.
+        the group of the root. If only some cells are active, they are solved by themselves: `loops` then holds the number of loops, the phases of these cells
+        and those on every ring, and all of them are active.
         """
         n_c, d = X_c.shape
         root_set = set(root_local) if root_local is not None else set()
         pop_c, p, site_index_map, representatives = part.cells, part.places, part.index, part.representatives
         if loops is None:
-            n_cyc, cyc_phase, loop_weight = detect_cycles(p, tree=part.tree, device=device, return_weight=True)
+            rings = []
+            n_cyc, cyc_phase, loop_weight = detect_cycles(p, tree=part.tree, device=device, return_weight=True, rings=rings)
             # A closed loop has no first cell, so the certificate for an order can miss it. It counts by its own evidence.
             live = (support.evidence >= 1) | np.isfinite(cyc_phase)
             if live.any() and root_local is not None:
                 group, start = part.tree.likely(), root_local if site_index_map is None else site_index_map[root_local]
                 live |= np.isin(group, group[np.isin(p.order, start)])
         else:
-            n_cyc, phase_c, weight_c = loops
+            n_cyc, phase_c, weight_c, rings = loops
+            rings = [(phase if representatives is None else phase[representatives])[p.order] for phase in rings]
             cyc_phase = (phase_c if representatives is None else phase_c[representatives])[p.order]
             loop_weight = (weight_c if representatives is None else weight_c[representatives])[p.order]
             live = np.ones(len(p.order), dtype=bool)
@@ -435,7 +446,7 @@ class Rheon:
                     is_counts_null = True
                     is_active = False
                     live = np.zeros(len(p.order), dtype=bool)
-                    n_cyc = 0
+                    n_cyc, rings = 0, []
                     cyc_phase = np.full(len(p.order), np.nan, dtype=np.float64)
                     loop_weight = np.zeros(len(p.order), dtype=np.float64)
                     static_reason = "poisson_compositional_null"
@@ -491,6 +502,7 @@ class Rheon:
             vel_prior_weight=0.0,
             kinetic_rank=0,
             vel_graph=None,
+            rings=[_expand(p.inverse_rows(phase)) for phase in rings],
         )
 
         if live.all():
@@ -498,25 +510,24 @@ class Rheon:
             if n_sites > 4096:
                 gc.collect()
             anchor_list = None if root_local is None else _places(root_local, site_index_map, p.order)
-            local, graph, dup_idx = _motion(y, device, part.near)
+            local, graph, dup_idx = _motion(y, device, part.near, rings)
             part.near = None
             del y
             modes = harmonics(graph.for_modes(device), graph.degree, graph.life, device=device)
             walk = Arrival(graph, local, device=device)
             graph.symmetric = None
-            order = boundary_order(walk, modes)
-            clock = midrank(order.potential, device=device) / (n_sites + 1)
-            rank = None
-            if anchor_list is not None:
+            axes, rank = Axes(walk, modes), None
+            has_prior = (lbl_s is not None) or (pot_s is not None) or (vel_s is not None)
+            if anchor_list is None:
+                axis_signed = axes.main(need_sign=True)
+                axis_used = axes.main(need_sign=False) if (has_prior and not np.any(axis_signed)) else axis_signed
+                clock = midrank(axis_used, device=device) / (n_sites + 1)
+            else:
+                axis_signed = None
                 rank = walk.ranks(anchor_list)
-                arrival_f = local.average(rank / (n_sites + 1))
-                comp_out["root_distance"] = _expand(p.inverse_rows(_from_root(arrival_f, anchor_list)))
-                if order.pole is None:
-                    # Symmetric tied poles cancel in order.potential; use arrival field directly
-                    clock = unit_interval(arrival_f)
-                else:
-                    clock = conditioned(arrival_f, clock, anchor_list)
-                del arrival_f
+                clock = local.average(rank / (n_sites + 1))
+                comp_out["root_distance"] = _expand(p.inverse_rows(_from_root(clock, anchor_list)))
+                clock = clock + axes.beside(anchor_list)
 
             direction, tests, weight, circ_oriented = orientation(
                 graph, clock, p, lbl_s, pot_s, vel_s,
@@ -524,8 +535,11 @@ class Rheon:
                 loop_weight=loop_weight if n_cyc > 0 else None,
                 return_circ=True,
             )
-            if anchor_list is None and direction < 0:
-                clock = 1.0 - clock
+            if anchor_list is None:
+                if direction < 0:
+                    clock = 1.0 - clock
+                elif direction == 0 and has_prior and not np.any(axis_signed):
+                    clock = np.full(n_sites, 0.5)
             clock = unit_interval(clock)
 
             w_grad_v = float(weight.get("velocity", 0.0))
@@ -544,7 +558,7 @@ class Rheon:
             clock_oriented = bool(anchor_list is not None or direction != 0)
             oriented = bool(clock_oriented)
             kinetic_rank = int(modes.rank)
-            del modes, order
+            del modes, axes
             batch = endpoint_sets(walk, clock, p.metric(), anchor_list, rank, clock_oriented)
             del walk, rank
             with hold_scores(graph, p):
@@ -644,12 +658,13 @@ class Rheon:
                 resolved_counts=None,
                 device=device,
                 comp_id=comp_id,
-                part=_part(X_c[cells]),
+                part=_part(X_c[cells], device=device),
                 support=replace(support, evidence=None),
                 loops=(
                     n_cyc,
                     _expand(p.inverse_rows(cyc_phase))[cells],
                     _expand(p.inverse_rows(loop_weight))[cells],
+                    [phase[cells] for phase in comp_out["rings"]],
                 ),
                 factored_velocity=factored_velocity,
                 keep_local_for_align=keep_local_for_align,
@@ -794,8 +809,8 @@ class Rheon:
             return self
 
         from ._prepare import _prepare
-        population = _prepare(X, device, project)
-        whole = _part(X, population)
+        population = _prepare(X, device, partial(project, device=device))
+        whole = _part(X, population, device=device)
         whole.meet(device)
         comp_indices = _partition_components(X, population, device=device, near=whole.near)
 
@@ -807,7 +822,7 @@ class Rheon:
             raise ValueError("potency_prior length must match the number of observations")
 
         # Whatever any group shows is weighed against all groups of all components.
-        parts = [whole] if len(comp_indices) == 1 else [_part(X[ix]) for ix in comp_indices]
+        parts = [whole] if len(comp_indices) == 1 else [_part(X[ix], device=device) for ix in comp_indices]
         if root_list is None and len(parts) > 1:
             whole.near = None
         for part in parts:
@@ -958,11 +973,14 @@ class Rheon:
                                                 local=loc_vg, factored=isinstance(c["velocity"], Velocity),
                                                 device=device,
                                             )
-                                            if isinstance(v_new_site, Velocity):
+                                            moves = np.isin(ix, vg["orig_idx"])     # A component can hold static cells beside the ring.
+                                            if not isinstance(v_new_site, Velocity):
+                                                c["velocity"] = _among(moves, v_new_site if sim_vg is None else v_new_site[sim_vg])
+                                            elif moves.all():
                                                 c["velocity"] = Velocity(v_new_site.left, v_new_site.right, sim_vg)
                                             else:
-                                                c["velocity"] = v_new_site if sim_vg is None else v_new_site[sim_vg]
-                                            c["growth_rate"] = g_new_site if sim_vg is None else g_new_site[sim_vg]
+                                                c["velocity"] = Velocity(_among(moves, v_new_site.left if sim_vg is None else v_new_site.left[sim_vg]), v_new_site.right)
+                                            c["growth_rate"] = _among(moves, g_new_site if sim_vg is None else g_new_site[sim_vg])
                                         else:
                                             c["velocity"] = Velocity(-c["velocity"].left, c["velocity"].right, c["velocity"].rows) if isinstance(c["velocity"], Velocity) else -c["velocity"]
                             else:
@@ -1062,7 +1080,12 @@ class Rheon:
                 # One component whose cells all take part in an order has been solved on the graph of all cells already.
         root_distance = None if root_list is None else comp_results[0]["root_distance"] if len(comp_results) == 1 else None
         if root_list is not None and root_distance is None:
-            root_distance = _root_distance(X, population, root_list, device, whole.near)
+            rings = []
+            for c in comp_results:
+                for phase in c["rings"]:
+                    rings.append(np.full(n, np.nan))
+                    rings[-1][c["orig_idx"]] = phase
+            root_distance = _root_distance(X, population, root_list, device, whole.near, rings)
 
         sites_out = np.concatenate(fate_sites_list) if fate_sites_list else np.empty(0, dtype=np.int64)
         support_out = np.concatenate(fate_support_list) if fate_support_list else np.empty(0, dtype=np.float64)
@@ -1092,7 +1115,7 @@ class Rheon:
                 self._clock = None
                 self._beta = 0.0
         else:
-            p_glob, _, rep_glob = locations(X, population)
+            p_glob, _, rep_glob = locations(X, population, device=device)
             self._projection = p_glob
             site_rows_out = rep_glob
             self._graph = None

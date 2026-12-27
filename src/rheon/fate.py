@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy import sparse
-from scipy.sparse.csgraph import minimum_spanning_tree
+from scipy.sparse.csgraph import breadth_first_order, minimum_spanning_tree
 from scipy.special import xlogy
 
 from .arrival import Arrival, _gpu_batched_cg
@@ -400,6 +400,25 @@ def endpoint_sets(walk, clock, x, root, rank, oriented):
         batch.append((chart, found, [end.cells[np.argsort(-order[end.cells], kind="stable")[:tract_size(walk.n)]] for end in found]))
     return batch
 
+def levelled(chart, weight, ends, device):
+    """The chart without tops that are no ends: from every cell a way leads to an end on which it never falls.
+
+    Such a top is an unevenness of the front, but walkers that climb the chart would stay there for ever. So it is cut down to the pass over which the best way
+    leads on to an end: the one whose lowest place is the highest. All best ways run along the spanning tree of the passes.
+    """
+    n = len(chart)
+    height = np.unique(chart, return_inverse=True)[1].astype(np.int64)
+    passes, row, col = _arm_tree(int(height.max()) - height, weight, device)
+    # The ends are one place: they hang on one more node, from which the tree is followed.
+    tree = sparse.csr_matrix((np.r_[passes, np.full(len(ends), 0.5)], (np.r_[row, ends], np.r_[col, np.full(len(ends), n)])), shape=(n + 1, n + 1))
+    before = breadth_first_order(minimum_spanning_tree(tree), n, directed=False)[1]
+    before[n] = n
+    # The lowest place on the way so far, which is twice as long after every step.
+    level = np.r_[chart, np.inf]
+    while np.any(before != n):
+        level, before = np.minimum(level, level[before]), before[before]
+    return level[:n]
+
 
 def absorb(graph, batch, device):
     """Combine the same one or two orders, preserving their original order."""
@@ -411,7 +430,8 @@ def absorb(graph, batch, device):
             accept = np.zeros((len(chart), len(found)))
             for j, tract in enumerate(last):
                 accept[tract, j] = 1
-            share = committors(tilted(graph, chart, mobility(graph, chart, graph.life)), sparse.csr_matrix(accept), graph.life, device=device) / len(batch)
+            level = levelled(chart, graph.structure() if isinstance(graph, Resident) else graph.weight, np.flatnonzero(accept.any(axis=1)), device)
+            share = committors(tilted(graph, level, mobility(graph, chart, graph.life)), sparse.csr_matrix(accept), graph.life, device=device) / len(batch)
         for end, tract, column in zip(found, last, share.T):
             same = next((j for j, known in enumerate(tracts) if np.isin(tract, known).any()), None)
             if same is None:

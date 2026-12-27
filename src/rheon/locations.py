@@ -77,7 +77,7 @@ def _representatives(index, size):
     return representatives
 
 
-def locations(x, population):
+def locations(x, population, *, device="cpu"):
     """One geometric measurement per distinguishable observed position.
 
     The original empirical distribution, including visit multiplicities,
@@ -91,7 +91,7 @@ def locations(x, population):
     if m == n:
         return population, None, None
     index = population.inverse_rows(sites)
-    return project(_means(x, index, count), visits=count), index, _representatives(index, m)
+    return project(_means(x, index, count), visits=count, device=device), index, _representatives(index, m)
 
 
 def kinetic_sites(p, index, representatives):

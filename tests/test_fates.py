@@ -4,10 +4,10 @@ import pytest
 from scipy import sparse
 from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.spatial.distance import cdist
-from scipy.stats import rankdata
+from scipy.stats import rankdata, spearmanr
 
 from rheon import Rheon
-from rheon.fate import arms
+from rheon.fate import arms, levelled
 from rheon.graph import tract_size
 
 
@@ -206,3 +206,50 @@ def test_exact_symmetry_and_repeated_eigenspace_invariance():
     Pr = mr.fate_probs_
     errs_r = [min(float(np.max(np.abs(P0[:, j] - Pr[:, k]))) for k in range(3)) for j in range(3)]
     assert max(errs_r) < 1e-7, errs_r
+
+
+def _ring(n, dims, seed, noise, thin):
+    """A closed ring with two opposite stretches that hold only this share of the cells of the others, and one of its cells."""
+    rng = np.random.default_rng([seed, n, dims])
+    t = []
+    while len(t) < n:
+        u = rng.uniform(0, 1, 4 * n)
+        beside = np.min([np.abs((u - at + 0.5) % 1 - 0.5) for at in (0.13, 0.62)], axis=0)
+        t += u[rng.uniform(0, 1, 4 * n) < np.where(beside < 0.05, thin, 1.0)].tolist()
+    t, turn = np.array(t[:n]), np.linalg.qr(rng.standard_normal((dims, 3)))[0].T
+    x = np.c_[np.cos(2 * np.pi * t), np.sin(2 * np.pi * t), 0.25 * np.sin(4 * np.pi * t)] @ turn
+    return x + noise * rng.standard_normal((n, dims)), t, int(rng.integers(n))
+
+
+def test_levelled_charts_fall_nowhere_on_the_best_way_to_an_end():
+    rng = np.random.default_rng(7)
+    for _ in range(40):
+        n = int(rng.integers(5, 60))
+        w = np.triu(rng.random((n, n)) < 0.1, 1)
+        w[rng.integers(0, np.arange(1, n)), np.arange(1, n)] = True
+        chart, ends = np.round(rng.random(n), int(rng.integers(1, 4))), np.unique(rng.integers(0, n, 3))
+        # The lowest place on the best way, found by going on from all ends at once until nothing gets better.
+        best = np.where(np.isin(np.arange(n), ends), chart, -np.inf)
+        for _ in range(n):
+            best = np.maximum(best, np.minimum(chart, np.where(w | w.T, best, -np.inf).max(axis=1)))
+        np.testing.assert_array_equal(levelled(chart, sparse.csr_matrix((w | w.T) * 1.0), ends, "cpu"), best)
+
+
+def test_walkers_are_not_caught_at_a_top_that_is_no_end():
+    """Both arms of this ring lead to the same end, across a gap over which no two cells are neighbors of each other."""
+    x, t, root = _ring(3000, 50, 6, 0.025, 0.1)
+    m = Rheon(device="cpu", random_state=0).fit(x, root=root)
+    np.testing.assert_allclose(m.fate_probs_.sum(axis=1), 1.0, atol=1e-9)
+    if m.n_fates_ > 1:
+        way = np.abs((t[:, None] - t[m.fate_sites_] + 0.5) % 1 - 0.5)
+        across = np.abs((t - t[root] + 0.5) % 1 - 0.5) > 0.45
+        assert np.mean(m.fate_probs_[across, np.argmin(way[across], axis=1)]) > 0.9
+
+
+@pytest.mark.parametrize("dims, seed, noise", [(10, 0, 0.04), (50, 1, 0.025)])
+def test_a_closed_ring_leads_away_from_the_root_on_both_sides(dims, seed, noise):
+    """Neighbors join the pieces of a ring like a tree: they leave one gap open, and all cells would follow each other in one direction from there on."""
+    x, t, root = _ring(1000, dims, seed, noise, 0.05)
+    m = Rheon(device="cpu", random_state=0).fit(x, root=root)
+    assert m.n_cycles_ == 1
+    assert spearmanr(m.root_distance_, np.abs((t - t[root] + 0.5) % 1 - 0.5))[0] > 0.98

@@ -1,7 +1,6 @@
 """Regression tests for large-N fates, balanced count/binary nulls, ChebyshevRest bounds, and solver guards."""
 from __future__ import annotations
 
-import types
 import numpy as np
 import pytest
 from scipy import sparse
@@ -12,7 +11,6 @@ from rheon.device import DeviceCSR
 from rheon.geometry import project
 from rheon.spectral import _sparse_eigsh, spectrum as spectral_spectrum
 from rheon.walk import ChebyshevRest, Modes, View, _ChebyshevTraceBasis
-from rheon._positive import log_resolvent_polish
 
 
 def _make_fork(n: int, seed: int = 0) -> tuple[np.ndarray, int]:
@@ -197,29 +195,6 @@ def test_spectral_sparse_eigsh_unwraps_device_csr_cleanly(monkeypatch):
     req = spectral_spectrum(stub, None, device="cpu", connected=True)
     e2, x2 = req(4)
     assert len(e2) >= 4 and np.all(np.isfinite(e2))
-
-
-def test_log_resolvent_polish_guards_large_borrowed_nonfp64():
-    class FakeCP:
-        float64 = np.float64
-        class cuda:
-            class memory:
-                class OutOfMemoryError(RuntimeError):
-                    pass
-
-    for kwargs in (
-        {"large": True, "borrowed": False, "dtype": np.float64},
-        {"large": False, "borrowed": True, "dtype": np.float64},
-        {"large": False, "borrowed": False, "dtype": np.float32},
-    ):
-        p_stub = types.SimpleNamespace(
-            cp=FakeCP,
-            shape=(10, 10),
-            large=kwargs["large"],
-            borrowed=kwargs["borrowed"],
-            data=types.SimpleNamespace(dtype=kwargs["dtype"]),
-        )
-        assert log_resolvent_polish(p_stub, np.array([0]), 0.1) is None
 
 
 def test_graph_stable_topk_breaks_ties_by_original_col_ids():

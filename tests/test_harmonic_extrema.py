@@ -17,7 +17,7 @@ def _modes(a, leading, rotate):
     e = np.diag(w.T @ h @ w)
     errors = _subspace_errors(sparse.csr_matrix(h), e, w, degree, leading)
     return Harmonics(e[:leading], w[:, :leading], degree, 1., float(leading),
-                     float(leading), len(e), e[leading-1] - e[leading], errors)
+                     float(leading), len(e), errors)
 
 
 def test_extrema_on_a_line_with_a_light_satellite():

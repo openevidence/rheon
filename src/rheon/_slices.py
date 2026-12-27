@@ -1,9 +1,12 @@
 """Integer counts for density slices, on complete batches of planned passes.
 
 This module never tests a dip. It returns exactly the two integer counts
-in each volume of the pass and its first peak, or no answer. The caller
-checks the actual side identities before using them. A pass requiring the
-second peak still has access to the original ballots.
+in the two volumes of each slice at the pass and at its first peak, or no
+answer. Then the caller still has access to the original ballots.
+
+Means and scatter are sums of whole numbers, on the host too: they are
+the same in every order. The unit is a power of two, found from the
+radius of the ball; next to a power of two it is in doubt.
 
 Numerical enclosure (binary64):
 
@@ -13,15 +16,13 @@ Numerical enclosure (binary64):
   operations each, the division defining the ball, and both endpoints
   of a comparison by (8*d+32)*EPS. At the smallest distances include
   an absolute term of that size times the smallest normal. Recheck all
-  memberships. At the lower peak also prove the exact distance order
-  before calling the original principal-axis routine on the host.
+  memberships.
 * Measure the remaining distances in units of twice the radius so that
   each displacement has norm < 1. Keep a square root of exponent range
-  on both sides for intermediate squares. The norm of the absolute sum
-  of j displacement vectors is at most j. Thus mu = 2*(j+4)*EPS bounds
-  the difference of two means (two summation orders, division and unit
-  conversion). With e = (2*d+4)*EPS for one feature reduction, the
-  difference of two side separations is bounded by delta = 2*mu+4*EPS
+  on both sides for intermediate squares. The sums behind a mean are
+  the same, so mu = 4*EPS bounds the difference of two means (division
+  and unit conversion). With e = (2*d+4)*EPS for one feature reduction,
+  the difference of two side separations is bounded by delta = 2*mu+4*EPS
   as a vector, and by delta+6*e as a length (two norms, length <= 2).
 * Unit vectors differ by at most twice the vector error divided by a
   lower bound on length, plus two norm and division errors per vector.
@@ -36,7 +37,11 @@ Numerical enclosure (binary64):
   (twice the bounds 2 and 4 on offset and projection, with room for
   subtraction). Include 64*e for the two squared norms, products,
   differences and radius multiplications on both sides. A minimum
-  preserves a uniform error bound. Compare only disjoint intervals.
+  preserves a uniform error bound. So does a mean, up to one unit of
+  rounding for each term that is added in turn, on 128 threads here and
+  in pairs of runs on the host. Compare only disjoint intervals. Where a
+  way crosses is a mean of whole numbers over cells whose distances are
+  surely below or above such a mean: the same on both sides.
 """
 from __future__ import annotations
 
@@ -68,7 +73,7 @@ def _balls(cp, source, labels, sites, end, points, peaks, limits, same):
     bits = (3*m-1).bit_length()
     # Share the candidate range of each pair of ballots among teams
     # of 256 threads. Only the high bits enter the proposed sort.
-    teams = (size+256*m-1)//(256*m)
+    teams = min(65535, max(1, (size+256*m-1)//(256*m)))
     run('keys')((2*m, teams), (256,), (
         source, labels, sites, upload(cp, end, np.int32), points, peaks, limits,
         dist, key, np.int32(n), np.int32(d), np.int32(bits), group))
@@ -91,27 +96,50 @@ def _balls(cp, source, labels, sites, end, points, peaks, limits, same):
     return ids, tags, bounds, radius, failed
 
 
-def measure(cp, x, source, labels, sites, end, points, peaks, limits, same, rows, k, principal):
+def _principal(cp, source, ids, ranges, peaks, squared, skip):
+    """The first principal axis of the cells in every ball around a peak, as on the host."""
+    from .gaps import SQUARE_BITS, _unit, principal
+
+    m, d = peaks.shape
+    run = _module().get_function
+    total = cp.zeros((m, d+1, d+1), cp.int64)
+    longest = min(1 << 17, int((ranges[:, 5]-ranges[:, 4]).max(initial=0)))
+    z = cp.empty((longest, d+1), cp.float64)
+    for q in np.flatnonzero(~skip).tolist():
+        lo, hi = ranges[q, 4:].tolist()
+        for a in range(lo, hi, longest):
+            rows = z[:min(longest, hi-a)]
+            run('rows')(((rows.size+127)//128,), (128,), (
+                source, ids[a:], peaks[q], np.float64(_unit(squared[q], SQUARE_BITS)), rows, *map(np.int32, (source.shape[1], d, rows.size))))
+            part = cp.dot(rows.T, rows)
+            run('accumulate')(((part.size+127)//128,), (128,), (part, total[q], np.int64(part.size)))
+    total, axes = total.get(), np.zeros((m, d))
+    for q in np.flatnonzero(~skip).tolist():
+        axes[q] = principal(total[q, :d, :d], total[q, :d, d], int(total[q, d, d]))
+    return axes
+
+
+def measure(cp, x, source, labels, sites, end, points, peaks, limits, same, small, k):
     """Measure every planned slice; a negative first count means it is absent."""
+    from .gaps import _unit, mean_bits
+
     run = _module().get_function
     m, d = points.shape
     size, n = len(sites), len(x)
     ids, tags, bounds, radius, failed = _balls(cp, source, labels, sites, end, points, peaks, limits, same)
-    index, ranges, skip = ids.get(), bounds.get(), failed.get()
-    axes = np.zeros((m, d))
-    for q in range(m):
-        if not skip[q]:
-            lo, hi = ranges[q, 4:]
-            axes[q] = principal(x[index[lo:hi]] - x[rows[q, 4]])
-    del index
-    directions = upload(cp, axes)
+    skip = failed.get() != 0
+    squared = np.where(skip, 1.0, radius.get())
+    part = np.frexp(np.sqrt(squared))[0]
+    skip |= np.minimum(part - 0.5, 1 - part) < (8*d+32)*EPS
+    failed, unit = upload(cp, skip, np.int32), upload(cp, _unit(squared, mean_bits(n)))
+    directions = upload(cp, _principal(cp, source, ids, bounds.get(), peaks, squared, skip))
     shape = np.int32(n), np.int32(d)
     left, axis = cp.empty_like(directions), cp.empty_like(directions)
     info = cp.empty((m, 4), cp.float64)
     run('means')((m, d), (128,), (
-        source, ids, bounds, labels, limits, points, radius, failed, left, axis, *shape))
+        source, ids, bounds, labels, limits, points, radius, unit, failed, left, axis, *shape))
     run('direction')(((m+127)//128,), (128,), (
-        bounds, radius, directions, failed, axis, info, np.int32(m), np.int32(d)))
+        radius, directions, failed, axis, info, np.int32(m), np.int32(d)))
     position = cp.empty(size, cp.float64)
     key = cp.empty_like(position)
     run('project')(((size+127)//128,), (128,), (
@@ -119,8 +147,7 @@ def measure(cp, x, source, labels, sites, end, points, peaks, limits, same, rows
         position, key, failed, *shape, np.int32(size)))
     order = cp.argsort(key).astype(cp.int64, copy=False)
     del key, tags
-    largest = int(np.min(rows[:, 6:8], axis=1).max())
-    levels = (largest//k).bit_length()+1  # 0, k, 2k, 4k, ...
+    levels = (int(small.max())//k).bit_length()+1  # 0, k, 2k, 4k, ...
     slots = m*levels
     step = np.int32(k), np.int32(levels)
     chosen = cp.empty(slots, cp.int32)
@@ -129,11 +156,16 @@ def measure(cp, x, source, labels, sites, end, points, peaks, limits, same, rows
     center = cp.empty((slots, 2, d), cp.float64)
     run('centers')(((slots*d+3)//4,), (128,), (
         source, ids, bounds, points, peaks, info, position, order, chosen, edge,
-        failed, center, *shape, *step, np.float64(same), np.int32(slots*d)))
-    data = cp.empty((m, levels, 2), cp.int32)
+        unit, failed, center, *shape, *step, np.float64(same), np.int32(slots*d)))
+    far, mean, place = cp.empty(size, cp.float64), cp.empty(slots, cp.float64), cp.empty((slots, d), cp.float64)
+    run('away')((slots,), (128,), (source, ids, bounds, points, info, axis, order, chosen, failed, far, mean, *shape, *step))
+    run('crossings')(((slots*d+3)//4,), (128,), (
+        source, ids, bounds, points, info, order, chosen, far, mean, unit, place, *shape, *step, np.int32(slots*d)))
+    data = cp.empty((m, levels, 4), cp.int32)
     run('volumes')((slots,), (128,), (
-        source, ids, bounds, points, peaks, info, axis, directions, position, order,
-        chosen, edge, center, failed, data, *shape, *step, np.float64(same)))
+        source, ids, bounds, points, peaks, info, left, axis, directions, position, order,
+        chosen, edge, center, place, failed, data, *shape, *step, np.float64(same)))
     result = data.get()
     result[failed.get() != 0] = -1
-    return result
+    # At the pass and at the peak, up to other pieces and as wide as its own, for every slice.
+    return result.reshape(m, levels, 2, 2).transpose(0, 2, 3, 1)

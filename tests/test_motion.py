@@ -93,3 +93,17 @@ def test_complete_recovery(gpu, monkeypatch):
     assert isinstance(again, graph.Neighborhood) and seen == [Tracts, _Edges]
     _same(other, original)
     np.testing.assert_array_equal(dup, again_dup)
+
+
+def test_rings_are_closed_as_on_the_host(gpu):
+    """Two arcs of a ring whose ends no two mutual neighbors join."""
+    rng = np.random.default_rng(3)
+    phase = np.r_[rng.uniform(0.1, np.pi - 0.1, 300), rng.uniform(np.pi + 0.1, 2 * np.pi - 0.1, 300)]
+    x = 8 * np.c_[np.cos(phase), np.sin(phase), np.zeros(600)] + 0.02 * rng.normal(size=(600, 3))
+    near = graph.Contacts.shared(x, device='cuda')
+    _, actual, _ = model._motion(x, 'cuda', near, [phase])
+    dense = graph.neighborhood(x, device='cuda')
+    expected = graph.transport(x, dense, rings=[phase])
+    _same(expected, actual)
+    # The pieces are joined on one side anyway.
+    assert expected.weight.nnz == graph.transport(x, dense).weight.nnz + 2

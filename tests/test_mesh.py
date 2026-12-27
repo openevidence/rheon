@@ -83,8 +83,10 @@ def test_one_search_serves_every_graph_of_the_metric(monkeypatch):
     monkeypatch.setattr(model, "nearest", count)
     m = Rheon(device="cpu").fit(x, root=int(np.argmin(s)))
     assert not m.abstained_ and len(m.components_) == 1
-    # Once in the metric, once in each of the two views that share its axes, and once among the means of tracts, where the arms are told apart.
-    assert [n for n, _ in asked] == [2500] * 4 and asked[0][1] == y.shape[1] == asked[1][1] + asked[2][1] == asked[3][1]
+    # Once along either half of all axes, to measure the noise, once in the metric, once in each of the two views that share its axes, and once among the means
+    # of tracts, where the arms are told apart.
+    assert [n for n, _ in asked] == [2500] * 6 and asked[0][1] + asked[1][1] == x.shape[1]
+    assert asked[2][1] == y.shape[1] == asked[3][1] + asked[4][1] == asked[5][1]
 
 
 def test_apart_only_if_apart_in_both():

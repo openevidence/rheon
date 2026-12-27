@@ -8,15 +8,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from functools import cache, partial
 
 import numpy as np
-from scipy.special import ndtri
 
 from ._order_bounds import for_order
 from .device import cores, cuda_array
 from ._cosine import Coordinates, factor
 from .gaps import averaged, groups, together
-from .geometry import EPS, Projection, blocks, midrank, project, ranks, rows_per_block, squared_norm
+from .geometry import EPS, Projection, blocks, midrank, project, rows_per_block, squared_norm
 from .graph import lifetime, tract_size
 from .walk import Carried, ChebyshevRest, Modes, Rest, View, Walk, _ChebyshevTraceBasis, probes
 
@@ -56,6 +56,7 @@ class Instruments:
     ambiguity: float
     energy_error: float = 0.0
     table: Coordinates | None = None
+    told: float = 1.0
 
     @property
     def contrasts(self):
@@ -85,17 +86,50 @@ class Instruments:
             radius += off[one] * (long[other] + out[other]) + wide[one] * out[other]
         return float(self.inverse @ value) / 2, float(self.inverse @ radius) / 2
 
-    def share(self, explained, overlap):
-        """The part of an overlap that exposure explains, beyond what it would by chance."""
-        return float(np.clip((explained / overlap - self.baseline) / (1 - self.baseline), 0, 1))
+    def contracted_twice(self, a, b):
+        """What exposure on one side and on the other explains of it together, and how much the modes left out may change that."""
+        size = len(self.inverse)
+        left, right = slice(0, size), slice(size, 2 * size)
+        paired = self.table.paired if self.table is not None else np.einsum("ij,ij->j", self.left, self.right)
+
+        def inside(walk):
+            onto, rest = walk.modes.onto, np.sqrt(walk.modes.stray.bounds(walk.half)[2])
+            return (walk.weights[:, None] * onto[:, right]).T @ onto[:, left] - np.diag(walk.flat / walk.room * paired), np.outer(rest[right], rest[left])
+
+        (x, f), (y, g) = inside(a), inside(b)
+        both = np.outer(self.inverse, self.inverse)
+        return float(np.sum(both * x * y.T)), float(np.sum(both * (np.abs(x) * g.T + f * np.abs(y.T) + f * g.T)))
+
+    def split(self, a, b, product, overlap):
+        """The part of an overlap that exposure explains, and what is left if it is taken out of both walks, each for the three bounds of the overlap.
+
+        Let Q project on exposure through its two readings. Of the overlap tr(AB) it explains tr(QAB) = x tr(AB), and tr((1 - Q) A (1 - Q) B) is left: the
+        share 1 - 2 x + y with tr(QAQB) = y tr(AB). For a single motion that is (1 - x)^2, but 1 - x if exposure is one of several motions. A Q that knows
+        nothing is on average a multiple of the identity, `baseline`: only what it does beyond that counts.
+        """
+        if not len(self.inverse):
+            return [(0.0, 1.0)] * 3
+        (once, r), (twice, t), chance = self.contraction(a, b, product), self.contracted_twice(a, b), self.baseline
+        found = []
+        # Where there may be no overlap all of it may be exposure, but the best guess is that nothing needs to be explained.
+        for o, sign, none in zip(overlap, (1, 0, -1), ((1.0, 0.0), (0.0, 1.0), (0.0, 1.0))):
+            if o > 0:
+                x, y = (once + sign * r) / o, (twice - sign * t) / o
+                share = float(np.clip((x - chance) / (1 - chance), 0, 1))
+                none = share, max(0.0, 1 - 2 * share + float(np.clip((y - 2 * chance * x + chance**2) / (1 - chance)**2, 0, share)))
+            found.append(none)
+        return found
 
 
-def _ambiguity(scores, values, noise):
+def _ambiguity(scores, values, noise, whole=None):
     """How surely the cells lie on a sphere in the directions where only noise is left.
 
     On a sphere ||x||^2 = a + b'x, as it is for binary counts, and that alone ties the radius in one view to the radius in the other: a single motion that
     both share may then be no more than exposure. Project out the linear part and compare what varies in the squared radius to the variance 2 sum(v_j^2) of
     Gaussian noise. The squared deficit is a continuous measure, not a p-value.
+
+    So few cells that no direction is left always lie on a sphere, which tells nothing. For a group in larger data `whole` then tells how surely all cells do,
+    since they are measured alike. Else it may be so.
     """
     n, d = scores.shape
     variance = np.minimum(values, noise)
@@ -104,16 +138,16 @@ def _ambiguity(scores, values, noise):
     # Having fitted the mean, covariance spectrum and affine radius,
     # n-1-d residual directions remain. Conditional on that spectrum,
     # fourth and sixth moments of an orthogonal frame give the exact
-    # finite-sample trace floor below. When n-1-d <= 0, n centered
-    # points always lie on a sphere (zero residual degrees of freedom
-    # to refute sphericity), so deficit is 1.0.
+    # finite-sample trace floor below.
+    if n - 1 <= d:
+        return 1.0 if whole is None else whole()
     spread = variance @ variance - variance.sum()**2 / (n + 1)
     floor = 2 * n * (n - 1 - d) / (n + 3) * spread
     energy = squared_norm(scores)
     energy -= energy.mean()
     center = (energy @ scores) / (2 * n * values)
     energy -= scores @ (2 * center)
-    deficit = max(0.0, 1.0 - float(energy @ energy) / floor)**2 if floor > 0 else 1.0
+    deficit = max(0.0, 1.0 - float(energy @ energy) / floor)**2
     return float(deficit / (1.0 + (variance @ (center * center)) / (values.sum() * variance.sum())))
 
 
@@ -146,13 +180,44 @@ def _contrasts(energy, dimension, uncertainty, *, use_torch=False):
     return u[:, s > n * EPS * s[0]]
 
 
-def _instruments(scores, values, noise, k, *, cp=None, device="cpu"):
+def _told(place, energy, uncertainty):
+    """The share of the exposure that the place on an axis tells.
+
+    Both energies measure the exposure, with errors that are independent. So their covariance is its variance, and what their means over the tracts along
+    the axis have in common, beyond what they have by chance, is the part that goes with the place. If the noise is the same everywhere both are nothing but
+    error, so the estimate is shrunk by its own (James and Stein). Where no noise is left to be seen, nothing speaks against an exposure.
+    """
+    if not all(np.ptp(e) for e in energy):
+        return 1.0
+    n = len(place)
+    by, start = np.argsort(place, kind="stable"), np.arange(0, n, tract_size(n))
+    first, second = (_direction(midrank(e, uncertainty))[by] for e in energy)
+    whole, tracts = float(first @ second), len(start)
+    ordered = np.asarray(place, dtype=np.float64)[by]
+    tol = (n * EPS / (1 - n * EPS)) * float(np.max(np.abs(ordered))) if n else 0.0
+    first_t, second_t = first, second
+    if n > 1 and np.any(np.diff(ordered) <= tol):
+        cuts = np.flatnonzero(np.diff(ordered) > tol) + 1
+        starts = np.r_[0, cuts]
+        lens = np.diff(np.r_[starts, n])
+        if np.any(lens > 1):
+            first_t = np.repeat(np.add.reduceat(first, starts) / lens, lens)
+            second_t = np.repeat(np.add.reduceat(second, starts) / lens, lens)
+    apart = float(np.add.reduceat(first_t, start) @ (np.add.reduceat(second_t, start) / np.diff(np.r_[start, n])))
+    apart = (apart * (n - 1) - whole * (tracts - 1)) / max(n - tracts, 1)
+    if apart <= 0:
+        return 0.0
+    return apart / max(whole, apart) * max(0.0, 1 - (tracts - 1) / (n * apart)**2)
+
+
+def _instruments(scores, values, noise, k, *, cp=None, device="cpu", whole=None):
     """Paired energy instruments from the two coordinate parities.
 
     Under isotropic Gaussian noise, coordinates beyond the leading pair have
     expected weighted squared-energy variance 2 sum a_j^2 where a_j = min(1,
     noise/v_j)^2. Subtract this expectation from the observed variance.
-    The remaining share of variance estimates exposure reliability.
+    The remaining share of variance estimates exposure reliability. `whole`
+    is for groups too small to tell whether they lie on a sphere.
     """
     n = len(scores)
     base = np.maximum(values, noise)
@@ -215,7 +280,7 @@ def _instruments(scores, values, noise, k, *, cp=None, device="cpu"):
         s = table.paired
     inverse = np.where(s > floor, s / (s * s + floor * floor), 0.0)
     baseline = float((s * inverse).sum() / (n - 1))
-    return Instruments(first, second, inverse, baseline, r, _ambiguity(scores, values, noise), error, table), total
+    return Instruments(first, second, inverse, baseline, r, _ambiguity(scores, values, noise, whole), error, table, _told(scores[:, 0], energy, error)), total
 
 
 def _bits(common, rank):
@@ -270,19 +335,15 @@ def _compare(modes, lives, instrument, weight, centers, product):
     """
     a, b = (Walk.of(m, life) for m, life in zip(modes, lives))
     overlap, unseen = _overlap(a, b, product, [m.crossing for m in modes])
-    share = [0.0] * 3
-    if len(instrument.inverse):
-        value, radius = instrument.contraction(a, b, product)
-        # Where there may be no overlap all of it may be exposure, but the best guess is that nothing needs to be explained.
-        share = [instrument.share(e, o) if o > 0 else none for e, o, none in zip((value + radius, value, value - radius), overlap, (1.0, 0.0, 0.0))]
     leading = _leading(a, b, product, *unseen) if instrument.ambiguity else (0.0,) * 3
-    exposed = [1 - (1 - x) * (1 - instrument.ambiguity * y) for x, y in zip(share, leading)]
+    share, remains = zip(*((1 - (1 - x) * (1 - instrument.ambiguity * y), left * (1 - instrument.ambiguity * y)**2)
+                           for (x, left), y in zip(instrument.split(a, b, product, overlap), leading)))
 
     def evidence(a, b, overlap, tops):
         """Bits, common share and number of motions: at least, best guess and at most."""
         found = []
-        for x, top, (cosine, rank) in zip(exposed, tops, _alignment(a, b, overlap)):
-            common = weight * top**2 * (1 - x)**2 * cosine
+        for left, top, (cosine, rank) in zip(remains, tops, _alignment(a, b, overlap)):
+            common = weight * top**2 * left * cosine
             found.append((_bits(common, rank), common, rank))
         return found
 
@@ -295,55 +356,7 @@ def _compare(modes, lives, instrument, weight, centers, product):
         top = first.slowest * second.slowest
         tops = top, top, (first.slowest + first.top) * (second.slowest + second.top)
         bits = [centers.average(x, y) for x, (y, _, _) in zip(bits, evidence(first, second, overlap, tops))]
-    return Support(bits[1], bits[0], bits[2], min(len(a.weights), len(b.weights)), max(0.0, common), instrument.reliability, exposed[1], rank)
-
-
-def _spread(x, probability):
-    mean_x = float(np.sum(probability * x))
-    return np.sqrt(float(np.sum(probability * (x - mean_x) ** 2)))
-
-
-def _spacing_grid(mass, k):
-    """For every site the ends of the window of k visits to both sides of its place in the visit distribution, and the same window in a Gaussian."""
-    n = len(mass)
-    total = mass.sum()
-    end = np.cumsum(mass) / total
-    p = end - mass / (2 * total)
-    probability = np.asarray(mass / total, dtype=float)
-    lo = np.maximum(p[0], p - np.longdouble(k) / n)
-    hi = np.minimum(p[-1], p + np.longdouble(k) / n)
-
-    def indices(w):
-        eps = n * np.finfo(end.dtype).eps
-        left = np.searchsorted(end, w - eps)
-        right = np.minimum(n - 1, np.searchsorted(end, w + eps, side="right"))
-        return left, right
-
-    sigma = _spread(ndtri(np.asarray(p, float)), probability)
-    reference = ndtri(np.asarray(hi, float)) - ndtri(np.asarray(lo, float))
-    return probability, sigma, reference, indices(lo), indices(hi)
-
-
-def _weighted_spacing(x, order, radius, visits, k, grid):
-    """Geometric mean width of these windows on sorted coordinates, relative to a Gaussian.
-
-    A window has no width if rounding cannot tell its two ends apart. Sites that it cannot tell from their neighbors share their visits.
-    """
-    if grid is None:
-        mass = np.asarray(visits[order], dtype=np.longdouble)
-        start = np.flatnonzero(np.r_[True, np.diff(x) > 2 * radius])
-        size = np.diff(np.r_[start, len(x)])
-        grid = _spacing_grid(np.repeat(np.add.reduceat(mass, start) / size, size), k)
-    probability, sigma0, reference, lo, hi = grid
-
-    def quantile(left, right):
-        return (x[left] + x[right]) / 2
-
-    span = quantile(*hi) - quantile(*lo)
-    if not np.all(span > 2 * radius):
-        return 0.0
-    entropy = float(np.sum(probability * np.log(span * sigma0 / (reference * _spread(x, probability)))))
-    return np.exp(min(0.0, entropy))
+    return Support(bits[1], bits[0], bits[2], min(len(a.weights), len(b.weights)), max(0.0, common), instrument.reliability, share[1], rank)
 
 
 def _direction(x):
@@ -352,64 +365,15 @@ def _direction(x):
     return x / length if length else x
 
 
-def _site_profiles(scores, values, k, visits, energy, uncertainty, *, device="cpu"):
-    """Marginal widths and exposure correlations from one order per coordinate.
+def _responses(scores, energy, uncertainty, *, device="cpu"):
+    """The correlation of the exposure with the place on every axis, both by rank."""
+    target = _direction(midrank(energy, uncertainty, device=device))
 
-    Exposure uses site ranks at scalar precision, spacing uses visit quantiles
-    at the uncertainty of the whole projection. Only the order is common.
-    """
-    n = len(scores)
-    if visits is None:
-        visits = np.ones(n, dtype=np.int64)
-    grid = None
-    # Averaging equal integer counts leaves them unchanged. Share the grid
-    # only when even the total is represented exactly in the working type.
-    integer_limit = 1 << (int(np.finfo(np.longdouble).nmant) + 1)
-    if visits.dtype.kind in "iu" and visits.min() == visits.max() and n * int(visits[0]) <= integer_limit:
-        grid = _spacing_grid(np.asarray(visits, dtype=np.longdouble), k)
-    # Rounding errors of a sum of n terms grow as sqrt(n), and an axis turns by no more than the error of the scores relative to its own length.
-    longest = np.sqrt(squared_norm(scores).max())
-    radius = np.sqrt(max(scores.shape)) * EPS * longest * (1 + longest / np.sqrt(values))
-    target = _direction(midrank(energy, uncertainty))
+    def axis(column):
+        return float(np.sum(target * _direction(midrank(column, device=device))))
 
-    def measure(x, order, rank, r):
-        return _weighted_spacing(x, order, r, visits, k, grid), float(np.sum(target * _direction(rank)))
-
-    def axis(column, r):
-        order = np.argsort(column, kind="stable")
-        x = column[order]
-        rank = np.empty(n)
-        rank[order] = ranks(x, n * EPS / (1 - n * EPS) * max(abs(x[0]), abs(x[-1])))
-        return measure(x, order, rank, r)
-
-    cp = cuda_array(device)
-    if cp is not None and n > rows_per_block(scores.shape[1]):
-        from collections import deque
-        import math
-        from ._cosine import _workspace
-        from ._ordered import marginal
-
-        workers = 1 + math.isqrt(cores()-1)
-        pending = deque()
-        result = []
-        with _workspace(cp), ThreadPoolExecutor(workers) as pool:
-            for col, r in zip(scores.T, radius):
-                if len(pending) == workers:
-                    result.append(pending.popleft().result())
-                try:
-                    ordered = marginal(cp, col, grid is None)
-                except cp.cuda.memory.OutOfMemoryError:
-                    ordered = None
-                if ordered is None:
-                    pending.append(pool.submit(axis, col, r))
-                else:
-                    pending.append(pool.submit(measure, *ordered, r))
-                del ordered
-            result.extend(item.result() for item in pending)
-        return np.array(result).T
-
-    with ThreadPoolExecutor(cores()) as pool:
-        return np.array(list(pool.map(axis, scores.T, radius))).T
+    with ThreadPoolExecutor(1 if device == "cuda" else cores()) as pool:
+        return np.array(list(pool.map(axis, scores.T)))
 
 
 def _response(response, power, r, n):
@@ -419,8 +383,8 @@ def _response(response, power, r, n):
     return float(np.clip(fraction * r / (r * r + 2 * bias), 0, 1))
 
 
-def _posterior_view(projection, cols, exposure, coverage):
-    """Shrink row energy toward its expectation with uncertainty in scale."""
+def _posterior_view(projection, cols, exposure):
+    """Shrink row energy toward its expectation with uncertainty in scale. Also tell how evenly the rows fill the view, and the largest gain."""
     w = projection.reliability[cols]
     z = projection.scores[:, cols] * w
     variances = projection.values[cols] * (w * w)
@@ -433,10 +397,7 @@ def _posterior_view(projection, cols, exposure, coverage):
     gain = np.sqrt((power + uncertainty) / (conditional + uncertainty))
     z *= gain[:, None]
     z -= z.mean(axis=0)
-    variance = np.mean(z * z, axis=0)
-    after = variance.sum()
-    support = (variance @ coverage[cols]) / np.sqrt(after * power)
-    return z, support * np.sqrt(occupied), float(gain.max())
+    return z, np.sqrt(occupied), float(gain.max())
 
 
 def _packet_weights(values, power, tau, j):
@@ -626,12 +587,11 @@ def _chart(projection, visits, *, residual=False):
     return replace(projection, scores=change)
 
 
-def _evidence_observations(projection: Projection, visits=None, *, device="cpu"):
+def _evidence_observations(projection: Projection, visits=None, *, device="cpu", whole=None):
     x = projection.scores
     n, dim = x.shape
     if n < 3 or dim < 2 or not projection.concentration:
         return None
-    k = tract_size(n)
     v = projection.values
     signal = projection.concentration * (v * projection.reliability**2)
     index = np.arange(dim)
@@ -639,22 +599,23 @@ def _evidence_observations(projection: Projection, visits=None, *, device="cpu")
     if any(not len(cols) for cols in parts):
         return None
     residual = _chart(projection, visits, residual=True)
-    instruments, energy = _instruments(residual.scores, v, projection.noise, k, cp=cuda_array(device), device=device)
+    instruments, energy = _instruments(residual.scores, v, projection.noise, tract_size(n), cp=cuda_array(device), device=device, whole=whole)
     if _same_packets(projection):
         projection = residual
     else:
         del residual
         projection = _chart(projection, visits)
     x = projection.scores
-    width, response = _site_profiles(x, v, k, visits, energy, instruments.energy_error, device=device)
-    exposure = _response(response, signal, instruments.reliability, n)
-    observations, support, gain = zip(*[
-        _posterior_view(projection, cols, exposure, width) for cols in parts
-    ])
+    exposure = _response(_responses(x, energy, instruments.energy_error, device=device), signal, instruments.reliability, n)
+    observations, even, gain = zip(*(_posterior_view(projection, cols, exposure) for cols in parts))
     unit = max(n, len(projection.center)) * EPS
     radius = unit / (1 - unit) * np.sqrt(np.max(squared_norm(x)))
     mapped_errors = tuple(radius * g for g in gain)
-    return observations, instruments, float(projection.concentration * np.sqrt(np.prod(support))), mapped_errors
+    # An exposure moves all cells along one line, and it changes their noise with their place on it. As far as both are so, it may be all there is: one view
+    # holds the signal alone (one less the sine of twice the angle between a displacement and either view), and the first axis tells the exposure.
+    held = [np.sqrt(max(0.0, v[cols] @ projection.reliability[cols])) for cols in parts]
+    alone = 1 - 2 * held[0] * held[1] / (held[0]**2 + held[1]**2)
+    return observations, instruments, float(projection.concentration * (1 - alone * instruments.told) * np.sqrt(np.prod(even))), mapped_errors
 
 
 def _evidence_inputs(projection: Projection, device, visits=None):
@@ -686,6 +647,12 @@ def certify_together(parts, *, device="cpu", exact=False):
     where = [(i, v) for i, t in enumerate(trees) for v in range(t.leaves)] + [(i, v) for i, t in enumerate(trees) for v in range(t.leaves, len(t.size))]
     seen, held, allowed = {}, {}, sum(len(tree.label) for tree in trees)**1.5
 
+    @cache
+    def sphere(i):
+        """How surely all cells of a part lie on a sphere."""
+        p = parts[i][0]
+        return _ambiguity(p.scores, p.values, p.noise)
+
     def refine(v):
         i, node = where[v]
         if (i, node) not in seen:
@@ -693,8 +660,8 @@ def certify_together(parts, *, device="cpu", exact=False):
             if tree.size[node] < len(tree.label):
                 cells = tree.cells(node)
                 visits = None if visits is None else visits[cells]
-                projection = project(projection.scores[cells], visits=visits)
-            seen[i, node] = _Comparison(projection, device, exact, visits=visits)
+                projection = project(projection.scores[cells], visits=visits, device=device)
+            seen[i, node] = _Comparison(projection, device, exact, visits=visits, whole=partial(sphere, i))
         # The groups looked at last keep their graphs, as long as these take no more memory than those of all cells together.
         held.pop((i, node), None)
         held[i, node] = seen[i, node].n**1.5
@@ -733,9 +700,9 @@ class _Comparison:
     bounds that rest on the random ones hold together with probability 1 - 1 / n.
     """
 
-    def __init__(self, projection, device, exact=False, visits=None):
+    def __init__(self, projection, device, exact=False, visits=None, whole=None):
         self.device, self.n = device, len(projection.order)
-        self.prepared, self.views = _evidence_observations(projection, visits=visits, device=device), None
+        self.prepared, self.views = _evidence_observations(projection, visits=visits, device=device, whole=whole), None
         self.count = self.n if exact else int(np.ceil(tract_size(self.n) / np.sqrt(lifetime(self.n))))
         self.support = Support(0.0, 0.0, 0.0, 0, 0.0, 0.0)
         self.done = self.prepared is None

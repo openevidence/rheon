@@ -2,8 +2,7 @@
 
 Write the residual as a positive scalar times a unit vector. If the
 new relative length is c, replace the old search direction p by
-r_new / c + c p. Store a log column only once the residual bound is
-below its rounding error. Every caller still checks the physical walk.
+r_new / c + c p. Every caller still checks the physical walk.
 """
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ from importlib.resources import files
 import numpy as np
 
 from .device import upload
-from .geometry import EPS, rows_per_block
+from .geometry import rows_per_block
 
 
 @lru_cache(None)
@@ -22,20 +21,20 @@ def _kernels():
 
     source = files(__package__).joinpath("_positive.cu").read_text(encoding="utf-8")
     module = cp.RawModule(code=source, options=("--std=c++17", "--fmad=false"))
-    return tuple(module.get_function(name) for name in ("move", "reduce_columns", "rescale", "advance"))
+    return tuple(module.get_function(name) for name in ("move", "reduce_columns", "rescale", "advance", "wave", "settle"))
 
 
-def _iterate(matrix, initial, tolerance, steps, logarithmic):
+def _iterate(matrix, initial, tolerance, steps):
     from ._cosine import _workspace
 
     with _workspace(matrix.cp):
-        return _recurrence(matrix, initial, tolerance, steps, logarithmic)
+        return _recurrence(matrix, initial, tolerance, steps)
 
 
-def _recurrence(matrix, initial, tolerance, steps, logarithmic):
+def _recurrence(matrix, initial, tolerance, steps):
     cp = matrix.cp
     n, m = initial.shape
-    move, reduce, rescale, advance = _kernels()
+    move, reduce, rescale, advance = _kernels()[:4]
     direction = upload(cp, initial)
     residual = direction.copy()
     image = cp.empty_like(direction)
@@ -43,28 +42,25 @@ def _recurrence(matrix, initial, tolerance, steps, logarithmic):
     result = cp.full_like(direction, -np.inf)
     gain = cp.empty(m, cp.float64)
     length = cp.empty_like(gain)
-    amplitude = cp.full_like(gain, float(not logarithmic))
-    correction = cp.zeros_like(gain)
+    amplitude = cp.ones_like(gain)
     active = cp.empty(m, cp.uint32)
     # One warp has 32 lanes; a block owns 256 rows across its eight warps.
     blocks = (n + 255) // 256
     partial = cp.empty((blocks, m), cp.float64)
     tile = 1 << (m - 1).bit_length()
     dims = np.int64(n), np.int32(m), np.int32(tile)
-    mode = np.int32(logarithmic)
     product = (direction, image, residual, value, partial, gain, amplitude, *dims)
     update = (direction, residual, value, result, gain, length, amplitude, active, *dims)
     sums = [(partial, out, np.int64(blocks), np.int32(m), np.int32(norm))
             for norm, out in enumerate((gain, length))]
-    amplitude_step = (amplitude, correction, length, np.int32(m), mode)
     for step in range(1, steps + 1):
         matrix.multiply(direction, image)
         for second in (0, 1):
-            move((blocks,), (256,), (*product, np.int32(second), mode))
+            move((blocks,), (256,), (*product, np.int32(second)))
             reduce((m,), (256,), sums[second])
         active.fill(0)
-        rescale((blocks,), (256,), (*update, np.float64(tolerance), np.int32(step == steps), mode))
-        advance((1,), (32,), amplitude_step)
+        rescale((blocks,), (256,), (*update, np.float64(tolerance), np.int32(step == steps)))
+        advance((1,), (32,), (amplitude, length, np.int32(m)))
         live = active.get()
         if not live.any():
             break
@@ -93,26 +89,32 @@ def solve(matrix, rhs, tolerance, steps):
         idx = np.flatnonzero(keep) + sl.start
         u = rhs[:, idx] / scale[keep]
         length = np.sqrt(np.einsum("ij,ij->j", u, u))
-        solution, converged = _iterate(matrix, np.ascontiguousarray(u / length, dtype=float),
-                                       tolerance, steps, False)
+        solution, converged = _iterate(matrix, np.ascontiguousarray(u / length, dtype=float), tolerance, steps)
         out[:, idx] = (solution * length) * scale[keep]
         ok[idx] = converged & np.isfinite(out[:, idx]).all(axis=0)
     return out, ok
 
 
-def log_columns(matrix, index, gap):
-    """Log of columns of the positive inverse, including unrepresentably small values."""
-    poles = np.atleast_1d(np.asarray(index, dtype=np.int64))
-    n = matrix.shape[0]
-    out = np.empty((n, len(poles)))
-    for sl in _panels(len(poles), n):
-        count = sl.stop - sl.start
-        rhs = np.zeros((n, count))
-        rhs[poles[sl], np.arange(count)] = 1.
-        solution, _ = _iterate(matrix, rhs, EPS * gap, n, True)
-        solution[:, ~np.isfinite(solution).all(axis=0)] = np.nan
-        out[:, sl] = solution
-    return out if np.ndim(index) else out[:, 0]
+class Waves:
+    """`arrival._Waves` on the device, with kernels of its own: CuPy would compile one for every operation."""
+
+    def __init__(self, matrix, start):
+        cp = matrix.cp
+        self.matrix, self.now, self.last = matrix, upload(cp, start), cp.zeros(start.shape)
+        self.total, self.image, self.found = self.now.copy(), cp.empty(start.shape), cp.empty(start.shape)
+        self.found.data.memset(255, self.found.nbytes)          # nan
+        self.left, self.size = cp.zeros(1, cp.int32), np.int64(start.size)
+        self.grid = (min((start.size + 255) // 256, 1 << 20),), (256,)
+
+    def go(self, twice, q):
+        self.matrix.multiply(self.now, self.image)
+        _kernels()[4](*self.grid, (self.now, self.image, self.last, self.total, np.float64(twice), np.float64(q), self.size))
+        self.now, self.last = self.last, self.now
+
+    def settle(self, enough, offset, everywhere):
+        self.left.fill(0)
+        _kernels()[5](*self.grid, (self.total, self.found, self.left, np.float64(enough), np.float64(offset), np.int32(everywhere), self.size))
+        return bool(self.left.get()[0])
 
 
 def shifted(weight, degree, diagonal, scale, device):
@@ -200,173 +202,3 @@ def refine(matrix, target, absolute, maxiter):
     except matrix.cp.cuda.memory.OutOfMemoryError:
         pass
     return None
-
-
-@lru_cache(None)
-def _log_newton_kernels():
-    import cupy as cp
-
-    source = files(__package__).joinpath("_positive.cu").read_text(encoding="utf-8")
-    mod = cp.RawModule(code=source, options=("--std=c++17", "--fmad=false"))
-    return mod.get_function("log_resolvent_eval"), mod.get_function("log_resolvent_jac_mv")
-
-
-def log_resolvent_polish(p_gpu, poles, decay, init_z=None, tol=None, max_newton=16):
-    """Exact GPU log-space Newton-BiCGSTAB polisher for poles where CG recursive residual drifted.
-
-    Solves F(z)_i = z_i - log(delta_{i,pole} + exp(-decay) * (P exp(z))_i) = 0 directly on the
-    resident DeviceCSR transition matrix P. Every Jacobian entry lies in [0, 1] (zero overflow
-    or underflow even at z ~ -100,000), achieving quadratic convergence (1e-4 -> 1e-15 in 2-3 steps).
-    """
-    from ._cosine import _workspace
-
-    cp = p_gpu.cp
-    if p_gpu.large or p_gpu.borrowed or p_gpu.data.dtype != cp.float64:
-        return None
-    n = int(p_gpu.shape[0])
-    poles_arr = np.atleast_1d(np.asarray(poles, dtype=np.int64))
-    m = len(poles_arr)
-    if m == 0:
-        return np.empty((n, 0), dtype=np.float64)
-    if tol is None:
-        tol = 4.0 * EPS
-    eval_k, jac_k = _log_newton_kernels()
-    blocks = (n + 255) // 256
-    out = np.empty((n, m), dtype=np.float64)
-
-    try:
-        with _workspace(cp):
-            w = cp.empty(n, cp.float64)
-            r = cp.empty(n, cp.float64)
-            b_err = cp.empty(blocks, cp.float64)
-            # BiCGSTAB scratch buffers (6 vectors of length n -> 48 MB at n=1M)
-            x = cp.empty(n, cp.float64)
-            r_b = cp.empty(n, cp.float64)
-            r0 = cp.empty(n, cp.float64)
-            p_v = cp.empty(n, cp.float64)
-            v_v = cp.empty(n, cp.float64)
-            s_v = cp.empty(n, cp.float64)
-            t_v = cp.empty(n, cp.float64)
-            z_try = cp.empty(n, cp.float64)
-            w_try = cp.empty(n, cp.float64)
-            r_try = cp.empty(n, cp.float64)
-
-            def _eval(z_vec, w_out, r_out, pole_i):
-                eval_k(
-                    (blocks,), (256,),
-                    (p_gpu.ptr, p_gpu.col, p_gpu.data, z_vec, w_out, r_out,
-                     np.int64(pole_i), np.float64(decay), b_err, np.int32(n)),
-                )
-                return float(b_err.max().item())
-
-            def _jmv(z_vec, w_vec, v_in, v_out):
-                jac_k(
-                    (blocks,), (256,),
-                    (p_gpu.ptr, p_gpu.col, p_gpu.data, z_vec, w_vec, v_in, v_out,
-                     np.float64(decay), np.int32(n)),
-                )
-
-            for col_i, pole_i in enumerate(poles_arr):
-                pole_i = int(pole_i)
-                has_bad = False
-                if init_z is not None:
-                    z0 = np.asarray(init_z[:, col_i], dtype=np.float64)
-                    bad = ~np.isfinite(z0)
-                    if bad.any():
-                        has_bad = True
-                        # Fill non-finite entries cleanly via exact shortest-path lower bound or finite floor
-                        fin = z0[~bad]
-                        floor_v = float(np.min(fin)) - 10.0 if fin.size else -100.0
-                        z0 = np.where(bad, floor_v, z0)
-                else:
-                    has_bad = True
-                    z0 = np.full(n, -100.0, dtype=np.float64)
-                    z0[pole_i] = 0.0
-
-                z = upload(cp, z0, dtype=np.float64)
-                # If warm start had corrupted/NaN entries, run a few monotone Bellman sweeps to restore smoothness first
-                if has_bad:
-                    for _ in range(16):
-                        _eval(z, w, r, pole_i)
-                        z, w = w, z
-
-                err = _eval(z, w, r, pole_i)
-                for _ in range(max_newton):
-                    if err <= tol:
-                        break
-                    # Solve (I - P_tilde) x = r via BiCGSTAB on GPU
-                    x.fill(0.0)
-                    cp.copyto(r_b, r)
-                    cp.copyto(r0, r)
-                    p_v.fill(0.0)
-                    v_v.fill(0.0)
-                    rho = 1.0
-                    alpha_b = 1.0
-                    omega = 1.0
-                    rhs_norm = float(cp.linalg.norm(r_b).item())
-                    if not np.isfinite(rhs_norm) or rhs_norm == 0.0:
-                        break
-                    lin_tol = max(1e-7 * rhs_norm, 1e-15)
-                    for _it in range(300):
-                        rho_new = float(cp.dot(r0, r_b).item())
-                        if not np.isfinite(rho_new) or abs(rho_new) < 1e-300:
-                            break
-                        beta = (rho_new / rho) * (alpha_b / omega) if _it > 0 else 0.0
-                        if _it == 0:
-                            cp.copyto(p_v, r_b)
-                        else:
-                            p_v *= beta
-                            p_v += r_b
-                            p_v -= (beta * omega) * v_v
-                        _jmv(z, w, p_v, v_v)
-                        denom = float(cp.dot(r0, v_v).item())
-                        if not np.isfinite(denom) or abs(denom) < 1e-300:
-                            break
-                        alpha_b = rho_new / denom
-                        cp.copyto(s_v, r_b)
-                        s_v -= alpha_b * v_v
-                        s_norm = float(cp.linalg.norm(s_v).item())
-                        if s_norm <= lin_tol:
-                            x += alpha_b * p_v
-                            break
-                        _jmv(z, w, s_v, t_v)
-                        tt = float(cp.dot(t_v, t_v).item())
-                        if not np.isfinite(tt) or tt < 1e-300:
-                            x += alpha_b * p_v
-                            break
-                        omega = float(cp.dot(t_v, s_v).item()) / tt
-                        x += alpha_b * p_v
-                        x += omega * s_v
-                        cp.copyto(r_b, s_v)
-                        r_b -= omega * t_v
-                        if float(cp.linalg.norm(r_b).item()) <= lin_tol:
-                            break
-                        rho = rho_new
-                        if not np.isfinite(omega) or abs(omega) < 1e-300:
-                            break
-
-                    # Damped Newton acceptance with monotone Bellman fallback
-                    accepted = False
-                    for step in (1.0, 0.5, 0.25):
-                        cp.copyto(z_try, z)
-                        z_try += step * x
-                        err_try = _eval(z_try, w_try, r_try, pole_i)
-                        if np.isfinite(err_try) and err_try < err:
-                            z, z_try = z_try, z
-                            w, w_try = w_try, w
-                            r, r_try = r_try, r
-                            err = err_try
-                            accepted = True
-                            break
-                    if not accepted:
-                        # Guaranteed monotone Bellman contraction step
-                        for _ in range(8):
-                            err = _eval(z, w, r, pole_i)
-                            z, w = w, z
-                        err = _eval(z, w, r, pole_i)
-                out[:, col_i] = z.get()
-                del z
-            del w, r, b_err, x, r_b, r0, p_v, v_v, s_v, t_v, z_try, w_try, r_try
-        return out
-    except cp.cuda.memory.OutOfMemoryError:
-        return None

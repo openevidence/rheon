@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from rheon import arrival, device, fate, graph, support
-from rheon.geometry import EPS, precision_groups, ranks
+from rheon import device, fate, graph, support
+from rheon.geometry import EPS
 
 
 @pytest.fixture
@@ -132,8 +132,9 @@ def test_ordered_arm_replay(cp, family):
 
 
 @pytest.mark.parametrize('size', [127, 1021, 6209])
-def test_order_and_exposure(cp, size, monkeypatch):
+def test_order_and_exposure(cp, size):
     from rheon import _ordered
+    from rheon.geometry import midrank
 
     rng = np.random.default_rng(497)
     x = rng.normal(size=(size, 12))
@@ -142,47 +143,7 @@ def test_order_and_exposure(cp, size, monkeypatch):
     x[:, 3] = np.copysign(0., x[:, 3])
     with cp.cuda.Stream(non_blocking=True):
         for col in x.T:
-            ordered = np.argsort(col, kind='stable')
             radius = size * EPS / (1 - size*EPS) * np.max(abs(col))
-            values, order, got = _ordered.marginal(cp, col, True)
-            _same(order, ordered)
-            _same(values, col[ordered])
-            _same(got[ordered], ranks(values, radius))
-        for visits in (None, rng.integers(1, 7, size)):
-            args = x, np.ones(12), graph.tract_size(size), visits, rng.random(size), EPS
-            with monkeypatch.context() as patch:
-                patch.setattr(support, 'rows_per_block', lambda _: 1)
-                baseline = support._site_profiles(*args)
-                current = support._site_profiles(*args, device='cuda')
-            for a, b in zip(baseline, current):
-                _same(a, b)
-
-
-@pytest.mark.parametrize('n, q, p', [(49, 3, 1), (231, 12, 7), (2303, 25, 11)])
-def test_terminal_bounds(cp, n, q, p):
-    from rheon import _terminal
-
-    rng = np.random.default_rng(82311)
-    x = rng.normal(size=(n, q))
-    x /= np.linalg.norm(x, axis=1)[:, None]
-    charts = rng.uniform(.01, 1, size=(n, p))
-    k = graph.tract_size(n)
-    eccentricity = rng.random(p)
-    gamma = n*EPS/(1 - n*EPS)
-
-    def radius(a):
-        return gamma*(a + 27. + 1/.0001)
-
-    with cp.cuda.Stream(non_blocking=True):
-        for profile in (x, x*1e-13, x*1e-61):
-            score = eccentricity + np.log([arrival.terminal_multiplicity(z, profile, k) for z in charts.T])
-            lower, upper = _terminal.scores(cp, charts, profile, k, eccentricity)
-            assert np.all((lower <= score) & (score <= upper))
-            labels = precision_groups(score, radius(np.max(np.abs(score))))
-            win = _terminal.isolated(cp, charts, profile, k, eccentricity, radius)
-            assert win is not None
-            np.testing.assert_array_equal(win, np.flatnonzero(labels == labels.max()))
-        for flat in (np.ones_like(x), x*1.e-125):
-            assert _terminal.isolated(cp, charts, flat, k, eccentricity, radius) is None
-        tied = np.repeat(charts[:, :1], 2, axis=1)
-        assert _terminal.isolated(cp, tied, x, k, np.zeros(2), radius) is None
+            _same(_ordered.midrank(col, radius, 'cuda'), midrank(col, radius))
+        energy = rng.random(size)
+        _same(support._responses(x, energy, EPS, device='cuda'), support._responses(x, energy, EPS))

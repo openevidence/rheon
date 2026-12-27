@@ -1003,7 +1003,7 @@ def _is_poisson_compositional_null(
                         tr_indep = float(np.sum(Xr_indep * Xr_indep))
                         if tr_indep <= 1e-10 * max(tr_x, 1e-30):
                             return {"is_null": True, "poisson_mp_ratio": mp_ratio, "counts_coupling_z": z_rv}
-                        sup_indep = certify(project(Xr_indep), device=device)
+                        sup_indep = certify(project(Xr_indep, device=device), device=device)
                         return {
                             "is_null": bool(not sup_indep.active),
                             "poisson_mp_ratio": mp_ratio,
@@ -1012,7 +1012,7 @@ def _is_poisson_compositional_null(
 
     if is_binary:
         Xr = Xr / np.sqrt(np.maximum(row_vsum, 1e-12))[:, None]
-    pr = project(Xr)
+    pr = project(Xr, device=device)
     tw_noise = _mp_tw_bulk_noise(pr.values, int(round(m_dof)), int(Xr.shape[1]))
     pr_exc = Projection(
         center=pr.center,

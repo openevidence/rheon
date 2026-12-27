@@ -318,8 +318,8 @@ def _parted(place, label, at, blur):
     """Whether a gap parts a ring. `place` and `label` hold place and group of its corners in their order, `at` the places of all its cells.
 
     Several gaps look like a density that jumps, and each is then explained by the others. So if the ring runs through several groups, every stretch from
-    the middle of one to the middle of the next is asked for a gap, with its own cells alone. One stretch is as likely as another to show it: the mean of
-    the odds decides.
+    where one is densest to where the next is densest is asked for a gap, with its own cells alone. A gap cannot begin there, but it can at the median cell
+    of two populations that were taken for one group. One stretch is as likely as another to show a gap: the mean of the odds decides.
     """
     count = np.bincount((at * GRID).astype(np.int64) % GRID, minlength=GRID)
     if np.sum((np.roll(place, -1) - place + 0.5) % 1.0 - 0.5) < 0:
@@ -328,22 +328,22 @@ def _parted(place, label, at, blur):
     if len(new) < 2:
         return gap(count, blur) > 0
     border = (place[new] - ((place[new] - place[new - 1] + 0.5) % 1.0 - 0.5) / 2) % 1.0
-    middle = []
-    for a, b in zip(border, np.roll(border, -1)):
-        own = (at - a) % 1.0
-        own = own[own < (b - a) % 1.0]
-        middle.append((a + (np.median(own) if len(own) else ((b - a) % 1.0) / 2)) % 1.0)
+    # Nothing along the ring is finer than the scatter of the cells.
+    away = (np.arange(GRID) + GRID / 2) % GRID - GRID / 2
+    dense = np.fft.irfft(np.fft.rfft(count) * np.fft.rfft(np.exp(-away**2 / 2 / (blur**2 + 1 / 12))), GRID)
     step = (np.arange(GRID) + 0.5) / GRID
+    middle = [step[np.argmax(np.where((step - a) % 1.0 < (b - a) % 1.0, dense, -np.inf))] for a, b in zip(border, np.roll(border, -1))]
     odds = [gap(count, blur, (step - a) % 1.0 < (b - a) % 1.0) for a, b in zip(middle, np.roll(middle, -1))]
     return logsumexp(odds) > np.log(len(odds))
 
 
-def detect_cycles(projection, *, tree=None, device="cpu", return_weight: bool = False):
+def detect_cycles(projection, *, tree=None, device="cpu", return_weight: bool = False, rings: list | None = None):
     """Number of closed loops, and the phase on the most evident one of every cell in a group that holds a loop (nan elsewhere).
 
     `tree` holds the groups of the cells, if they are known. When ``return_weight=True``, also
     returns the continuous loop-tube membership weight in ``[0, 1]`` derived from each cell's
     squared orthogonal distance to the certified loop spline relative to its tube radius ``reach``.
+    `rings` takes the phases of all cells on every one of the loops (nan elsewhere).
     """
     n, w = len(projection.order), projection.reliability
     none = (0, np.full(n, np.nan), np.zeros(n, dtype=np.float64)) if return_weight else (0, np.full(n, np.nan))
@@ -382,6 +382,9 @@ def detect_cycles(projection, *, tree=None, device="cpu", return_weight: bool = 
             continue
         through |= np.isin(group, around)
         count += 1
+        if rings is not None:
+            row = copy.reshape(-1)
+            rings.append(np.where(np.isin(group, around) & (squared[row] <= reach), 2 * np.pi * share[row], np.nan))
         if phase is None:
             phase = 2 * np.pi * share
             if reach > 0.0:

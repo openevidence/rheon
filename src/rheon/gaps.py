@@ -7,20 +7,24 @@ across, however thin? The answers are probabilities. Whatever is said about a gr
 """
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
-from .device import cuda_array
+from scipy import sparse
 from scipy.linalg import cho_solve_banded, cholesky_banded
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from scipy.special import betainc, betaln, expit, log_ndtr, logsumexp
 
-from .geometry import EPS, squared_norm
-from .graph import _closest_pair, neighborhood
+from .device import cuda_array, upload
+from .geometry import EPS, SAME, blocks, squared_norm
+from .graph import _closest_pair, nearest, neighborhood
 
 WAY = 64                            # steps in which the density along the way between two groups is resolved
-SAME = 1 - float(np.sqrt(EPS))      # distances whose squares differ by less than this factor are equal but for rounding
+SQUARE_BITS = 16                    # of the whole numbers whose products are summed
 
 
 def gap(count, blur, inside=None):
@@ -99,17 +103,18 @@ def gap(count, blur, inside=None):
     return float(logsumexp(some) - logsumexp(without))
 
 
-def _dip(few, many, n, small):
+def _dip(few, many, n, small, volumes):
     """Log odds that the density at a pass is lower than at the peaks beside it, from the cells at the pass and those in equal volumes at the lower peak:
     the share of every volume in them.
 
     The counts are Poisson. If it is lower, then by a factor that may be anything between zero and one. Chance has many tries to make a difference:
     among n cells, volumes that hold m of them fit into n / m places, and the pass is the emptiest; the smaller group has `small` / m places, and the
-    peak is the fullest. So one dip is expected among all the tries, and each of the volumes is as likely as the others to show it.
+    peak is the fullest. So one dip is expected among all the tries, and each of the `volumes` is as likely as the others to show it.
     """
     a, b = np.asarray(few, dtype=float), np.maximum(many, 2.0)
     tries = n / (a + b) * np.maximum(small / (a + b), 1.0)
-    odds = (a + b) * np.log(2) + betaln(a + 1, b - 1) + np.log(np.maximum(betainc(a + 1, b - 1, 0.5), np.finfo(float).tiny)) - np.log(tries * len(a))
+    with np.errstate(divide="ignore"):                          # far more cells at the pass than at the peak: an underflow to no dip at all
+        odds = (a + b) * np.log(2) + betaln(a + 1, b - 1) + np.log(betainc(a + 1, b - 1, 0.5)) - np.log(tries * max(volumes, 1))
     return np.where(np.asarray(many) > 1, odds, -np.inf)
 
 
@@ -131,7 +136,7 @@ def _strays(between, peak, n):
     return float(np.log(max(stray, tiny) / np.log(n)) - np.log(max(way, tiny)))
 
 
-def _bridges(x, label):
+def _bridges(x, label, *, device="cpu"):
     """Shortest links that join all groups (Boruvka). Two groups are compared only if their enclosing balls are closer than the best link so far."""
     order = np.argsort(label, kind="stable")
     member = np.split(order, np.flatnonzero(np.diff(label[order])) + 1)
@@ -149,7 +154,7 @@ def _bridges(x, label):
                     break
                 key = (min(g, h), max(g, h))
                 if key not in known:
-                    known[key] = _closest_pair(x, member[key[0]], member[key[1]])
+                    known[key] = _closest_pair(x, member[key[0]], member[key[1]], device=device)
                 link = known[key] + key
                 for side in (joined[g], joined[h]):
                     if link < best.get(side, (np.inf,)):
@@ -189,7 +194,7 @@ def _basins(local):
     return rank, up, late[first], p[first], q[first]
 
 
-def _passes(x, basin, at, p, q):
+def _passes(x, basin, at, p, q, *, device="cpu"):
     """The passes that join all density peaks, highest first: the two cells the way leads between, and the peak on either side."""
     parent = np.arange(len(x))
 
@@ -208,26 +213,46 @@ def _passes(x, basin, at, p, q):
     # Groups that share no neighbor meet halfway between their closest cells.
     _, label = np.unique([find(i) for i in basin.tolist()], return_inverse=True)
     if label.max() > 0:
-        found += [(i, j, int(basin[i]), int(basin[j])) for _, i, j in _bridges(x, label)]
+        found += [(i, j, int(basin[i]), int(basin[j])) for _, i, j in _bridges(x, label, device=device)]
     return found
 
 
-def _axis(x):
-    """First principal axis of a set of points."""
-    x = x - x.mean(axis=0)
-    return np.linalg.eigh(x.T @ x)[1][:, -1]
+def _unit(squared, bits):
+    """The power of two that turns coordinates in a ball of this squared radius into whole numbers of so many bits."""
+    return np.ldexp(1.0, bits - np.frexp(np.sqrt(squared))[1])
+
+
+def mean_bits(n):
+    """The sum of n whole numbers of so many bits is below 2^62."""
+    return 62 - int(n).bit_length()
+
+
+def _mean(z, unit):
+    """The mean of these rows in whole numbers of a unit: the same in every order and on every device."""
+    return np.rint(z * unit).astype(np.int64).sum(axis=0) / (len(z) * unit)
+
+
+def _axis(z, squared):
+    """First principal axis of the points of a ball around the origin. It rests on whole numbers too: 2^21 squares of 16 bits have an exact sum in a double."""
+    square, total = 0, 0
+    for sl in blocks(len(z), max(4, z.shape[1])):
+        q = np.rint(z[sl] * _unit(squared, SQUARE_BITS))
+        square, total = square + (q.T @ q).astype(np.int64), total + q.sum(axis=0).astype(np.int64)
+    return principal(square, total, len(z))
+
+
+def principal(square, total, n):
+    total = total.astype(float)
+    return np.linalg.eigh(square - np.outer(total, total) / n)[1][:, -1]
 
 
 class _Cells:
-    """Cells in space, the variance of their noise in every coordinate up to a common factor, and the piece each belongs to so far."""
+    """Cells in space, the variance of their noise in every coordinate up to a common factor, and the number of the basin of each."""
 
-    def __init__(self, x, noise, piece, *, device="cpu"):
-        self.x, self.noise, self.piece = x, noise, piece
-        self._tree = None
-        self._torch = None
-        self._x_g = None
-        self._piece_g = None
-        self._own_cells = None
+    def __init__(self, x, noise, basin, *, device="cpu"):
+        self.x, self.noise, self.basin = x, noise, basin
+        self.basins = int(basin.max()) + 1
+        self._tree = self._torch = self._image = self._names = None
         if device == "cuda" and len(x) >= 8192 and cuda_array(device) is None:
             try:
                 import torch
@@ -236,20 +261,32 @@ class _Cells:
                     with torch.no_grad():
                         self._x_g = torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float64, device="cuda")
                         self._norm_g = (self._x_g * self._x_g).sum(dim=1)
-                        self._piece_g = torch.as_tensor(np.ascontiguousarray(piece), dtype=torch.int64, device="cuda")
+                        self._basin_g = torch.as_tensor(basin, dtype=torch.int64, device="cuda")
                     self._torch = torch
             except Exception:
-                self._torch = self._x_g = self._norm_g = self._piece_g = None
+                self._torch = None
 
-    def relabel(self, members, label):
-        self.piece[members] = label
-        if self._piece_g is not None:
-            with self._torch.no_grad():
-                idx_g = self._torch.as_tensor(np.ascontiguousarray(members), dtype=self._torch.int64, device="cuda")
-                self._piece_g[idx_g] = int(label)
+    def moved(self, basin):
+        """The same cells in other basins."""
+        new = copy(self)
+        new.basin, new._names = basin, None
+        new.__dict__.pop("places", None)
+        if self._torch is not None:
+            new._basin_g = self._torch.as_tensor(basin, dtype=self._torch.int64, device="cuda")
+        return new
 
-    def release(self):
-        self._x_g = self._norm_g = self._piece_g = self._torch = None
+    def image(self, cp):
+        """The coordinates on the device, all cells of one after those of another, and the basins."""
+        if self._image is None:
+            self._image = upload(cp, self.x.T)
+        if self._names is None:
+            self._names = upload(cp, self.basin, np.int32)
+        return self._image, self._names
+
+    @cached_property
+    def places(self):
+        """All cells, basin by basin, and where each basin begins."""
+        return np.argsort(self.basin, kind="stable"), np.r_[0, np.cumsum(np.bincount(self.basin, minlength=self.basins))]
 
     @property
     def space(self):
@@ -260,8 +297,7 @@ class _Cells:
     def within(self, point, squared, *, small=None):
         """Cells no farther from the point than this, closest first."""
         # For low-D tiny balls (e.g. 2D uniform disc tiny local peaks), cKDTree visits only O(small) cells vs O(n) GPU scan.
-        use_gpu_within = self._x_g is not None and not (small is not None and small < 512 and self.x.shape[1] <= 4)
-        if use_gpu_within:
+        if self._torch is not None and not (small is not None and small < 512 and self.x.shape[1] <= 4):
             torch = self._torch
             with torch.no_grad():
                 pt_g = torch.as_tensor(np.ascontiguousarray(point), dtype=torch.float64, device="cuda")
@@ -285,16 +321,15 @@ class _Cells:
         order = np.lexsort((cells, d))
         return cells[order[d[order] <= squared]]
 
-    def reach(self, point, count, sides):
-        """Squared radius of the ball around the point that holds this many cells of these pieces."""
-        if self._x_g is not None:
+    def reach(self, point, count, own):
+        """Squared radius of the ball around the point that holds so many cells of the basins marked in `own`."""
+        if self._torch is not None:
             torch = self._torch
             with torch.no_grad():
                 pt_g = torch.as_tensor(np.ascontiguousarray(point), dtype=torch.float64, device="cuda")
                 pt_n2 = (pt_g * pt_g).sum()
                 d2_all = self._norm_g + pt_n2 - 2.0 * torch.mv(self._x_g, pt_g)
-                mask = (self._piece_g == int(sides[0])) | (self._piece_g == int(sides[1]))
-                own_idx = torch.nonzero(mask, as_tuple=False).view(-1)
+                own_idx = torch.nonzero(torch.as_tensor(own, device="cuda")[self._basin_g], as_tuple=False).view(-1)
                 d2_est = d2_all[own_idx]
                 k_eff = min(int(count), int(d2_est.numel()))
                 val_est = float(torch.kthvalue(d2_est, k_eff).values.item())
@@ -314,128 +349,312 @@ class _Cells:
         while True:
             m = min(m, len(self.x))
             cells = np.atleast_1d(self.space.query(point, m)[1])
-            cells = cells[np.isin(self.piece[cells], sides)]
+            cells = cells[own[self.basin[cells]]]
             if len(cells) >= count or m == len(self.x):
                 return squared_norm(self.x[cells[:count]] - point).max() / SAME
             m *= 2
 
-    def look(self, i, j, k, sides, small, peaks, *, balls=None):
-        """Probability that a way leads from one piece to another across the pass between cells i and j; one if the density does not dip there.
 
-        The ball around the pass holds twice as many cells of the two pieces as the smaller one has, `small`. In it the way runs from the middle of one
-        piece to the middle of the other, and the emptiest slices across it that hold none, k, 2k, 4k ... cells are found. Beside the way there may be
-        other pieces, whether they fill the same space or lie apart. So a slice reaches from its own middle only as far as no cell of another piece is
-        found. A volume as thick and as wide is laid on both peaks. There the way is the first principal axis of the piece in an equal ball, so that a
-        bend does not matter.
-        """
-        from ._passes import Measurements
+class _Pieces:
+    """Which basins are taken for one piece so far."""
 
-        frame = most = None
-        for c in sides:
-            if c == sides[0] and isinstance(balls, Measurements):
-                few, most = balls.few, balls.most.copy()
+    def __init__(self, count, peak, rank):
+        m = len(count)
+        self.name, self.member, self.size = list(range(m)), [[b] for b in range(m)], count.tolist()
+        self.peak, self.rank = peak.tolist(), rank      # the cell on top of every piece, and the order of all cells from the densest
+
+    def join(self, a, b):
+        less, more = sorted((self.name[a], self.name[b]), key=lambda u: (self.size[u], -self.rank[self.peak[u]]))
+        for c in self.member[less]:
+            self.name[c] = more
+        self.member[more] += self.member[less]
+        self.size[more] += self.size[less]
+
+
+@dataclass
+class Plan:
+    """What the sides of these passes are if all of them join, one after the other.
+
+    The basins are numbered so that every side is an interval: at a pass [first, middle) and [middle, last) meet, that with the lower peak first.
+    """
+
+    number: np.ndarray          # of every basin
+    between: np.ndarray         # the two cells of every pass between which the way leads
+    peak: np.ndarray            # the cells on top of its two sides
+    size: np.ndarray            # and how many cells they have
+    edge: np.ndarray            # first, middle, last
+
+    @classmethod
+    def of(cls, pieces, passes):
+        names = sorted({pieces.name[c] for p in passes for c in p[2:]})
+        local, m = {u: i for i, u in enumerate(names)}, len(names)
+        parent, node, top, size = list(range(m)), list(range(m)), [pieces.peak[u] for u in names], [pieces.size[u] for u in names]
+        tree, peak, sizes = [], [], []
+
+        def find(u):
+            while parent[u] != u:
+                parent[u] = parent[parent[u]]
+                u = parent[u]
+            return u
+
+        for r, (_, _, a, b) in enumerate(passes):
+            low, high = find(local[pieces.name[a]]), find(local[pieces.name[b]])
+            if pieces.rank[top[low]] < pieces.rank[top[high]]:
+                low, high = high, low
+            tree.append((node[low], node[high]))
+            peak.append((top[low], top[high]))
+            sizes.append((size[low], size[high]))
+            less, more = (low, high) if size[low] <= size[high] else (high, low)
+            parent[less] = more
+            size[more] += size[less]
+            node[more] = m + r
+        # A stack, since a tree can be a chain, with one new piece at each pass.
+        first, last, leaf = [0] * (m + len(tree)), [0] * (m + len(tree)), 0
+        stack = [node[u] for u in range(m) if parent[u] == u]
+        while stack:
+            p = stack.pop()
+            if p < m:
+                first[p], last[p] = leaf, leaf + 1
+                leaf += 1
             else:
-                if frame is None:
-                    query = balls.balls() if isinstance(balls, Measurements) else balls
-                    frame = self._slices(i, j, k, sides, small, query, own_cells=self._own_cells)
-                    if frame is None:
-                        return 1.0
-                    squared, lower, y, side, middle, volumes = frame
-                    few = np.array([v[0] for v in volumes])
-                    if most is None:
-                        most = np.full(len(volumes), np.inf)
-                peak = self.x[peaks[c]]
-                z = lower if lower is not None and c == sides[0] else self.within(peak, squared, small=small)
-                z = self.x[z[self.piece[z] == c]] - peak
-                direction = _axis(z)
-                from_peak = np.abs(z @ direction)
-                for t, (_, half, across, _) in enumerate(volumes):
-                    inner = z[from_peak <= half * SAME]
-                    # The peak itself does not count.
-                    number = np.count_nonzero(_across(inner - inner.mean(axis=0), direction) < across)
-                    most[t] = min(most[t], number - 1)
-            shown = _dip(few, np.maximum(most, 0), len(self.x), small)
-            if logsumexp(shown) <= 0:
-                return 1.0
-        # The slice with the clearest dip shows where the way would lead. What lies between separate populations is scatter or strays, one as likely as
-        # the other.
-        best = int(np.argmax(shown))
-        scatter = self.empty(y, side, middle, volumes[best][3])
-        apart = np.logaddexp(scatter, _strays(few[best], most[best], len(self.x))) - np.log(2)
-        return float(1 - expit(logsumexp(shown)) * expit(apart))
+                stack += tree[p - m][::-1]
+        for p, (a, b) in enumerate(tree, m):
+            first[p], last[p] = first[a], last[b]
+        number = np.full(len(pieces.name), m)
+        for i, u in enumerate(names):
+            number[pieces.member[u]] = first[i]
+        edge = np.array([(first[a], first[b], last[b]) for a, b in tree])
+        return cls(number, np.array([p[:2] for p in passes]), np.array(peak), np.array(sizes), edge)
 
-    def _slices(self, i, j, k, sides, small, balls, *, own_cells=None):
-        """Positions on the way and the empty volumes at the pass."""
-        point = (self.x[i] + self.x[j]) / 2
-        lower = None
-        if balls is None:
-            if own_cells is not None:
-                d_own = squared_norm(self.x[own_cells] - point)
-                k_eff = min(2 * small, len(d_own))
-                squared = float(np.partition(d_own, k_eff - 1)[k_eff - 1]) / SAME
+    def turned(self):
+        """The same with the higher peak first."""
+        most = int(self.number.max()) + 1
+        return Plan(most - 1 - self.number, self.between, self.peak[:, ::-1], self.size[:, ::-1], most - self.edge[:, ::-1])
+
+
+@dataclass
+class _Line:
+    """The cells in the ball around a pass, relative to its center, and the line through the middles of its two pieces."""
+
+    squared: float
+    unit: float                 # of the whole numbers in which means are taken
+    y: np.ndarray               # cells of the two pieces
+    side: np.ndarray            # whether they are of the second one
+    others: object              # gives the cells of all other pieces
+    middle: np.ndarray
+    axis: np.ndarray
+    length: float
+    along: np.ndarray           # where the cells of the two pieces are on the line, in this order
+    order: np.ndarray
+    width: float                # the mean squared distance of the cells of the two pieces from the line
+
+    @cached_property
+    def beside(self):
+        """The cells of all other pieces in the order in which they lie along the line, and where that is."""
+        z = self.others()
+        place = (z - self.middle[0]) @ self.axis
+        by = np.argsort(place, kind="stable")
+        return z[by], place[by]
+
+    def cut(self, count):
+        """The emptiest slice across the line with so many cells of the two pieces: these, and where it begins and ends."""
+        left, right = self.along[:-count - 1], self.along[count + 1:]
+        wide = (right - left) * ((left + right >= 0) & (left + right <= 2 * self.length))
+        t = int(np.argmax(wide))
+        return (self.y[self.order[t + 1:t + 1 + count]], left[t], right[t]) if wide[t] > 0 else None
+
+    def slice(self, count):
+        """How many cells the two volumes of this slice hold, half its width, and the squared reach of each volume."""
+        found = self.cut(count)
+        if found is None:
+            return None
+        inner, left, right = found
+        other, place = self.beside
+        others = other[np.searchsorted(place, left, side="right"):np.searchsorted(place, right, side="left")]
+        center, here = (_mean(inner, self.unit), _crossing(inner, self.axis, self.unit)) if count else (self.middle[0], np.zeros(inner.shape[1]))
+        own, near = (_across(z - center, self.axis) for z in (inner, others))
+        across = float(near.min()) * SAME if len(near) else np.inf
+        few = np.count_nonzero(own < across), sum(np.count_nonzero(_across(z - here, self.axis) < self.width) for z in (inner, others))
+        return few, float(right - left) / 2, (across, self.width)
+
+
+class Looks:
+    """What is seen of the cells at every pass.
+
+    The ball around the pass holds twice as many cells of the two pieces as the smaller one has. In it a line runs from the middle of one piece to the
+    middle of the other, and the emptiest slices across it that hold none, k, 2k, 4k ... cells of the two are found. Beside them there may be other pieces,
+    whether they fill the same space or lie apart. So the density is looked at in two ways. One volume reaches from the middle of a slice only as far as no
+    cell of another piece is found. The other is as wide as the two pieces are about the line, and there all cells count, whichever piece they belong to. It
+    lies where a way would cross the slice, which is not on the line if the way is bent, nor in the middle of the slice if strays lie beside it. Volumes as
+    thick and as wide are laid on both peaks, where only the cells of the piece count. There the line is its first principal axis in an equal ball, so that a
+    bend does not matter.
+    """
+
+    def __init__(self, cells, plan, k, *, cp=None):
+        self.cells, self.plan, self.k, self.n = cells, plan, k, len(cells.x)
+        self.small = plan.size.min(axis=1)
+        self.batches, self.last = None, (None, None)
+        if cp is not None:
+            from ._passes import Passes
+
+            # The second peak is asked for only where the density dips against the first.
+            self.batches = Passes(cp, cells, plan, k), Passes(cp, cells, plan.turned(), k, most=1)
+
+    def line(self, r):
+        if self.last[0] != r:
+            self.last = r, self._line(r)
+        return self.last[1]
+
+    def _line(self, r):
+        x, basin, number, (first, middle, last) = self.cells.x, self.cells.basin, self.plan.number, self.plan.edge[r]
+        i, j = self.plan.between[r]
+        point, count = (x[i] + x[j]) / 2, 2 * int(self.small[r])
+        found = self.batches[0].ball(r) if self.batches else None
+        if found is None:
+            own = (number >= first) & (number < last)
+            if self.plan.size[r].sum() <= 4096:
+                by, start = self.cells.places
+                d = squared_norm(x[np.concatenate([by[start[b]:start[b + 1]] for b in np.flatnonzero(own)])] - point)
+                squared = float(np.partition(d, count - 1)[count - 1]) / SAME
             else:
-                squared = self.reach(point, 2 * small, sides)
-            ball = self.within(point, squared, small=small)
-        else:
-            squared, ball, lower = balls
-        own = np.isin(self.piece[ball], sides)
-        y, other, side = self.x[ball[own]] - point, self.x[ball[~own]] - point, self.piece[ball[own]] == sides[1]
+                squared = self.cells.reach(point, count, own)
+            found = squared, self.cells.within(point, squared, small=count // 2)
+        squared, ball = found
+        group = number[basin[ball]]
+        own = (group >= first) & (group < last)
+        y, side = x[ball[own]] - point, group[own] >= middle
         if side.all() or not side.any():
             return None
-        middle = np.stack([y[~side].mean(axis=0), y[side].mean(axis=0)])
-        length = np.linalg.norm(middle[1] - middle[0])
+        unit = _unit(squared, mean_bits(self.n))
+        middle = np.stack([_mean(y[part], unit) for part in (~side, side)])
+        length = float(np.linalg.norm(middle[1] - middle[0]))
         if not length > 0:
             return None
         axis = (middle[1] - middle[0]) / length
-        along, beside = (y - middle[0]) @ axis, (other - middle[0]) @ axis
+        along = (y - middle[0]) @ axis
         order = np.argsort(along, kind="stable")
-        line, volumes, count = along[order], [], 0
-        while count <= small:
-            left, right = line[:-count - 1], line[count + 1:]
-            wide = np.where((left + right >= 0) & (left + right <= 2 * length), right - left, 0.0)
-            t = int(np.argmax(wide))
-            if wide[t] > 0:
-                center, few, across = None, 0, np.inf
-                if count:
-                    inner = y[order[t + 1:t + 1 + count]]
-                    center = inner.mean(axis=0)
-                    near = other[(beside > left[t]) & (beside < right[t])]
-                    if len(near):
-                        across = _across(near - center, axis).min() * SAME
-                    few = np.count_nonzero(_across(inner - center, axis) < across)
-                volumes.append((few, wide[t] / 2, across, center))
-            count = 2 * count if count else k
-        return (squared, lower, y, side, middle, volumes) if volumes else None
+        return _Line(squared, unit, y, side, lambda: x[ball[~own]] - point, middle, axis, length, along[order], order, float(_across(y - middle[0], axis).mean()))
 
-    def empty(self, y, side, middle, center):
-        """Log odds of a gap on the way from the middle of one side through the middle of the emptiest slice to the middle of the other.
+    def levels(self, r):
+        """The numbers of cells in the slices."""
+        count = [0, self.k]
+        while 2 * count[-1] <= self.small[r]:
+            count.append(2 * count[-1])
+        return count if self.k <= self.small[r] else count[:1]
 
-        Scatter carries cells over the edges of a gap no farther than the cells of either side spread along the way, and no farther than noise that
-        would explain their spread across it.
+    def counts(self, r, c):
+        """The cells in every volume at the pass, and in an equal one at the peak of the first (0) or second (1) piece, but for the peak itself."""
+        levels = self.levels(r)
+        found = self.batches[c].counts(r) if self.batches else None
+        if found is not None:
+            return found[0, :, :len(levels)].ravel(), found[1, :, :len(levels)].ravel()
+        line = self.line(r)
+        few = most = np.full((2, len(levels)), -1)
+        if line is None:
+            return few.ravel(), most.ravel()
+        few, most = few.copy(), most.copy()
+        x, peak, (first, last) = self.cells.x, self.plan.peak[r, c], self.plan.edge[r, c:c + 2]
+        z = self.batches[c].summit(r, line.squared) if self.batches else None
+        if z is None:
+            z = self.cells.within(x[peak], line.squared, small=int(self.small[r]))
+            group = self.plan.number[self.cells.basin[z]]
+            z = z[(group >= first) & (group < last)]
+        z = x[z] - x[peak]
+        direction = _axis(z, line.squared)
+        from_peak = np.abs(z @ direction)
+        for t, count in enumerate(levels):
+            found = line.slice(count)
+            if found is not None:
+                few[:, t], half, across = found
+                inner = z[from_peak <= half * SAME]
+                off = _across(inner - _mean(inner, line.unit), direction)
+                most[:, t] = [np.count_nonzero(off < a) - 1 for a in across]
+        return few.ravel(), most.ravel()
+
+    def dip(self, r):
+        """Log odds that the density dips at the pass, for every volume, and the cells it holds at the pass and at the lower peak; None if it does not."""
+        # Fewer cells cannot show a gap.
+        if not _can_dip(self.small[r], self.n):
+            return None
+        most = np.inf
+        for c in (0, 1):                                        # The lower peak settles most cases.
+            few, many = self.counts(r, c)
+            most = np.minimum(most, many)
+            odds = _dip(np.maximum(few, 0), np.maximum(most, 0), self.n, self.small[r], np.count_nonzero(few >= 0))
+            shown = np.where(few < 0, -np.inf, odds)
+            if not logsumexp(shown) > 0:
+                return None
+        return shown, few, most
+
+    def way(self, r):
+        """Probability that a way leads from one piece to the other across the pass; one if the density does not dip there."""
+        found = self.dip(r)
+        if found is None:
+            return 1.0
+        # What lies between separate populations is scatter or strays, one as likely as the other. The slice with the clearest dip shows it.
+        shown, few, most = found
+        best = int(np.argmax(shown))
+        line, levels = self.line(r), self.levels(r)
+        scatter = self.empty(line, line.cut(levels[best % len(levels)])[0])
+        apart = np.logaddexp(scatter, _strays(few[best], most[best], self.n)) - np.log(2)
+        return float(1 - expit(logsumexp(shown)) * expit(apart))
+
+    def empty(self, line, between):
+        """Log odds of a gap between the middles of the two pieces, against a way of any width.
+
+        A path that is not broken has an unbroken shadow on the line. But a way may be thinner than the pieces, and then their cells beside it hide it. So it
+        is looked for in tubes along the line, laid through the place where the cells `between` the pieces lie closest, from as wide as these lie apart from
+        each other, in steps of two, to as wide as the pieces. All widths count alike. A narrow tube could have been laid in as many places as the slice holds
+        times its own cells, and somewhere among strays there is always a way: so the odds of a way are divided by that number.
         """
-        stops = np.stack([middle[0], middle[1]] if center is None else [middle[0], center, middle[1]])
-        way = np.diff(stops, axis=0)
-        length = np.linalg.norm(way, axis=1)
-        way, begin = way / np.maximum(length, np.finfo(float).tiny)[:, None], np.r_[0.0, np.cumsum(length)]
-        # Every cell is taken at the closest point of the way. Cells beyond either end are not on it.
-        along = [np.clip((y - a) @ w, 0.0, l) for a, w, l in zip(stops, way, length)]
-        off = np.array([squared_norm(y - a - t[:, None] * w) for a, w, t in zip(stops, way, along)])
-        part = np.argmin(off, axis=0)
-        place = begin[part] + np.array(along)[part, np.arange(len(y))]
-        count = np.bincount((place / begin[-1] * WAY)[(place > 0) & (place < begin[-1])].astype(np.int64), minlength=2 * WAY)[:2 * WAY]
-        spread = []
-        for z, axis in ((y[~side] - middle[0], way[0]), (y[side] - middle[1], way[-1])):
-            spread.append(np.mean((z @ axis)**2))
-            noise = self.noise @ axis**2
-            rest = self.noise.sum() - noise
-            if rest > EPS * noise:
-                spread.append((squared_norm(z) - (z @ axis)**2).sum() / max(len(z) - 1, 1) * noise / rest)
-        return gap(count, np.sqrt(min(spread)) / begin[-1] * WAY, np.arange(2 * WAY) < WAY) if count.any() else np.inf
+        on = (line.y - line.middle[0]) @ line.axis
+        center, width, found = line.middle[0], np.inf, []
+        if len(between):
+            center = _crossing(between, line.axis, line.unit)
+            width = float(_across(between[_nearer(_across(between, line.axis))] - center, line.axis).mean())
+            width = max(width, len(center) / line.unit**2)      # The center is given in whole numbers of a unit.
+        far, away = _across(line.y - center, line.axis), _across(between - center, line.axis)
+        while True:
+            near = far <= width
+            places = len(between) / max(np.count_nonzero(away <= width), 1)
+            found.append(min(self._gap(line, on, near) + np.log(max(places, 1.0)), 700.0))
+            if near.all():
+                return float(np.log(len(found)) - logsumexp(-np.array(found)))
+            width = max(2 * width, float(far[~near].min()))     # Every tube holds more cells than the one before.
+
+    def _gap(self, line, on, near):
+        """Log odds of a gap among these cells. `on` holds where every cell is on the line.
+
+        Scatter carries cells over the edges of a gap no farther than the cells of either side spread along the line, and no farther than noise that would
+        explain their spread across it.
+        """
+        edge = (len(line.axis) + 1) / line.unit                 # A knot of copies is its own middle, not between the two, whichever way that is rounded.
+        place = on[near & (on > edge) & (on < line.length - edge)]
+        count = np.bincount((place / line.length * WAY).astype(np.int64), minlength=2 * WAY)[:2 * WAY]
+        spread, noise = [], self.cells.noise @ line.axis**2
+        rest = self.cells.noise.sum() - noise
+        for own, from_middle in ((~line.side & near, on), (line.side & near, on - line.length)):
+            if np.count_nonzero(own) > 1:                       # One cell tells no spread.
+                spread.append(float(np.mean(from_middle[own]**2)))
+                if rest > EPS * noise:
+                    y = line.y[own]
+                    spread.append(float(_across(y - y.mean(axis=0), line.axis).sum()) / max(len(y) - 1, 1) * noise / rest)
+        return gap(count, np.sqrt(min(spread, default=noise)) / line.length * WAY, np.arange(2 * WAY) < WAY) if count.any() else np.inf
 
 
 def _across(off, axis):
     """Squared distance from an axis."""
     return squared_norm(off) - (off @ axis)**2
+
+
+def _crossing(z, axis, unit):
+    """Where a way crosses a slice: the mean of those of its cells that are nearer to the line through the pass than they are on average."""
+    return _mean(z[_nearer(_across(z, axis))], unit)
+
+
+def _nearer(off):
+    """Which are no farther than all are on average. Of copies of one cell rounding can put all beyond their mean, but the nearest is never farther."""
+    return off <= max(off.mean(), off.min())
 
 
 @dataclass
@@ -487,14 +706,38 @@ def _landscape(x, k, device, near):
         if result is not None:
             rank, basin, found, separate = result
             if separate is not None:
-                found += [(i, j, int(basin[i]), int(basin[j])) for _, i, j in _bridges(x, separate)]
+                found += [(i, j, int(basin[i]), int(basin[j])) for _, i, j in _bridges(x, separate, device=device)]
             return rank, basin, found
     rank, basin, at, p, q = _basins(neighborhood(x, k, device=device, near=near))
-    return rank, basin, _passes(x, basin, at, p, q)
+    return rank, basin, _passes(x, basin, at, p, q, device=device)
 
 
 def _can_dip(small, n):
     return small * np.log(2) > np.log(n)
+
+
+def _vote(label, index, squared, own):
+    """The label with the largest share of these neighbors, weighted by inverse squared distances. If others have as much, the own one stays."""
+    near, weight = label[index], 1 / np.maximum(squared, np.finfo(float).tiny)
+    share = np.einsum("ij,ikj->ik", weight, near[:, :, None] == near[:, None, :])
+    best, at = share.argmax(axis=1), np.arange(len(near))
+    return np.where(share[at, best] * SAME > np.sum(weight * (near == own[:, None]), axis=1), near[at, best], own)
+
+
+def _settled(x, label, device):
+    """The piece of every cell, given that of the peak it climbs to.
+
+    Between pieces that is often the wrong one, and then a cell lies in the middle of the way between two others. So a cell with a neighbor in another piece
+    goes to the piece with the largest share of its nearest cells.
+    """
+    k = min(len(x) - 1, int(np.ceil(np.log2(len(x)))))
+    index, squared = nearest(x, k, device=device)
+    border = np.flatnonzero(np.any(label[index] != label[:, None], axis=1))
+    new = label.copy()
+    for sl in blocks(len(border), k * k):
+        cells = border[sl]
+        new[cells] = _vote(label, index[cells], squared[cells], label[cells])
+    return new
 
 
 def groups(projection, *, device="cpu", near=None) -> Groups:
@@ -511,49 +754,55 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
     x = projection.metric()
     k = min(n - 1, int(np.ceil(np.log2(n))))
     rank, basin, found = _landscape(x, k, device, near)
-    # In these coordinates the variance of the noise is proportional to the reliability.
-    cells = _Cells(x, projection.reliability[projection.reliability > 0], basin.copy(), device=device)
-    by = np.argsort(basin, kind="stable")
-    member = {int(basin[c[0]]): [c] for c in np.split(by, np.flatnonzero(np.diff(basin[by])) + 1)}
-    count, peak, passes = {c: len(m[0]) for c, m in member.items()}, {c: c for c in member}, []
-    queries = None
-    if found and near is not None and near.packed is not None:
-        from ._passes import Passes
+    roots, basin, count = np.unique(basin, return_inverse=True, return_counts=True)
+    m, way = len(roots), np.ones(len(found))
+    if m > 1:
+        found = np.column_stack((np.array(found)[:, :2], np.searchsorted(roots, np.array(found)[:, 2:]))).tolist()
+        # In these coordinates the variance of the noise is proportional to the reliability.
+        cells = _Cells(x, projection.reliability[projection.reliability > 0], basin, device=device)
+        pieces, cp = _Pieces(count, roots, rank), None if near is None or near.packed is None else near.packed.cp
 
-        queries = Passes(near.packed.cp, x, rank, basin, found, count, _can_dip, SAME, slices=(k, _axis))
-    for step, (i, j, a, b) in enumerate(found):
-        # The lower peak first: it settles most cases.
-        low, high = sorted((int(cells.piece[a]), int(cells.piece[b])), key=lambda c: -rank[peak[c]])
-        small, way = min(count[low], count[high]), 1.0
-        if _can_dip(small, n):  # fewer cells cannot show a gap
-            sides = low, high
-            balls = None if queries is None else queries.balls(step, cells.piece, sides, peak, count)
-            cells._own_cells = np.concatenate(member[low] + member[high]) if (balls is None and count[low] + count[high] <= 4096) else None
-            way = cells.look(i, j, k, sides, small, peak, balls=balls)
-            cells._own_cells = None
-        if way < 1:
-            passes.append((way, a, b))
-            continue
-        less, more = sorted((low, high), key=count.get)
-        cells.relabel(np.concatenate(member[less]), more)
-        member[more] += member.pop(less)
-        count[more] += count.pop(less)
-        peak[more] = peak[high]
-        peak.pop(less)
+        def looks(passes):
+            return Looks(cells, Plan.of(pieces, passes), k, cp=cp)
 
-    cells.release()
+        planned, begin, dips = looks(found), 0, []
+        for r, p in enumerate(found):
+            # After a dip a side can be a part of what was planned, and is it if it is smaller. Then all passes that are left are planned again.
+            if planned.plan.size[r - begin].sum() != sum(pieces.size[pieces.name[c]] for c in p[2:]):
+                planned, begin = looks(found[r:]), r
+            if planned.dip(r - begin) is None:
+                pieces.join(*p[2:])
+            else:
+                dips.append(r)
+        # Up to now many cells beside a way belonged to one of its sides without being joined to it. So every pass that is left is looked at again, each by
+        # itself, between pieces that are complete.
+        if dips:
+            basin, name = _settled(x, np.array(pieces.name)[basin], device), np.unique(pieces.name)
+            basin[np.array(pieces.peak)[name]] = name           # No piece loses its peak, so none is left without a cell.
+            cells, pieces.size = cells.moved(basin), np.bincount(basin, minlength=m).tolist()
+        for r in dips:
+            way[r] = looks([found[r]]).way(0)
+        if cp is not None:
+            from ._cosine import _release_unused
+
+            planned = cells = None                              # the cells on the device
+            _release_unused()
     # Join the pieces again, the surest way first.
-    label = np.unique(cells.piece, return_inverse=True)[1]
-    size, left, right, way = np.bincount(label).tolist(), [], [], []
+    sure = [p[2:] for p, w in zip(found, way) if w == 1]
+    a, b = np.array(sure, dtype=np.int64).reshape(-1, 2).T
+    part = connected_components(sparse.coo_matrix((np.ones(len(a)), (a, b)), shape=(m, m)), directed=False)[1]
+    label = part[basin]
+    size, left, right, ways = np.bincount(label).tolist(), [], [], []
     node = np.arange(len(size))                                 # the largest node so far that holds a piece
-    for w, a, b in sorted(passes, key=lambda t: -t[0]):
-        u, v = sorted((int(node[label[a]]), int(node[label[b]])))
-        node[(node == u) | (node == v)] = len(size)
-        left.append(u)
-        right.append(v)
-        way.append(w)
-        size.append(size[u] + size[v])
-    return Groups(label, np.array(left, dtype=np.int64), np.array(right, dtype=np.int64), np.array(way), np.array(size, dtype=float))
+    for r in np.argsort(-way, kind="stable").tolist():
+        if way[r] < 1:
+            u, v = sorted(int(node[part[c]]) for c in found[r][2:])
+            node[(node == u) | (node == v)] = len(size)
+            left.append(u)
+            right.append(v)
+            ways.append(way[r])
+            size.append(size[u] + size[v])
+    return Groups(label, np.array(left, dtype=np.int64), np.array(right, dtype=np.int64), np.array(ways), np.array(size, dtype=float))
 
 
 def together(trees) -> Groups:

@@ -1,4 +1,4 @@
-"""The planned geometry may supply counts, never decide a dip or a merge."""
+"""The device may count the cells in the slices of a pass, but never decides a dip or a merge."""
 from unittest.mock import patch
 
 import numpy as np
@@ -17,27 +17,22 @@ def gpu():
 
 
 def measured(p, table):
-    calls, passes = [], []
-    original, posterior = gaps._Cells.look, gaps._dip
+    """The groups, and what was counted at every pass and by whom."""
+    calls = []
+    original = gaps.Looks.counts
 
-    def observe(self, *args, balls=None):
-        before = len(calls)
-        v = original(self, *args, balls=balls)
-        passes.append((isinstance(balls, _passes.Measurements), len(calls)-before, v))
-        return v
+    def observe(self, r, c):
+        few, most = original(self, r, c)
+        calls.append((few.copy(), most.copy(), bool(self.batches) and self.batches[c].counts(r) is not None))
+        return few, most
 
-    def compare(a, b, n, s):
-        x = posterior(a, b, n, s)
-        calls.append((a.copy(), b.copy(), x.copy()))
-        return x
-
-    with patch.object(gaps._Cells, 'look', observe), patch.object(gaps, '_dip', compare):
+    with patch.object(gaps.Looks, 'counts', observe):
         tree = gaps.groups(p, near=table, device='cuda')
-    return tree, calls, passes
+    return tree, calls
 
 
 @pytest.mark.parametrize('kind', ['separate', 'mixed', 'tied'])
-def test_full_slice_inputs(gpu, kind):
+def test_counts_of_every_pass(gpu, kind):
     rng = np.random.default_rng(0)
     n = 2193
     x = rng.normal(size=(n, 10))
@@ -49,68 +44,68 @@ def test_full_slice_inputs(gpu, kind):
     table = graph.Contacts.shared(p.metric(), device='cuda')
     assert table.packed is not None
     with patch.object(_passes, 'BLOCK_BYTES', 1 << 30):
-        expected, calls, passes = measured(p, table)
+        expected, calls = measured(p, table)
     # Enough room for all ballots of one pass. Force several batches.
     with gpu.cuda.Stream(non_blocking=True), patch.object(_passes, 'BLOCK_BYTES', 2*n*8):
-        actual, checks, attempts = measured(p, table)
-    assert not any(row[0] for row in passes)
-    assert any(row[0] for row in attempts)
+        actual, checks = measured(p, table)
+    assert not any(row[2] for row in calls) and any(row[2] for row in checks)
     if kind == 'separate':
         assert actual.leaves > 1
-        assert any(ok and total == 2 for ok, total, _ in attempts)
-        assert not all(row[0] for row in attempts)
-    assert [row[1:] for row in attempts] == [row[1:] for row in passes]
     for a, b in zip(checks, calls, strict=True):
-        for u, v in zip(a, b, strict=True):
-            np.testing.assert_array_equal(u, v)
+        np.testing.assert_array_equal(a[0], b[0])
+        np.testing.assert_array_equal(a[1], b[1])
     for k, v in vars(expected).items():
         np.testing.assert_array_equal(getattr(actual, k), v)
 
 
 def _one(cp, x):
+    """One pass between the first third of the cells and the others, on the device and on the host. The second piece lies on both sides of a third one."""
     n = len(x)
-    group = np.where(np.arange(n) < n//3, 0, n//3)
-    sides = (n//3, 0)
-    counts = {0: n//3, n//3: n-n//3}
-    peaks = {v: v for v in counts}
-    k = (n-1).bit_length()
+    basin = np.where(np.arange(n) < n//3, 0, 1)
+    basin[-n//10:] = 2
+    pieces = gaps._Pieces(np.bincount(basin), np.array([0, n//3, n-1]), np.arange(n))
+    cells = gaps._Cells(x, np.ones(x.shape[1]), basin)
+    plan, k = gaps.Plan.of(pieces, [(2, n//2, 1, 0)]), (n-1).bit_length()
     with patch.object(_passes, 'BLOCK_BYTES', 2*n*8):
-        passes = _passes.Passes(cp, x, np.arange(n), group, [(2, n-1, *sides)], counts,
-                                gaps._can_dip, gaps.SAME, slices=(k, gaps._axis))
-        assert passes.slices is not None
-        before = passes.balls(0, group, sides, peaks, counts)
-        assert passes.balls(0, group, sides[::-1], peaks, counts) is None
-        return before
+        return gaps.Looks(cells, plan, k, cp=cp), gaps.Looks(cells, plan, k)
 
 
 @pytest.mark.parametrize('d', [5, 37, 128])
 @pytest.mark.parametrize('exp', [0, 98, -98])
-def test_current_stream_counts(gpu, d, exp):
+def test_counts_of_one_pass(gpu, d, exp):
     x = np.random.default_rng(853).normal(size=(911, d))*2.**exp
-    n = len(x)
+    fast, slow = _one(gpu, np.asfortranarray(x))
     with gpu.cuda.Stream(non_blocking=True):
-        result = _one(gpu, np.asfortranarray(x))
-    assert isinstance(result, _passes.Measurements)
-    group = np.where(np.arange(n) < n//3, 0, n//3)
-    cells = gaps._Cells(x, np.ones(d), group)
-    args = 2, n-1, (n-1).bit_length(), (n//3, 0), n//3, {0: 0, n//3: n//3}
-    values = []
-    original = gaps._dip
+        for c in (0, 1):
+            assert fast.batches[c].counts(0) is not None
+            for a, b in zip(fast.counts(0, c), slow.counts(0, c), strict=True):
+                np.testing.assert_array_equal(a, b)
+    assert fast.way(0) == slow.way(0)
 
-    def record(a, b, total, small):
-        values.append((a.copy(), b.copy()))
-        return original(a, b, total, small)
 
-    with patch.object(gaps, '_dip', record):
-        expected = cells.look(*args, balls=result.balls())
-    np.testing.assert_array_equal(result.few, values[0][0])
-    np.testing.assert_array_equal(np.maximum(result.most, 0), values[0][1])
-    assert cells.look(*args, balls=result) == expected
-    assert cells.look(*args, balls=result) == expected
+@pytest.mark.parametrize('n', [3000, 40000])
+def test_means_and_axes_are_the_same_in_every_order(gpu, n):
+    """They are sums of whole numbers. So the counts of large balls are proven too."""
+    rng = np.random.default_rng(12)
+    x = rng.normal(size=(n, 6))*np.linspace(1, .4, 6)
+    x[:n//3, 0] += 2
+    by = rng.permutation(n//3, )
+    z, squared = x - x[0], float(((x - x[0])**2).sum(axis=1).max())
+    unit = gaps._unit(squared, gaps.mean_bits(n))
+    every = np.r_[by, n//3:n]
+    np.testing.assert_array_equal(gaps._mean(z, unit), gaps._mean(z[every], unit))
+    np.testing.assert_array_equal(gaps._axis(z, squared), gaps._axis(z[every], squared))
+    np.testing.assert_allclose(gaps._mean(z, unit), z.mean(axis=0), rtol=0, atol=1e-9)
+    off = z - z.mean(axis=0)
+    assert abs(gaps._axis(z, squared) @ np.linalg.eigh(off.T @ off)[1][:, -1]) > 1 - 1e-9
+    fast, slow = _one(gpu, x)
+    for c in (0, 1):
+        assert fast.batches[c].counts(0) is not None
+        np.testing.assert_array_equal(fast.counts(0, c), slow.counts(0, c))
 
 
 @pytest.mark.parametrize('failure', ['allocation', 'eigen', 'boundary', 'range'])
-def test_recompute_from_ballots(gpu, monkeypatch, failure):
+def test_what_is_not_proven_is_counted_by_the_host(gpu, monkeypatch, failure):
     from rheon import _slices
 
     x = np.random.default_rng(853).normal(size=(911, 9))
@@ -124,16 +119,8 @@ def test_recompute_from_ballots(gpu, monkeypatch, failure):
                 raise gpu.cuda.memory.OutOfMemoryError(1, 1)
             raise np.linalg.LinAlgError
         monkeypatch.setattr(_slices, 'measure', unavailable)
-    result = _one(gpu, x)
-    if failure == 'boundary':
-        assert result is None
-    else:
-        assert type(result) is tuple
-        radius, ball, lower = result
-        group = np.where(np.arange(len(x)) < len(x)//3, 0, len(x)//3)
-        cells = gaps._Cells(x, np.ones(x.shape[1]), group)
-        point = (x[2]+x[-1])/2
-        assert radius == cells.reach(point, 2*(len(x)//3), (0, len(x)//3))
-        np.testing.assert_array_equal(ball, cells.within(point, radius))
-        expected = cells.within(x[len(x)//3], radius)
-        np.testing.assert_array_equal(lower, expected[group[expected] == len(x)//3])
+    fast, slow = _one(gpu, x)
+    for c in (0, 1):
+        assert fast.batches[c].counts(0) is None
+        for a, b in zip(fast.counts(0, c), slow.counts(0, c), strict=True):
+            np.testing.assert_array_equal(a, b)

@@ -1,7 +1,7 @@
 """Centered, scale-free coordinates and their posterior noise model."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy import sparse
@@ -12,6 +12,7 @@ from .frame import pivot_basis, registered_order
 # Size of one temporary dense matrix, not a statistical sample size.
 BLOCK_BYTES = 64 * 1024**2
 EPS = np.finfo(np.float64).eps
+SAME = 1 - float(np.sqrt(EPS))      # distances whose squares differ by less than this factor are equal but for rounding
 
 
 def rows_per_block(columns: int, *, item_bytes: int = 8) -> int:
@@ -310,7 +311,65 @@ def _slices(x, splits, work):
         return list(pool.map(apply, jobs))
 
 
-def project(x, *, visits=None) -> Projection:
+def tail_level(values, n):
+    """The median variance of the axes beyond the first two, each counted by how well n observations resolve it."""
+    tail = values[2:]
+    if not len(tail):
+        return 0.0
+    mass = tail / (tail + tail.sum() / n)
+    positions = np.cumsum(mass) - mass / 2
+    target = mass.sum() / 2
+    hi = int(positions.searchsorted(target))
+    if not hi:
+        return tail[0]
+    fraction = (target - positions[hi-1]) / (positions[hi] - positions[hi-1])
+    return tail[hi-1] + fraction * (tail[hi] - tail[hi-1])
+
+
+def unexplained(scores, share=None, *, device="cpu"):
+    """What is left of the variance along every axis once the nearest other cells along the other half of the axes have told where a cell is.
+
+    The noise of a cell along one axis has nothing to do with its noise along the axes of the other half, by which its neighbors are found, nor with theirs. So
+    the mean product of its place and that of its neighbors is no more than the variance of the signal, and what is left is no less than that of the noise. A
+    neighbor counts the less the farther it is, and the last one not at all: so it does not matter which of several at the same distance that is. If there are
+    copies of a cell each is one row, and `share` holds how many of all cells it stands for.
+    """
+    from .graph import nearest
+
+    n, d = scores.shape
+    share = np.full(n, 1.0 / n) if share is None else share
+    if n < 3 or d < 3:
+        return share @ scores**2
+    left = np.zeros(d)
+    k = min(n - 1, int(np.ceil(np.log2(n))) + 1)
+    for j in (0, 1):
+        own, other = scores[:, j::2], np.ascontiguousarray(scores[:, 1 - j::2])
+        near, squared = nearest(other, k, device=device)
+        # Distances within rounding of each other are equal. Where all are, they tell nothing.
+        error = 8 * (d + 2) * EPS * np.max(squared_norm(other))
+        weight = np.maximum(0.0, squared[:, -1:] - squared - error)
+        weight /= np.maximum(weight.sum(axis=1, keepdims=True), np.finfo(float).tiny)
+        for sl in blocks(n, k * own.shape[1]):
+            at, around = own[sl], np.einsum("ij,ijk->ik", weight[sl], own[near[sl]])
+            left[j::2] += np.einsum("i,ik,ik->k", share[sl], at, at - around)
+    return left
+
+
+def noise_level(projection, visits=None, share=None, *, device="cpu"):
+    """The variance of the noise along an axis: that is all there is along most axes beyond the first two. Of as many clusters as there are axes no axis is
+    noise, but along each of them the neighbors tell the cluster."""
+    from .support import _chart
+
+    v = projection.values
+    if not len(v):
+        return 0.0
+    # Of axes with nearly the same variance rounding decides which is which. So they are turned as for the evidence, before the halves are told apart.
+    turned = _chart(replace(projection, noise=0.0, excess=v), visits).scores
+    left = np.sort(np.maximum(unexplained(turned, share, device=device)[2:], 0.0))[::-1]
+    return float(tail_level(np.r_[v[:2], left], len(projection.order))) if left.any() else 0.0
+
+
+def project(x, *, visits=None, device="cpu") -> Projection:
     """Centered coordinates from all rows and all measured features."""
     x = observations(x)
     n, d = x.shape
@@ -366,6 +425,7 @@ def project(x, *, visits=None) -> Projection:
     panels = list(blocks(n, d, item_bytes=2 * unit))
     sums = _slices(x, panels, quotient)
     # Enforce bit-for-bit identical scores for bit-for-bit identical rows regardless of BLAS SIMD blocking.
+    copies = np.ones(n, dtype=np.int64)     # of every cell; none for all but the first of them
     if n > 1 and len(values):
         ord_rad = radii[order]
         ties = np.flatnonzero(ord_rad[1:] == ord_rad[:-1])
@@ -376,11 +436,18 @@ def project(x, *, visits=None) -> Projection:
                 rows_ord = order[lo:hi]
                 sub_x = dense(_ordered(x, rows_ord))
                 _, inv_u = np.unique(sub_x, axis=0, return_inverse=True)
+                lex = np.argsort(inv_u, kind="stable")
+                order[lo:hi] = rows_ord[lex]
+                sub_x = sub_x[lex]
+                scores[lo:hi] = scores[lo:hi][lex]
+                inv_u = inv_u[lex]
                 counts_u = np.bincount(inv_u)
                 for uid in np.flatnonzero(counts_u > 1):
                     members = np.flatnonzero(inv_u == uid)
                     rep_row = _scaled(sub_x[members[0]:members[0] + 1], center, scale)
                     scores[lo + members] = rep_row @ axes
+                    copies[lo + members] = 0
+                    copies[lo + members[0]] = len(members)
     _canonical_axes(scores, axes, values, precision, None if visits is None else visits[order])
 
     # Recompute the quotients after a rotation within a multiple
@@ -395,33 +462,12 @@ def project(x, *, visits=None) -> Projection:
     groups = np.flatnonzero(np.diff(values)) + 1
     for group in np.split(np.arange(len(values)), groups):
         refined[group] = np.mean(refined[group])
-    tail = refined[2:]
-    noise = 0.0
-    if len(tail):
-        mass = tail / (tail + tail.sum() / n)
-        positions = np.cumsum(mass) - mass / 2
-        target = mass.sum() / 2
-        hi = int(positions.searchsorted(target))
-        if not hi:
-            noise = tail[0]
-        else:
-            fraction = (target - positions[hi-1]) / (positions[hi] - positions[hi-1])
-            noise = tail[hi-1] + fraction * (tail[hi] - tail[hi-1])
-    return Projection(center, float(size), axes, refined.astype(float), scores, order,
-                      float(noise), (refined - noise).astype(float), int(power))
-
-
-def precision_groups(x, uncertainty=None):
-    """Order scalars, keeping overlapping arithmetic-error intervals tied."""
-    size = len(x)
-    if uncertainty is None:
-        gamma = size * EPS / (1 - size * EPS)
-        uncertainty = gamma * np.max(abs(x))
-    index = np.argsort(x, kind="stable")
-    start = np.diff(x[index]) > 2 * uncertainty
-    groups = np.empty(size, int)
-    groups[index] = np.cumsum(np.r_[False, start])
-    return groups
+    # Copies of a cell have its noise as well. They are no neighbors that tell its place.
+    one = slice(None) if copies.all() else np.flatnonzero(copies)
+    p = Projection(center, float(size), axes, refined.astype(float), scores, order, 0.0, None, int(power))
+    noise = noise_level(replace(p, scores=scores[one]), None if visits is None else visits[order][one],
+                        None if copies.all() else copies[one] / n, device=device)
+    return replace(p, noise=noise, excess=(refined - noise).astype(float))
 
 
 def ranks(values, uncertainty):

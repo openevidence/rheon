@@ -15,7 +15,7 @@ def _dense(h, stationary):
     if stationary is not None:
         a -= np.outer(stationary, stationary)
     e, u = eigh(a, driver="evd", overwrite_a=True, check_finite=False)
-    return e[::-1], u[:, ::-1]
+    return e[::-1], np.ascontiguousarray(u[:, ::-1])
 
 
 def _insert_stationary_zero(e, x, stationary):
@@ -306,7 +306,8 @@ class _Krylov:
             if 2 * (self.size + self.width) >= self.n:
                 return None
             values, vectors = np.linalg.eigh(self.projected)
-            values, vectors = values[::-1], vectors[:, ::-1]
+            # A product with an array of negative stride would not go through BLAS.
+            values, vectors = values[::-1], np.ascontiguousarray(vectors[:, ::-1])
             error = np.sqrt(squared_norm((self.link @ vectors[-self.link.shape[1]:]).T))
             lower = values + error < values[count - 1] - precision
             last = count + int(np.argmax(lower[count:])) if lower[count:].any() else self.size

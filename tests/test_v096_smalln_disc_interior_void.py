@@ -32,19 +32,7 @@ def test_smalln_uniform_2d_discs_and_squares_no_false_cycles():
         assert m.abstained_ and m.n_cycles_ == 0, f"square N=150 sd={sd} FP"
 
 
-@pytest.mark.parametrize(
-    "dim",
-    [
-        pytest.param(
-            5,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="v0.10.0 zero-cliff loop law trades extreme small-N high-noise ring sensitivity (N=150, d=5, noise=0.20: 30/40 across seeds; this single seed abstains while d=20 passes) for a 4.7x cut in false edge-dense sheet cycles (28/204 -> 6/204).",
-            ),
-        ),
-        20,
-    ],
-)
+@pytest.mark.parametrize("dim", [5, 20])
 def test_smalln_noisy_rings_and_4sym_invariance_preserved(dim: int):
     """Small-N noisy rings (5-D and 20-D) remain 1-cycle and strictly 4-symmetry invariant."""
     rr = np.random.default_rng(770000 + 100000 + dim * 1000 + 2000 + 150)

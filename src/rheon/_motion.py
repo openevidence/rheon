@@ -226,7 +226,7 @@ def sides(cp, x):
         return None
 
 
-def motion(table, x):
+def motion(table, x, rings=()):
     """Return the neighborhood integral, transfer operator and coincident sites."""
     mass = []
     rows = Nominations.from_table(table, x, mass)
@@ -236,6 +236,7 @@ def motion(table, x):
         with _workspace(table.cp):
             edges = _Edges(rows)
             weight, count = edges.adjacency()
+            weight = graph.closed(x, weight, edges.r, rings)
             duplicates = edges.duplicates()
             del edges
     except (table.cp.cuda.memory.OutOfMemoryError, OverflowError):

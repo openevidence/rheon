@@ -57,7 +57,7 @@ def test_positive_systems_without_second_runtime(standalone):
     np.testing.assert_allclose(h @ x, y, atol=1e-13, rtol=1e-13)
     sources = np.array([0, 201, n - 1])
     expected = arrival._scaled_green(h, sources, 0.7)
-    on_device = arrival._scaled_green_cuda(device.to_cuda_csr(h), sources, 0.7)
+    on_device = arrival._scaled_green(device.to_cuda_csr(h), sources, 0.7)
     assert np.isfinite(on_device).all() and on_device.min() < -750
     np.testing.assert_allclose(on_device, expected, atol=1e-10, rtol=0)
 

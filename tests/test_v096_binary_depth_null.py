@@ -201,7 +201,7 @@ def test_binary_01_high_density_orthogonal_span_and_independent_trajectory():
     assert m_null.abstained_ and m_null.n_fates_ == 0
 
     # 1b. Mixed [PCA(B)[:, :10], N(0, sig^2 I_10)] @ Q20.T at sig=1e-3 and sig=std(PC15):
-    #     must abstain cleanly via feature-space canonical deflation (fails on v0.13.0 and RC2!).
+    #     must abstain cleanly via feature-space canonical deflation (fails on v0.13.0 and v0.14.0!).
     X15 = _pca(B, 15)
     pc15_std = float(np.std(X15[:, 14]))
     G10 = rng.standard_normal((n, 10))
@@ -211,7 +211,7 @@ def test_binary_01_high_density_orthogonal_span_and_independent_trajectory():
         assert m_pg.abstained_ and m_pg.n_fates_ == 0
 
     # 2. High-g mixed 20D [PCA(B)[:, :10], Z_10] (g=900, n=1790 & n=1850) must stay active
-    #    (n=1790 fails on v0.13.0/RC2; n=1850 fails on RC1!).
+    #    (n=1790 fails on v0.13.0/v0.14.0; n=1850 fails on v0.14.0!).
     rng_c1 = np.random.default_rng(2790)
     B_c1 = (rng_c1.poisson(np.geomspace(200.0, 4000.0, 1790)[:, None] * rng_c1.dirichlet(np.ones(900))[None, :]) > 0).astype(np.float64)
     t_c1 = rng_c1.uniform(0.0, 1.0, 1790)
