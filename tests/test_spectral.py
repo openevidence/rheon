@@ -96,7 +96,7 @@ def test_close_but_resolved_modes_keep_the_block_width(spacing):
     d = np.zeros(n)
     d[:32] = 1.0 - np.arange(32) * np.sqrt(unit) / spacing
     h = sparse.diags(d, format="csr")
-    basis = _Krylov(h, None, "cpu")
+    basis = _Krylov(h, None)
     width = basis.width
     values, vectors = basis.leading(count)
     np.testing.assert_allclose(values, d[:count], rtol=0, atol=unit)
@@ -134,7 +134,7 @@ def test_many_cells_on_few_places(count):
     stationary = np.sqrt(d / d.sum())
     root = np.sqrt(near.sum(axis=1))
     exact = np.linalg.eigvalsh(near / np.outer(root, root) - np.outer(root, root) / near.sum())[::-1]
-    values, vectors = _Krylov(h, stationary, "cpu").leading(count)
+    values, vectors = _Krylov(h, stationary).leading(count)
     assert len(values) >= count
     exact = np.r_[exact[exact > 1e-9], np.zeros(count)][:count]
     np.testing.assert_allclose(np.maximum(values[:count], 0.0), exact, rtol=0, atol=1e-13)

@@ -8,6 +8,7 @@ from scipy import sparse
 from scipy.stats import spearmanr
 
 from rheon import Rheon
+from rheon._walks import Here
 from rheon.arrival import _scaled_green
 from rheon.gaps import Plan, _Pieces
 from rheon.geometry import project, unexplained
@@ -92,9 +93,7 @@ def test_mirror_symmetric_curve_oriented_by_time_labels_and_scaled_green_gap_ge_
     assert np.ptp(m_lbl.pseudotime_) > 0.99
     assert spearmanr(m_lbl.pseudotime_, u)[0] > 0.99
 
-    M = sparse.eye(5, format="csr")
-    col = _scaled_green(M, 2, 1.0)
-    assert col.shape == (5,)
+    col = _scaled_green(Here(sparse.eye(5, format="csr"), None), np.eye(5)[:, 2:3], 1.0)[:, 0]
     assert col[2] == 0.0
     assert np.all(np.isnan(np.delete(col, 2)))
 
@@ -112,7 +111,7 @@ def test_passes_measures_guard_above_128_dims():
     peak = np.array([0, 30000], dtype=np.int64)
     rank = np.arange(n, dtype=np.int64)
     plan = Plan.of(_Pieces(count, peak, rank), [(1.0, 0, 0, 1)])
-    cells = SimpleNamespace(x=x_view)
+    cells = SimpleNamespace(table=x_view)
     p_hi = Passes(None, cells, plan, k=14)
     assert p_hi.measures is False
 

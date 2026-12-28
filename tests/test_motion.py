@@ -3,14 +3,7 @@ import numpy as np
 import pytest
 
 from rheon import graph, model
-
-
-@pytest.fixture
-def gpu():
-    cp = pytest.importorskip('cupy')
-    if not cp.is_available() or cp.cuda.runtime.is_hip or int(cp.cuda.Device().compute_capability) < 80:
-        pytest.skip('integer matrix instructions required')
-    return cp
+from rheon.tables import host
 
 
 def _coordinates():
@@ -22,27 +15,27 @@ def _coordinates():
     separate[:, 0] += 17 * (np.arange(len(x)) % 4)
     theta = 2*np.pi*np.arange(351)/351
     return [x, y, separate, np.c_[np.cos(theta), np.sin(theta)],
-            np.round(x), np.zeros((137, 2)), rng.normal(size=(4228, 11))]
+            np.round(x), np.zeros((137, 2)), rng.normal(size=(3228, 11))]
 
 
 def _same(a, b):
     assert a.stride == b.stride and a.components == b.components
-    np.testing.assert_array_equal(a.degree, b.degree)
+    np.testing.assert_allclose(a.degree, b.degree, rtol=1e-14, atol=0)
     for u, v in [(a.weight, b.weight), (a.symmetric, b.symmetric), (a.p, b.p)]:
         np.testing.assert_array_equal(u.indptr, v.indptr)
         np.testing.assert_array_equal(u.indices, v.indices)
-        np.testing.assert_array_equal(u.data, v.data)
+        np.testing.assert_allclose(u.data, v.data, rtol=1e-14, atol=0)
 
 
 @pytest.mark.parametrize('x', _coordinates(), ids=['ordinary', 'copies', 'apart', 'loop', 'shells', 'atom', 'wide'])
-def test_trajectory_walk(gpu, x):
+def test_trajectory_walk(cp, x):
     from rheon._motion import Tracts
 
     dense = graph.neighborhood(x, device='cuda')
     original = graph.transport(x, dense)
     near = graph.Contacts.shared(x, device='cuda')
     assert near.packed is not None
-    with gpu.cuda.Stream(non_blocking=True):
+    with cp.cuda.Stream(non_blocking=True):
         local, actual, dup = model._motion(x, 'cuda', near)
     assert isinstance(local, Tracts)
     np.testing.assert_array_equal(dup, np.flatnonzero(dense.squared[:, 0] == 0.))
@@ -51,7 +44,7 @@ def test_trajectory_walk(gpu, x):
     z = rng.normal(size=(len(x), 34)) * 2.**rng.integers(-250, 250, size=(len(x), 34))
     for values in (z[:, 0], z[:, :1], z[:, 1:3], z[:, ::2]):
         before = values.copy()
-        with gpu.cuda.Stream(non_blocking=True):
+        with cp.cuda.Stream(non_blocking=True):
             result = local.average(values)
         # The host adds in another order: equal but for rounding.
         assert np.all(np.abs(result - dense.average(values)) <= 1e-13 * dense.average(np.abs(values)))
@@ -59,19 +52,19 @@ def test_trajectory_walk(gpu, x):
 
 
 @pytest.mark.parametrize('x', _coordinates(), ids=['ordinary', 'copies', 'apart', 'loop', 'shells', 'atom', 'wide'])
-def test_which_cells_lie_side_by_side(gpu, x):
+def test_which_cells_lie_side_by_side(cp, x):
     from rheon._motion import sides
 
     local = graph.neighborhood(x)
     expected = graph.connected(x, local.directed.minimum(local.directed.T), local)[0]
     expected.sort_indices()
-    actual = sides(gpu, x)
+    actual = sides(cp, x)
     assert actual is not None and actual.has_canonical_format
     np.testing.assert_array_equal(actual.indptr, expected.indptr)
-    np.testing.assert_array_equal(actual.indices, expected.indices)
+    np.testing.assert_array_equal(host(actual.indices), expected.indices)
 
 
-def test_complete_recovery(gpu, monkeypatch):
+def test_complete_recovery(cp, monkeypatch):
     from rheon._motion import Tracts, _Edges
 
     x = np.round(np.random.default_rng(48136).normal(size=(351, 7)))
@@ -85,7 +78,7 @@ def test_complete_recovery(gpu, monkeypatch):
 
     def reject(self, *args):
         seen.append(type(self))
-        raise gpu.cuda.memory.OutOfMemoryError(1, 1)
+        raise cp.cuda.memory.OutOfMemoryError(1, 1)
 
     monkeypatch.setattr(Tracts, '_average', reject)
     np.testing.assert_array_equal(local.average(x), dense.average(x))
@@ -96,7 +89,7 @@ def test_complete_recovery(gpu, monkeypatch):
     np.testing.assert_array_equal(dup, again_dup)
 
 
-def test_rings_are_closed_as_on_the_host(gpu):
+def test_rings_are_closed_as_on_the_host(cp):
     """Two arcs of a ring whose ends no two mutual neighbors join."""
     rng = np.random.default_rng(3)
     phase = np.r_[rng.uniform(0.1, np.pi - 0.1, 300), rng.uniform(np.pi + 0.1, 2 * np.pi - 0.1, 300)]

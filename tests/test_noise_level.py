@@ -44,15 +44,15 @@ def test_nothing_changes_where_the_tail_is_noise(bend):
 def test_copies_of_a_cell_are_no_neighbors():
     """They have its noise as well: a level measured against them would be zero."""
     for x in (np.random.default_rng(2).standard_normal((300, 12)), clusters(480, 12, 3)[0]):
-        assert level(np.repeat(x, 3, axis=0)) == pytest.approx(level(x), rel=0.01) and level(x) > 0.9
+        assert level(np.repeat(x, 4, axis=0)) == pytest.approx(level(x), rel=1e-9) and level(x) > 0.9
 
 
 def test_rows_count_by_their_weights():
     rng = np.random.default_rng(4)
     x, size = clusters(600, 6, 4)[0], rng.integers(1, 5, 600)
     p, q = project(x), project(np.repeat(x, size, axis=0))
-    once = replace(q, scores=q.transform(x))
-    assert noise_level(once, share=size / size.sum()) == pytest.approx(q.noise, rel=1e-9)
+    once = replace(q, scores=q.transform(x), order=np.arange(len(x)))
+    assert noise_level(once, weight=size / size.sum()) == pytest.approx(q.noise, rel=1e-9)
     assert np.all(unexplained(p.scores, p.noise) < p.values * 1.2)
 
 
@@ -102,14 +102,26 @@ def test_only_axes_that_hold_more_than_noise_tell_which_cells_are_near():
     assert np.all(two_tell[:2] < 0.01 * variance[:2])
 
 
-def test_unified_zero_noise_start_recovers_curve_and_all_signal_clusters():
-    """One unified zero-noise starting iterate recovers both low-rank curves and full-rank separated clusters without a sample-size cutoff."""
+def test_some_cells_tell_how_the_level_moves(monkeypatch):
+    """All of them, asked again and again, find the same one as closely as it can be known."""
     rng = np.random.default_rng(8)
-    t, y = rng.uniform(0, 1, 2500), rng.standard_normal((2500, 24))
+    t, y = rng.uniform(0, 1, 6000), rng.standard_normal((6000, 24))
     curve = np.column_stack((5 * np.cos(5 * t), 5 * np.sin(5 * t), 0.1 * y[:, 0], y[:, 1:]))
-    assert not hasattr(geometry, "MANY")
-    for x, noise in ((curve, 1.0), (clusters(2500, 12, 9, sep=12.0)[0], None)):
-        assert level(x) == pytest.approx(noise or 1.35, rel=0.05)
+    for x in (curve, clusters(6000, 12, 9, sep=12.0)[0]):
+        monkeypatch.setattr(geometry, "MANY", 10**9)
+        whole = level(x)
+        for many in (600, 4096):
+            monkeypatch.setattr(geometry, "MANY", many)
+            assert level(x) == pytest.approx(whole, rel=1.5 * np.sqrt(2 / 6000))
+    assert whole == pytest.approx(1.35, rel=0.05)
+
+
+@pytest.mark.parametrize("n", [3000, 4096, 4097, 9000])
+def test_a_loop_along_all_axes_is_no_noise(n):
+    """Every axis varies as much as any other, and none is noise, however many cells there are."""
+    t = np.random.default_rng(3).uniform(0, 2 * np.pi, n)
+    x = np.column_stack([f(k * t) for k in range(1, 5) for f in (np.cos, np.sin)])
+    assert level(x + 0.05 * np.random.default_rng(4).standard_normal(x.shape)) < 0.01
 
 
 @pytest.mark.parametrize("copies", [1, 3])

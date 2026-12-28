@@ -1,39 +1,55 @@
+// Cells in balls around passes and peaks. They lie in tiles, with a box around each. No cell is nearer to a point than its
+// box or farther than the far side of it, as rounded sums of squares too: each term is as large, and rounding keeps the order.
+//
 // Bound pass and peak balls from above. For a nonnegative squared
 // distance, the high 16 bits of its double representation are a
 // monotone bin number. Advance to the upper edge of the bin containing
 // the desired rank before expanding for rounding. Exact distances are
 // compared on the host, including all points at the boundary.
-// Four simultaneous queries share each read of a site coordinate.
-constexpr int Lanes = 4;
-extern "C" __global__ void number(const int *basin, const int *number, int *label, int n) {
-    int i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i<n) label[i] = number[basin[i]];
-}
-extern "C" __global__ void bins(
-    const double *x, const int *owner, const double *point, const int *limits,
-    int *counts, int n, int d, int m
-) {
-    int base = blockIdx.y*Lanes, i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i>=n) return;
-    int id=owner[i];
-    double sum[Lanes]={};
-    #pragma unroll 2
+constexpr int Bins = 32768, Lanes = LANES, Tile = TILE;
+__device__ int bin(double squared) { return unsigned(__double_as_longlong(squared) >> 48); }
+__device__ bool in(int label, const int *range) { return label >= range[0] && label < range[1]; }
+__device__ double distance(const double *cell, const double *point, int d) {
+    double sum = 0.;
     for (int c=0;c<d;++c) {
-        double z=x[(long long)c*n+i];
+        double diff = cell[c]-point[c];
+        sum = __fma_rn(diff,diff,sum);
+    }
+    return sum;
+}
+
+extern "C" __global__ void number(const int *basin, const int *number, const int *order, int *label, int *place, int n) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i<n) {
+        label[i] = number[basin[i]];
+        place[i] = number[basin[order[i]]];
+    }
+}
+
+// As many cells of its pieces as a tile holds are no farther from a pass than the far side of its box. `Lanes` passes share a look at a box.
+extern "C" __global__ void spread(
+    const double *low, const double *high, const int *label, const double *point, const int *range,
+    int *counts, int n, int d, int m, int tiles
+) {
+    int base = blockIdx.y*Lanes, tile = blockIdx.x*blockDim.x + threadIdx.x;
+    if (tile>=tiles) return;
+    double far[Lanes]={};
+    int own[Lanes]={};
+    for (int c=0;c<d;++c) {
+        double lo=low[c*tiles+tile], hi=high[c*tiles+tile];
         #pragma unroll
         for (int j=0;j<Lanes;++j) {
-            double diff=z-point[min(base+j,m-1)*d+c];
-            sum[j]=__fma_rn(diff,diff,sum[j]);
+            double p=point[min(base+j,m-1)*d+c], a=fmax(p-lo,hi-p);
+            far[j]=__fma_rn(a,a,far[j]);
         }
+    }
+    for (int i=tile*Tile;i<min(n,(tile+1)*Tile);++i) {
+        int id=label[i];
+        #pragma unroll
+        for (int j=0;j<Lanes;++j) own[j]+=in(id,range+2*min(base+j,m-1));
     }
     #pragma unroll
-    for (int t=0;t<Lanes;++t) {
-        int row=base+t;
-        if (row<m && id>=limits[4*row] && id<limits[4*row+2]) {
-            unsigned bin=unsigned(__double_as_longlong(sum[t]) >> 48);
-            atomicAdd(counts+row*32768+bin,1);
-        }
-    }
+    for (int j=0;j<Lanes;++j) if (base+j<m && own[j]) atomicAdd(counts+(base+j)*Bins+bin(far[j]),own[j]);
 }
 __device__ int scan(int v) {
     int lane = threadIdx.x % 32;
@@ -45,8 +61,8 @@ __device__ int scan(int v) {
     return v;
 }
 // A block covers 32768 bins: 32 consecutive bins per thread.
-extern "C" __global__ void cut(const int *hist, double *r, const int *limits, double guard) {
-    hist+=blockIdx.x*32768; r+=blockIdx.x; int target=limits[4*blockIdx.x+3];
+extern "C" __global__ void cut(const int *hist, double *r, const int *count, double guard) {
+    hist+=blockIdx.x*Bins; r+=blockIdx.x; int target=count[blockIdx.x];
     __shared__ int offset[32];
     int t = threadIdx.x, l = t % 32, w = t / 32, sum = 0;
     hist += 32 * t;
@@ -71,58 +87,70 @@ extern "C" __global__ void cut(const int *hist, double *r, const int *limits, do
     }
 }
 
-// One ballot each for the pass and the lower peak, in site order.
-extern "C" __global__ void select_sites(
-    const double *x, const int *owner, const double *point, const double *peak,
-    const int *limits, const double *radius,
-    unsigned *bits, int *length, int n, int d, int m, int w
+// One ballot for every point: which boxes are near enough. The warps are those of 32 boxes.
+extern "C" __global__ void reach(
+    const double *low, const double *high, const double *point, const double *radius,
+    unsigned *bits, int *length, int d, int m, int tiles
 ) {
-    int base = blockIdx.y*Lanes, i=blockIdx.x*blockDim.x+threadIdx.x;
-    int a=min(n-1,i), id=owner[a];
-    double sum[Lanes]={}, low[Lanes]={};
-    unsigned active=0;
-    #pragma unroll
-    for (int t=0;t<Lanes;++t) {
-        int row=base+t;
-        if (row<m && id>=limits[4*row] && id<limits[4*row+1]) active|=1u<<t;
-    }
-    #pragma unroll 2
+    int base = blockIdx.y*Lanes, i = blockIdx.x*blockDim.x + threadIdx.x, tile = min(i,tiles-1);
+    double near[Lanes]={};
     for (int c=0;c<d;++c) {
-        double z=x[(long long)c*n+a];
+        double lo=low[c*tiles+tile], hi=high[c*tiles+tile];
         #pragma unroll
-        for (int t=0;t<Lanes;++t) {
-            int j=min(base+t,m-1)*d+c;
-            double diff=z-point[j];
-            sum[t]=__fma_rn(diff,diff,sum[t]);
-            if (active & (1u<<t)) {
-                double y=z-peak[j];
-                low[t]=__fma_rn(y,y,low[t]);
-            }
+        for (int j=0;j<Lanes;++j) {
+            double p=point[min(base+j,m-1)*d+c], a=fmax(0.,fmax(lo-p,p-hi));
+            near[j]=__fma_rn(a,a,near[j]);
         }
     }
     #pragma unroll
-    for (int t=0;t<Lanes;++t) {
-        int row=base+t;
+    for (int j=0;j<Lanes;++j) {
+        int row=base+j;
         if (row>=m) break;
-        unsigned keep=__ballot_sync(0xffffffffu,i<n && sum[t]<=radius[row]);
-        unsigned first=__ballot_sync(0xffffffffu,i<n && (active&(1u<<t)) && low[t]<=radius[row]);
-        if (!(threadIdx.x%32) && i<n) {
-            long long p=2LL*row*w+i/32;
-            bits[p]=keep;bits[p+w]=first;
-            length[p]=__popc(keep);length[p+w]=__popc(first);
+        unsigned keep=__ballot_sync(0xffffffffu,i<tiles && near[j]<=radius[row]);
+        if (!(threadIdx.x%32) && i<tiles) {
+            int p=row*((tiles+31)/32)+i/32;
+            bits[p]=keep;
+            length[p]=__popc(keep);
         }
     }
 }
-// Expand only if the list is shorter than the bit vector.
-extern "C" __global__ void gather(
-    const unsigned *bits, const int *end, int *ids, int w, int words
-) {
+// The numbers of all marked bits, and the row each is from.
+extern "C" __global__ void gather(const unsigned *bits, const int *end, int *ids, int *rows, int w, int words) {
     int k=blockIdx.x*blockDim.x+threadIdx.x;
     if (k>=words) return;
     unsigned mask=bits[k];
-    int pos=end[k]-__popc(mask);
-    while (mask) {
-        ids[pos++]=(k%w)*32+__ffs(mask)-1;
-        mask &= mask-1;
+    for (int pos=end[k]-__popc(mask);mask;mask&=mask-1,++pos) {
+        ids[pos]=(k%w)*32+__ffs(mask)-1;
+        rows[pos]=k/w;
     }
+}
+// The distances from a pass of the cells of its pieces in all tiles near enough.
+extern "C" __global__ void bins(
+    const int *tile, const int *row, const double *x, const int *label, const int *range, const double *point,
+    int *counts, int n, int d, int pairs
+) {
+    long long at = (long long)blockIdx.x*blockDim.x + threadIdx.x;
+    if (at >= (long long)pairs*Tile) return;
+    int r = row[at/Tile], i = tile[at/Tile]*Tile + at%Tile;
+    if (i<n && in(label[i],range+2*r)) atomicAdd(counts + r*Bins + bin(distance(x + (size_t)i*d, point + r*d, d)), 1);
+}
+// One ballot for every half of a tile: which of its cells are in the ball, and in the pieces that are asked for.
+extern "C" __global__ void inside(
+    const int *tile, const int *row, const double *x, const int *label, const int *range, const double *point,
+    const double *radius, unsigned *bits, int *length, int n, int d, int pairs
+) {
+    long long at = (long long)blockIdx.x*blockDim.x + threadIdx.x;
+    if (at >= (long long)pairs*Tile) return;
+    int r = row[at/Tile], i = tile[at/Tile]*Tile + at%Tile;
+    unsigned keep = __ballot_sync(0xffffffffu, i<n && in(label[i],range+2*r) && distance(x + (size_t)i*d, point + r*d, d) <= radius[r]);
+    if (at%32) return;
+    bits[at/32] = keep;
+    length[at/32] = __popc(keep);
+}
+extern "C" __global__ void cells(const unsigned *bits, const int *end, const int *tile, const int *order, int *ids, int words) {
+    int k=blockIdx.x*blockDim.x+threadIdx.x;
+    if (k>=words) return;
+    unsigned mask=bits[k];
+    for (int pos=end[k]-__popc(mask);mask;mask&=mask-1,++pos)
+        ids[pos]=order[tile[k/(Tile/32)]*Tile + k%(Tile/32)*32 + __ffs(mask)-1];
 }

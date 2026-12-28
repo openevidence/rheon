@@ -193,12 +193,12 @@ extern "C" __global__ __launch_bounds__(THREADS) void candidates(const short *Q,
         return;
     }
     __shared__ int hist[NBIN], warp[32], rank[2], count;
-    __shared__ short q0[128];
+    __shared__ short q0[32 * COL];
     list += r * cap;
     for (int b = t; b < NBIN; b += THREADS)
         hist[b] = 0;
-    if (t < d)
-        q0[t] = Q[t * n + iq];
+    for (int z = t; z < d; z += THREADS)
+        q0[z] = Q[z * n + iq];
     if (!t) {
         count = 0;
         rank[0] = rank[1] = 0;

@@ -181,7 +181,7 @@ def test_hardening_guards_for_line_even_own_noise_climb_share_and_bandsolve():
 
     y = np.linspace(0.0, 1.0, 20)[:, None]
     line = _Line(
-        y=y, squared=np.zeros(20), axis=np.array([1.0]), along=y[:, 0], order=np.arange(20),
+        y=y, squared=np.zeros(20), axis=np.array([1.0]), on=y[:, 0],
         side=np.zeros(20, bool), others=np.ones(20), own=np.ones(20),
         middle=np.array([0.5]), length=1.0, unit=1.0, width=1.0,
     )
@@ -259,3 +259,221 @@ def test_save_load_preserves_duplicate_row_pid_and_driver_clock(tmp_path):
         m2._driver_clock_ = None
         d_legacy = m2.driver_genes(G)
         assert d_legacy["scores"].shape == d_before["scores"].shape
+
+
+def test_appending_zero_columns_is_bit_exact_invariant():
+    """Appending 50 constant-zero columns leaves pseudotime, root distance, fate probabilities, and branch counts unchanged."""
+    rng = np.random.default_rng(315)
+    t_tr, t_a, t_b = rng.uniform(0.0, 1.0, 120), rng.uniform(0.0, 2.0, 140), rng.uniform(0.0, 2.0, 140)
+    X2 = np.vstack([
+        np.column_stack([-t_tr, np.zeros_like(t_tr)]),
+        np.column_stack([t_a, 0.7 * t_a]),
+        np.column_stack([t_b, -0.7 * t_b]),
+    ]) + rng.normal(0.0, 0.08, (400, 2))
+    X = np.hstack([X2, rng.normal(0.0, 0.08, (400, 6))])
+    root_i = int(np.argmin(X[:, 0]))
+    X_pad = np.hstack([X, np.zeros((400, 50), dtype=np.float64)])
+    m0 = rheon.Rheon(device="cpu", random_state=0).fit(X, root=root_i)
+    m1 = rheon.Rheon(device="cpu", random_state=0).fit(X_pad, root=root_i)
+    assert m0.abstained_ == m1.abstained_ and not m0.abstained_
+    assert m0.n_fates_ == m1.n_fates_ == 2
+    np.testing.assert_allclose(m1.pseudotime_, m0.pseudotime_, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(m1.root_distance_, m0.root_distance_, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(m1.fate_probs_, m0.fate_probs_, rtol=0.0, atol=1e-12)
+
+
+def test_transform_distant_queries_1e20_and_1e200_stay_finite():
+    """Extreme out-of-distribution shifts (1e20 and 1e200) yield finite minimal p_id without overflow or crashes."""
+    rng = np.random.default_rng(702)
+    t = rng.uniform(0.0, 6.0, 500)
+    X = np.column_stack([t, np.sin(t), np.cos(t), np.zeros((500, 5))]) + rng.normal(0.0, 0.15, (500, 8))
+    m = rheon.Rheon(device="cpu", random_state=0).fit(X)
+    for shift in (1e20, 1e200):
+        out = m.transform(X[:10] + shift)
+        p_id = out["p_id"]
+        assert np.all(np.isfinite(p_id))
+        assert float(p_id.max()) <= 0.02
+
+
+def test_pyproject_package_data_includes_all_cuda_kernels():
+    """Every src/rheon/*.cu kernel must be matched by pyproject.toml package-data patterns."""
+    import fnmatch
+    import pathlib
+    import tomllib
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    cu_files = sorted(p.name for p in (root / "src" / "rheon").glob("*.cu"))
+    assert len(cu_files) >= 15
+    cfg = tomllib.loads((root / "pyproject.toml").read_text())
+    patterns = cfg["tool"]["setuptools"]["package-data"]["rheon"]
+    missing = [f for f in cu_files if not any(fnmatch.fnmatch(f, pat) for pat in patterns)]
+    assert not missing, f"CUDA kernels omitted from pyproject.toml package-data: {missing}"
+
+
+def test_host_search_extreme_scales_order_and_bounds():
+    """Host kNN search must keep exact top-k neighbor order and valid indices at 1e160, 1e158/1e160, and 1e-165."""
+    from scipy.spatial.distance import cdist
+    from rheon import _search
+    from rheon.graph import nearest
+
+    rng = np.random.default_rng(42)
+    x160 = rng.standard_normal((150, 20)) * 1e160
+    idx, _ = nearest(x160, 5, device="cpu")
+    assert np.all((0 <= idx) & (idx < len(x160)))
+    ref160 = np.argsort(cdist(x160 / 1e160, x160 / 1e160, "sqeuclidean"), axis=1)[:, 1:6]
+    np.testing.assert_array_equal(idx, ref160)
+
+    x150 = rng.standard_normal((150, 20)) * 1e150
+    q160 = rng.standard_normal((8, 20)) * 1e150 + 1e160
+    idx2, _, _ = _search.Products(x150, 5, 10, q160, None).solve()
+    ref2 = np.argsort(cdist(q160 / 1e160, x150 / 1e160, "sqeuclidean"), axis=1)[:, :5]
+    np.testing.assert_array_equal(idx2, ref2)
+
+    x158 = rng.standard_normal((150, 20)) * 1e158
+    q158 = rng.standard_normal((8, 20)) * 1e158 + 1e160
+    idx3, _, _ = _search.Products(x158, 5, 10, q158, None).solve()
+    ref3 = np.argsort(cdist(q158 / 1e160, x158 / 1e160, "sqeuclidean"), axis=1)[:, :5]
+    np.testing.assert_array_equal(idx3, ref3)
+
+    xm165 = rng.standard_normal((150, 20)) * 1e-165
+    qm165 = rng.standard_normal((8, 20)) * 1e-165
+    idx4, _, _ = _search.Products(xm165, 5, 10, qm165, None).solve()
+    ref4 = np.argsort(cdist(qm165 / 1e-165, xm165 / 1e-165, "sqeuclidean"), axis=1)[:, :5]
+    np.testing.assert_array_equal(idx4, ref4)
+
+    # Low-d 1e-160 cKDTree underflow & 1e145/1e155 two-cluster query recall
+    x_lo = rng.standard_normal((150, 3)) * 1e-160
+    idx_lo, _ = nearest(x_lo, 5, device="cpu")
+    ref_lo = np.argsort(cdist(x_lo / 1e-160, x_lo / 1e-160, "sqeuclidean"), axis=1)[:, 1:6]
+    np.testing.assert_array_equal(idx_lo, ref_lo)
+    x_cl = np.vstack([rng.normal(-1.0, 0.01, (100, 50)), rng.normal(1.0, 0.01, (100, 50))]) * 1e145
+    idx_q, _ = nearest(x_cl, 5, np.ones((20, 50)) * 1e155, device="cpu")
+    assert np.all(idx_q >= 100)
+
+
+def test_stem_rejects_tied_high_tips_and_smoothed_noise_while_recovering_unique_stem():
+    """Axes.stem must use an intersection-union uniqueness test with spatial-block variance."""
+    from scipy.stats import spearmanr
+    from rheon.geometry import project
+    from rheon.model import _motion
+
+    from rheon.arrival import Axes, passages
+    from rheon.kinetic import harmonics
+
+    # 1. Symmetric 3-limb star with equally high tips (zero unique root): Axes.stem must return None 10/10.
+    stem_sym = 0
+    for sd in range(10):
+        rg = np.random.default_rng(500 + sd)
+        pts, ds = [], []
+        for ang in (0.0, 2 * np.pi / 3, 4 * np.pi / 3):
+            r = rg.uniform(0.0, 3.0, 200)
+            pts.append(np.column_stack([r * np.cos(ang), r * np.sin(ang)]))
+            ds.append(r)
+        X = np.hstack([np.vstack(pts), np.zeros((600, 6))]) + rg.normal(0, 0.08, (600, 8))
+        pot = np.concatenate(ds) + np.random.default_rng(600 + sd).normal(0, 0.3, 600)
+        p = project(X)
+        local, g, *_ = _motion(p.scores, "cpu", None)
+        ax = Axes(passages(g, local, None, device="cpu"), harmonics(g, g.degree, g.life))
+        stem_sym += int(ax.stem(pot[p.order]) is not None)
+    assert stem_sym == 0, f"Axes.stem falsely fired on symmetric high-tips {stem_sym}/10"
+
+    # 2. 10-step Markov-smoothed Gaussian noise on a 3-limb star: Axes.stem must return None 10/10.
+    stem_smooth = 0
+    for sd in range(10):
+        rg = np.random.default_rng(700 + sd)
+        pts = [np.column_stack([r * np.cos(ang), r * np.sin(ang), np.zeros((200, 6))]) for ang in (0.0, 2 * np.pi / 3, 4 * np.pi / 3) for r in [rg.uniform(0.0, 4.0, 200)]]
+        X = np.vstack(pts) + rg.normal(0, 0.12, (600, 8))
+        p = project(X)
+        local, g, *_ = _motion(p.scores, "cpu", None)
+        P = g.p.tocsr()
+        z = np.random.default_rng(750 + sd).normal(0, 1, 600)
+        for _ in range(10):
+            z = P @ z
+        ax = Axes(passages(g, local, None, device="cpu"), harmonics(g, g.degree, g.life))
+        stem_smooth += int(ax.stem(z) is not None)
+    assert stem_smooth == 0, f"Axes.stem falsely fired on 10-step smoothed noise {stem_smooth}/10"
+
+    # 2b. Convergent 2-root -> 1-sink Y-fork must not be inverted (restores rho >= 0.65).
+    rng_y = np.random.default_rng(42)
+    t_tr, t_a, t_b = rng_y.uniform(0, 2, 200), rng_y.uniform(0, 2, 200), rng_y.uniform(0, 2, 200)
+    Xy = np.hstack([np.vstack([np.c_[-t_tr, np.zeros(200)], np.c_[t_a, 0.8 * t_a], np.c_[t_b, -0.8 * t_b]]) + rng_y.normal(0, 0.08, (600, 2)), rng_y.normal(0, 0.08, (600, 6))])
+    true_t_conv = 4.0 - np.concatenate([2.0 - t_tr, 2.0 + t_a, 2.0 + t_b])
+    m_y = rheon.Rheon(device="cpu", random_state=0).fit(Xy, potency_prior=-true_t_conv + rng_y.normal(0, 0.2, 600))
+    assert float(spearmanr(m_y.pseudotime_, true_t_conv).statistic) > 0.65
+
+    # 2c. Strongly opposing velocity_prior must not be silently overridden by potency stem.
+    rg_op = np.random.default_rng(8200)
+    arms_l, pot_l, vel_l, r_l = [], [], [], []
+    for k in range(3):
+        ang = 2 * np.pi * k / 3
+        rr = rg_op.uniform(0, 4.0, 200)
+        arms_l.append(np.c_[rr * np.cos(ang), rr * np.sin(ang), np.zeros((200, 6))])
+        pot_l.append(4.0 - rr + rg_op.normal(0, 0.4, 200))
+        vel_l.append(np.c_[-np.full(200, np.cos(ang)), -np.full(200, np.sin(ang)), np.zeros((200, 6))])
+        r_l.append(rr)
+    X_op = np.vstack(arms_l) + rg_op.normal(0, 0.12, (600, 8))
+    m_op = rheon.Rheon(device="cpu", random_state=0).fit(X_op, potency_prior=np.concatenate(pot_l), velocity_prior=np.vstack(vel_l))
+    assert float(spearmanr(m_op.pseudotime_, np.concatenate(r_l)).statistic) < 0.85
+
+    # 3. True center-stem 3-limb star: strong recovery (>= 7/10 seeds with rho > 0.90).
+    hits = 0
+    for sd in range(10):
+        rg = np.random.default_rng(8200 + sd)
+        pts, rs = [], []
+        for ang in (0.0, 2 * np.pi / 3, 4 * np.pi / 3):
+            r = rg.uniform(0.0, 4.0, 200)
+            pts.append(np.column_stack([r * np.cos(ang), r * np.sin(ang), np.zeros((200, 6))]))
+            rs.append(r)
+        X = np.vstack(pts) + rg.normal(0, 0.12, (600, 8))
+        r_true = np.concatenate(rs)
+        pot = 4.0 - r_true + np.random.default_rng(8200 + sd).normal(0, 0.4, 600)
+        m = rheon.Rheon(device="cpu", random_state=0).fit(X, potency_prior=pot)
+        if m.orientation_identifiable_ and float(spearmanr(m.pseudotime_, r_true).statistic) > 0.90:
+            hits += 1
+    assert hits >= 7, f"True center-stem recovery too low: {hits}/10"
+
+
+def test_cuda_tables_peaks_propagates_nan_and_underflow_bottleneck(cp):
+    """GPU tables.peaks must propagate NaN so Passages._depths triggers exact _log_resolvent on 1e-200 bottlenecks."""
+    from scipy import sparse
+    from rheon import tables
+    from rheon._resident import Passages, Resident
+    from rheon.arrival import Arrival
+    from rheon.device import upload, workspace
+    from rheon.graph import Transfer
+
+    a = np.zeros((3000, 2), dtype=np.float64)
+    a[2000, 0] = np.nan
+    a[:, 1] = np.nan
+    with workspace(cp):
+        vals, rows = tables.peaks(upload(cp, a), 1)
+    assert np.isnan(vals[0]) and int(rows[0]) == 2000
+    assert np.isnan(vals[1]) and int(rows[1]) == 0
+
+    # Connected small-diameter 3-component graph (n = 3,000 > 2 * STRIP) bridged by 1e-200 edges (path weight ~1e-400 < min subnormal)
+    n_c = 1000
+    rng_g = np.random.default_rng(77)
+    blocks = []
+    for k in range(3):
+        idx = np.arange(n_c)
+        # Star-hub + ring gives diameter <= 2 inside each component (instant exact _log_resolvent!)
+        rows_b = np.concatenate([idx, (idx + 1) % n_c, idx[1:], np.zeros(n_c - 1, dtype=int)])
+        cols_b = np.concatenate([(idx + 1) % n_c, idx, np.zeros(n_c - 1, dtype=int), idx[1:]])
+        b = sparse.csr_matrix((np.ones(len(rows_b), dtype=np.float64), (rows_b, cols_b)), shape=(n_c, n_c))
+        b.sum_duplicates()
+        b.data[:] = 1.0
+        blocks.append(b)
+    w = sparse.block_diag(blocks, format="lil")
+    w[n_c - 1, n_c] = w[n_c, n_c - 1] = 1e-200
+    w[2 * n_c - 1, 2 * n_c] = w[2 * n_c, 2 * n_c - 1] = 1e-200
+    w = w.tocsr()
+    # Use n_c = 1,667 (total n = 5,001 > 2 * SMALL) so GPU Passages uses _settled + peaks(off, 1) -> _log_resolvent!
+    res = Resident.of(cp, w, 1, 1.0, np.arange(3 * n_c, dtype=np.float64)[:, None])
+    w_bal = sparse.csr_matrix((tables.host(res.data), tables.host(res.col), res.indptr), shape=w.shape)
+    g_cpu = Transfer(weight=w_bal, p=res.p, symmetric=res.symmetric, degree=res.degree, components=1)
+    d_cpu = Arrival(g_cpu, None).depth([0])[:, 0]
+    with workspace(cp):
+        d_gpu = tables.host(Passages(res, None)._depths([0]))[:, 0]
+    assert np.all(np.isfinite(d_cpu))
+    assert np.all(np.isfinite(d_gpu)), f"GPU Passages._depths produced {int(np.isnan(d_gpu).sum())} NaNs"
+    np.testing.assert_allclose(d_gpu, d_cpu, rtol=1e-4, atol=1e-4)

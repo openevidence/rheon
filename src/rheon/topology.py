@@ -22,6 +22,7 @@ from scipy.special import gammaincinv, logsumexp
 from .device import share
 from .gaps import gap, groups, resolution
 from .geometry import blocks, squared_norm
+from .tables import argsort, column, host, norms, on_device, scaled, take
 
 LEVEL = 0.01                # accepted rate of false loops per data set
 PLANE = -2.13               # mean of log log(death / birth) over the loops of a uniform sample in the plane
@@ -35,13 +36,16 @@ def _sites(scores, weights):
     cols = np.flatnonzero(weights > 0)
     w = weights[cols]
     # A strict first column already gives the full lexicographic order.
-    key = scores[:, cols[0]] * w[0]
-    order = np.argsort(key)
+    key = column(scores, cols[0]) * w[0]
+    order = argsort(key, device="cuda" if on_device(scores) else "cpu")
     if scores.dtype != np.float64 or w.dtype != np.float64 or not np.all(np.diff(key[order]) > 0):
-        return np.unique(scores[:, cols] * w, axis=0, return_index=True, return_inverse=True)
-    y = np.empty((len(scores), len(cols)))
-    for sl in blocks(len(y), len(cols)):
-        y[sl] = scores[order[sl, None], cols] * w
+        return np.unique(host(scores)[:, cols] * w, axis=0, return_index=True, return_inverse=True)
+    if on_device(scores):
+        y = take(scaled(scores, w, columns=cols), order)
+    else:
+        y = np.empty((len(scores), len(cols)))
+        for sl in blocks(len(y), len(cols)):
+            y[sl] = scores[order[sl, None], cols] * w
     inverse = np.empty_like(order)
     inverse[order] = np.arange(len(y))
     return y, order, inverse
@@ -54,13 +58,14 @@ def _landmarks(y, size, device="cpu"):
     """
     if len(y) <= size:
         return np.arange(len(y)), 0.0
-    square = squared_norm(y)
+    square = norms(y)
     if device == "cuda":
         from ._ordered import landmarks
 
         result = landmarks(y, square, size, device)
         if result is not None:
             return result
+    y = host(y)
     pick, far = [int(np.argmax(square))], np.full(len(y), np.inf)
     while True:
         new = pick[-1]
@@ -93,10 +98,23 @@ def _holes(d, cover):
     square = (PLANE**2 + np.pi**2 / 6 + x @ x - x * x) / n
     scale = np.minimum(1.0, np.sqrt(np.maximum(0.0, 6.0 * (square - mean_raw**2))) / np.pi) if cover else 1.0
     bits = (np.exp((x - mean) / scale - np.euler_gamma) - np.log(n)) / np.log(2)
-    evident = bits >= -np.log2(LEVEL)
-    real = pairs[:, 1] - pairs[:, 0] > 2 * cover
+    evident, real = bits >= -np.log2(LEVEL), pairs[:, 1] - pairs[:, 0] > 2 * cover
     holes = [(float(pairs[t, 0]), float(pairs[t, 1]), float(bits[t])) for t in np.argsort(-bits, kind="stable") if evident[t] and real[t]]
     return holes, bool(np.any(evident & ~real))
+
+
+def _looks(y, device):
+    """Landmarks, the distances between them, and how far any cell is from them; then those of twice as many."""
+    for size in (SAMPLE, 2 * SAMPLE):
+        pick, cover = _landmarks(y, size, device)
+        near = host(take(y, pick))
+        yield pick, cdist(near, near), cover
+
+
+def _room(d, cover):
+    """Whether any hole among these landmarks could live long enough to be a hole of all cells. The shortest edge comes before the first of them, and once one
+    landmark reaches all others none is left."""
+    return d.max(axis=1).min() - np.min(d, where=~np.eye(len(d), dtype=bool), initial=np.inf) > 2 * cover
 
 
 def _ring(d, birth):
@@ -370,18 +388,26 @@ def detect_cycles(projection, *, tree=None, device="cpu", return_weight: bool = 
     m = len(y)
     if m < 4:
         return none
-    for size in (SAMPLE, 2 * SAMPLE):
-        pick, cover = _landmarks(y, size, device)
-        d = cdist(y[pick], y[pick])
-        holes, unsure = _holes(d, cover)
-        if not unsure:
-            break
+    looks = _looks(y, device)
+    pick, d, cover = next(looks)
+    if not _room(d, cover):
+        # Cells without a middle fill all space between them, and then this is all there is to do.
+        more = next(looks)
+        if not _room(*more[1:]):
+            return none
+        looks = iter([more])
+    holes, unsure = _holes(d, cover)
+    if unsure:
+        pick, d, cover = next(looks)
+        holes, _ = _holes(d, cover)
     # Noise along the ring blurs a gap; across the ring it has this many dimensions of the same size, where it can be measured if it is not known.
     top = w.max()**2
     dims, noise = w @ w / top - 1, projection.noise * top
     if holes and tree is None:
         tree = groups(projection, device=device)
-    group = tree.likely() if holes else None
+    if not holes:
+        return none
+    group, y = tree.likely(), host(y)
 
     def closed(hole):
         """The ring around a hole, if there is one: which groups it runs through, and the place, the distance from it and the reach of every cell on it."""

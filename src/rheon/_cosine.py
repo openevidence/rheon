@@ -9,71 +9,41 @@ when rank, the inverse boundary or the paired directions are in doubt.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
-import math
 
 import numpy as np
 from scipy.linalg import solve_triangular
 
-from .device import upload
-from .geometry import EPS, blocks, midrank
+from .device import upload, workspace
+from .geometry import EPS, midrank
+from .tables import _run
 
 
-_LIVE_POOLS: list = []
+PANEL = 1 << 16                 # cells whose cosines are made at a time
 
 
-def _release_unused():
-    """Free cached blocks without losing pools that still own live arrays."""
-    if _LIVE_POOLS:
-        alive = []
-        for prev in _LIVE_POOLS:
-            prev.free_all_blocks()
-            if prev.used_bytes() > 0:
-                alive.append(prev)
-        _LIVE_POOLS[:] = alive
-
-
-@contextmanager
-def _workspace(cp):
-    _release_unused()
-    pool = cp.cuda.MemoryPool()
-    try:
-        with cp.cuda.using_allocator(pool.malloc):
-            yield pool
-    finally:
-        pool.free_all_blocks()
-        if pool.used_bytes() > 0:
-            _LIVE_POOLS.append(pool)
-
-
-def _cosines(cp, phase, order):
-    x = phase[:, :, None] * order
-    cp.cos(x, out=x)
-    return x.reshape(len(phase), -1)
+def _cosines(cp, phase, d):
+    """The cosines of 1 .. d times every phase in a table, and a last column of ones."""
+    (n, columns), out = phase.shape, cp.empty((len(phase), phase.shape[1] * d + 1), np.float64)
+    _run("cosines", out.size, phase, out, np.int64(n), np.int32(columns), np.int32(d))
+    return out
 
 
 def _moments(cp, phase, d):
+    from ._walks import additions, cross
+
     n, p = len(phase), 2*d + 1
-    # A dot product of length b, then a sum over ceil(n/b) blocks.
-    # The sum of these lengths is smallest at sqrt(n).
-    height = min(math.isqrt(n), next(blocks(n, p)).stop)
-    rows = (n + height - 1) // height
-    with _workspace(cp):
-        source, order = upload(cp, phase), upload(cp, np.arange(1, d+1))
-        panel = cp.ones((height, p), dtype=cp.float64)
-        result = cp.zeros((p, p), dtype=cp.float64)
-        for j in range(0, n, height):
-            z = source[j:j+height]
-            part = panel[:len(z)]
-            part[:, :-1] = _cosines(cp, z, order)
-            result += part.T @ part
-        gram = result.get()
+    result = np.zeros((p, p))
+    with workspace(cp):
+        source = upload(cp, phase)
+        for j in range(0, n, PANEL):
+            x = _cosines(cp, source[j:j+PANEL], d)
+            result += cross(cp, x, x)
     # Every entry of the raw matrix is bounded by one. Include a
     # correctly rounded product and the error of both device cosines.
-    unit = (height + rows + 1 + 2*2) * EPS
+    unit = (additions(min(n, PANEL), p, p) + -(-n // PANEL) + 1 + 2*2) * EPS
     error = p * n * unit / (1 - unit)
-    return (gram + gram.T) / 2, error
+    return (result + result.T) / 2, error
 
 
 @dataclass
@@ -83,23 +53,24 @@ class Coordinates:
     paired: np.ndarray
     cp: object
 
-    def panels(self):
-        """Materialize the paired columns in their original order."""
+    def charts(self):
+        """The paired columns of one chart after those of the other on the device, some at a time."""
+        from ._walks import combine, panels
+
         cp, n = self.cp, len(self.phase)
         for j, transform in enumerate(self.maps):
-            d = len(transform) - 1
-            for columns in blocks(transform.shape[1], n):
-                width = columns.stop - columns.start
-                output = np.empty((n, width))
-                with _workspace(cp):
-                    order = upload(cp, np.arange(1, d+1))
-                    affine = upload(cp, transform[:, columns])
-                    for sl in blocks(n, d + width):
-                        x = _cosines(cp, upload(cp, self.phase[sl, j:j+1]), order)
-                        output[sl] = (x @ affine[:-1] + affine[-1]).get()
-                        del x
-                    del order, affine
-                yield output
+            phase = upload(cp, self.phase[:, j:j+1])
+            for sl in panels(transform.shape[1]):
+                out = cp.empty((n, sl.stop - sl.start), np.float64)
+                for i in range(0, n, PANEL):
+                    combine(cp, _cosines(cp, phase[i:i+PANEL], len(transform) - 1), transform[:, sl], out[i:i+PANEL])
+                yield out
+                del out
+
+    def panels(self):
+        """The same on the host."""
+        with workspace(self.cp):
+            return [table.get() for table in self.charts()]
 
 
 def _maps(gram, n, d, floor, error):

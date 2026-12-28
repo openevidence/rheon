@@ -9,22 +9,22 @@ exclude most pairs, these are looked into instead; see ``_near.py``.
 """
 from __future__ import annotations
 
-from functools import lru_cache
-from importlib.resources import files
 import math
 
 import numpy as np
 from scipy.spatial.distance import cdist
 
 from ._near import Tree
-from .device import cuda_array, upload
+from .device import cuda_array, program, upload, workspace
 from .geometry import BLOCK_BYTES, blocks
+from .tables import counting, norms, numbered, on_device, peaks
 
 
 # Two warps of reference addresses per tile. Four query warps, each
 # carrying 16 rows, form an equally sized slab for each matrix product.
 _TILE = 64
 _WARPS = _TILE // 16
+WIDEST = 1024                   # coordinates
 
 
 def _ceil(n, size):
@@ -64,31 +64,24 @@ def direct(x, query, k, rank, leave_out):
 def _scale(x, query):
     """A common shift and scale, used only for integer exclusion.
 
-    At most 128 coordinates, each in units of the data radius. With
+    At most 1024 coordinates, each in units of the data radius. With
     norm at most 127*128, rounding a vector to the nearest integer gives
-    norm <= 16256 + sqrt(128)/2 + roundoff. Its largest pairwise squared
+    norm <= 16256 + sqrt(1024)/2 + roundoff. Its largest pairwise squared
     distance is below 2**30. Thus both signed base-128 digits, their
     products and the exact sum fit the integer types in the kernels.
 
     Subtraction, scaling and the direct sum cost less than one additional
-    unit of length: even 2**15 times gamma_(128+8) is below 1e-8. The
+    unit of length: even 2**15 times gamma_(1024+8) is below 1e-8. The
     exponent check leaves at least 100 bits at either end for squaring
     and summing or for subnormal contributions after rescaling. Outside
     this range use the reference search instead of making exclusions.
     """
-    lo, hi = x.min(axis=0), x.max(axis=0)
-    matrices = (x,) if query is x else (x, query)
-    if query is not x:
-        lo = np.minimum(lo, query.min(axis=0))
-        hi = np.maximum(hi, query.max(axis=0))
+    tables = (x,) if query is x else (x, query)
+    lo, hi = (extreme([peaks(a, sign)[0] for a in tables], axis=0) for extreme, sign in ((np.min, -1), (np.max, 1)))
     if not np.max(np.maximum(-lo, hi)) < math.ldexp(1., 450):
         return None
     center = 0.5 * lo + 0.5 * hi
-    radius2 = 0.0
-    for a in matrices:
-        for sl in blocks(len(a), a.shape[1]):
-            delta = a[sl] - center
-            radius2 = max(radius2, np.einsum("ij,ij->i", delta, delta).max())
+    radius2 = max(norms(a, center=center).max() for a in tables)
     if not radius2:
         return (center, 1.) if np.array_equal(lo, hi) else None
     radius = math.sqrt(radius2)
@@ -103,24 +96,15 @@ def _shape(d, target):
     return _ceil(d, 32), 1 << min(10, max(7, (target - 1).bit_length()))
 
 
-@lru_cache(None)
-def _kernels(columns, threads, reverse):
-    import cupy as cp
-
+def kernels(columns, threads, reverse):
     # At most 2**25 packed distance units. Seven mantissa bits and
     # exponents 0 through 18 need 19*128 bins, rounded to a whole block.
-    size = _ceil(19 * 128, threads) * threads
-    header = (f"#define REVERSE {int(reverse)}\n"
-              f"#define COL {columns}\n#define NW {_WARPS}\n#define TILE {_TILE}\n"
-              f"#define THREADS {threads}\n#define NBIN {size}\n")
-    program = "".join(files(__package__).joinpath(name).read_text(encoding="utf-8") for name in ("_ranks.cu", "_contacts.cu"))
-    module = cp.RawModule(code=header + program, options=("--fmad=false", "--std=c++17"))
-    names = ("encode", "tile_records", "candidates", "select_pairs", "join")
-    return tuple(module.get_function(k) for k in names)
+    return program("_ranks.cu", "_contacts.cu", REVERSE=int(reverse), COL=columns, NW=_WARPS, TILE=_TILE, THREADS=threads,
+                   NBIN=_ceil(19 * 128, threads) * threads)
 
 
 class _Rows:
-    def __init__(self, cp, x, columns, center, factor, encode):
+    def __init__(self, cp, x, columns, center, factor, run):
         self.size, d = x.shape
         self.groups = _ceil(self.size, _TILE)
         n = self.padded = self.groups * _TILE
@@ -128,10 +112,8 @@ class _Rows:
         self.codes = cp.empty((2, columns, 8, n), cp.int32)
         self.norm = cp.empty(n, cp.int32)
         self.quantized = cp.empty((d, n), cp.int16)
-        encode((_ceil(n, 128),), (128,), (
-            self.raw, center, self.codes, self.norm, self.quantized,
-            np.int32(n), np.int32(self.size), np.int32(d), np.float64(factor),
-        ))
+        run("encode", (_ceil(n, 128),), 128, self.raw, center, self.codes, self.norm, self.quantized,
+            np.int32(n), np.int32(self.size), np.int32(d), np.float64(factor))
 
 
 def _device_search(cp, x, query, k, rank, leave_out, origin, factor, consume, reverse):
@@ -139,11 +121,9 @@ def _device_search(cp, x, query, k, rank, leave_out, origin, factor, consume, re
     m = len(query)
     target = max(rank, k)
     columns, threads = _shape(d, target)
-    kernels = _kernels(columns, threads, reverse is not None)
-    encode, tile_records, candidates, select_pairs, _ = kernels
-    center = cp.asarray(origin)
-    ref = _Rows(cp, x, columns, center, factor, encode)
-    src = ref if query is x else _Rows(cp, query, columns, center, factor, encode)
+    run, center = kernels(columns, threads, reverse is not None), upload(cp, origin)
+    ref = _Rows(cp, x, columns, center, factor, run)
+    src = ref if query is x else _Rows(cp, query, columns, center, factor, run)
     far = cp.empty(m, cp.float64)
     checks = cp.zeros((m, 4), cp.int32)
     g = ref.groups
@@ -179,10 +159,8 @@ def _device_search(cp, x, query, k, rank, leave_out, origin, factor, consume, re
         # Split the reference tiles across the two grid dimensions
         # with 65,535 addresses each. Preserve linear tile numbering.
         layers = _ceil(g, 65535)
-        tile_records((rows // _TILE, _ceil(g, layers), layers), (_WARPS * 32,), (
-            src.codes, ref.codes, src.norm, ref.norm, records, bounds, mask,
-            *map(np.int32, (src.padded, ref.padded, start, rows, g)),
-        ))
+        run("tile_records", (rows // _TILE, _ceil(g, layers), layers), _WARPS * 32, src.codes, ref.codes, src.norm, ref.norm, records, bounds, mask,
+            *map(np.int32, (src.padded, ref.padded, start, rows, g)))
         begin = 0
         width = min(n, max(target, entries // rows))
         while begin < rows:
@@ -190,11 +168,8 @@ def _device_search(cp, x, query, k, rank, leave_out, origin, factor, consume, re
             pairs = cp.empty((count, width, 2), cp.int32)
             sizes = cp.empty(count, cp.int32)
             offset = start + begin
-            candidates((count,), (threads,), (
-                src.quantized, ref.quantized, records[begin:begin+count], pairs, sizes,
-                *map(np.int32, (src.padded, m, ref.padded, n, offset, g, d,
-                                target, error, width, leave_out)),
-            ))
+            run("candidates", (count,), threads, src.quantized, ref.quantized, records[begin:begin+count], pairs, sizes,
+                *map(np.int32, (src.padded, m, ref.padded, n, offset, g, d, target, error, width, leave_out)))
             needed = int(sizes.get().max())
             if needed > width:
                 # Repeat the same rows with a larger stride and fewer
@@ -204,10 +179,8 @@ def _device_search(cp, x, query, k, rank, leave_out, origin, factor, consume, re
                     raise ArithmeticError("Invalid candidate count")
                 width = min(n, 1 << (needed - 1).bit_length())
                 continue
-            select_pairs((count,), (threads,), (
-                src.raw, ref.raw, pairs, sizes, index, distance, far, checks,
-                *map(np.int32, (m, offset, src.groups, d, k, target, error, width, consume is not None)),
-            ))
+            run("select_pairs", (count,), threads, src.raw, ref.raw, pairs, sizes, index, distance, far, checks,
+                *map(np.int32, (m, offset, src.groups, d, k, target, error, width, consume is not None)))
             if consume is not None:
                 active = mask[begin:begin+count] if reverse is not None else None
                 consume(ref.raw, src.raw, index[:count], distance[:count], offset, src.groups, active)
@@ -227,7 +200,7 @@ def _device_search(cp, x, query, k, rank, leave_out, origin, factor, consume, re
     return index.get(), values, radius
 
 
-def accelerated(x, query, k, rank, leave_out, *, consume=None, reverse=None, pool=None, outer=None):
+def accelerated(x, query, k, rank, leave_out, *, consume=None, reverse=None, outer=None):
     """Return the ranks (or True if streamed), or None outside the hardware domain.
 
     A consumer reads the selected pairs before the slab is reused. To
@@ -235,7 +208,7 @@ def accelerated(x, query, k, rank, leave_out, *, consume=None, reverse=None, poo
     reference balls (including their arithmetic uncertainty). If a
     device allocation fails, discard partial writes and use the reference.
     A consumer may supply `outer` to receive the squared radii when rank
-    is at least k. If it supplies a pool, it is responsible for freeing it.
+    is at least k.
     """
     n, d = x.shape
     m = len(query)
@@ -245,46 +218,40 @@ def accelerated(x, query, k, rank, leave_out, *, consume=None, reverse=None, poo
         raise ValueError("Expected a streamed outer radius of rank at least k")
     # Signed addresses index flattened arrays. When streaming, only
     # one output slab is addressed even for a long requested prefix.
-    if (not m or not 0 < d <= 128 or n <= 2 * _TILE
+    if (not m or not 0 < d <= WIDEST or n <= 2 * _TILE
             or not 0 < min(k, rank) or max(k, rank) > n - int(leave_out)
-            or _ceil(max(n, m), _TILE) * _TILE * 128 >= (1 << 31)
+            or _ceil(max(n, m), _TILE) * _TILE * max(d, 128) >= (1 << 31)
             or (consume is None and m * k >= (1 << 31))):
         return None
     cp = cuda_array("cuda")
     if cp is None:
         return None
-    # The signed 8-bit matrix instruction requires compute capability 8.0.
-    if int(cp.cuda.Device().compute_capability) < 80:
-        return None
-    same = query is x
-    x = np.asarray(x, dtype=np.float64)
-    query = x if same else np.asarray(query, dtype=np.float64)
-    owned = pool is None
-    if owned:
-        pool = cp.cuda.MemoryPool()
     try:
-        with cp.cuda.using_allocator(pool.malloc):
-            tree = Tree.of(cp, x, k, max(k, rank)) if same and leave_out and reverse is None else None
-            if tree is not None:
-                result = tree.search(k, max(k, rank), consume)
-            else:
-                scaled = _scale(x, query)
-                if scaled is None:
-                    return None
-                result = _device_search(cp, x, query, k, rank, leave_out, *scaled, consume, reverse)
-            if consume is None:
-                return result if rank > k or tree is None else (*result[:2], result[1][:, rank - 1].copy())
-            if outer is not None:
-                result.get(out=outer)
-            return True
+        with workspace(cp):
+            return _accelerated(cp, x, query, k, rank, leave_out, consume, reverse, outer)
     except cp.cuda.memory.OutOfMemoryError:
         return None
-    finally:
-        result = tree = None
-        # Releasing arrays alone leaves their cached device blocks in
-        # this allocator. Do not change the caller's default allocator.
-        if owned:
-            pool.free_all_blocks()
+
+
+def _accelerated(cp, x, query, k, rank, leave_out, consume, reverse, outer):
+    # The signed 8-bit matrix instruction came with compute capability 8.0. Older devices only look into boxes.
+    integers = int(cp.cuda.Device().compute_capability) >= 80
+    same = query is x
+    x = x if on_device(x) else np.asarray(x, dtype=np.float64)
+    query = x if same else query if on_device(query) else np.asarray(query, dtype=np.float64)
+    tree = Tree.of(cp, x, k, max(k, rank), always=not integers) if same and leave_out and reverse is None else None
+    if tree is not None:
+        result = tree.search(k, max(k, rank), consume)
+    else:
+        scaled = _scale(x, query) if integers else None
+        if scaled is None:
+            return None
+        result = _device_search(cp, x, query, k, rank, leave_out, *scaled, consume, reverse)
+    if consume is None:
+        return result if rank > k or tree is None else (*result[:2], result[1][:, rank - 1].copy())
+    if outer is not None:
+        outer[:] = result.get()
+    return True
 
 
 def components(cp, x, k, eligible):
@@ -302,26 +269,13 @@ def components(cp, x, k, eligible):
     def collect(raw, query, index, distances, start, groups, reverse, order=None):
         nonlocal parent, active
         if parent is None:
-            parent = upload(cp, np.arange(n, dtype=np.int32), np.int32)
+            parent = counting(n)
             active = upload(cp, eligible, np.uint8)
-        join = _kernels(*_shape(d, k), False)[-1]
         length = index.size
-        join(((length + 127) // 128,), (128,), (
-            index, active, parent, *map(np.int32, (n, k, start, groups, length)),
-            np.uint64(0) if order is None else order,
-        ))
+        kernels(*_shape(d, k), False)("join", (_ceil(length, 128),), 128, index, active, parent, *map(np.int32, (n, k, start, groups, length)),
+                                      np.uint64(0) if order is None else order)
 
-    # The consumer keeps the parent pointers until after the last slab.
-    # Empty this private pool only after dropping those last references.
-    pool = cp.cuda.MemoryPool()
-    try:
-        if not accelerated(x, x, k, k, True, consume=collect, pool=pool):
-            return None
-        labels = parent.get()
-    finally:
-        parent = active = None
-        pool.free_all_blocks()
-    return _labels(labels)
+    return _labels(parent.get()) if accelerated(x, x, k, k, True, consume=collect) else None
 
 
 def _labels(labels):
@@ -331,4 +285,4 @@ def _labels(labels):
         if np.array_equal(step, labels):
             break
         labels = step
-    return np.unique(labels, return_inverse=True)[1]
+    return numbered(labels)[1]

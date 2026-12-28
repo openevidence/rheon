@@ -57,3 +57,27 @@ def test_counts_alone_still_abstains_on_poisson_and_binary_rising_depth_nulls():
         Ub, sb, _ = np.linalg.svd(Bc, full_matrices=False)
         Xb = (Ub[:, :20] * sb[:20]).astype(np.float64)
         assert Rheon(device="cpu", random_state=0).fit(Xb, counts=B).abstained_ is True
+
+
+def test_potency_prior_roots_unrooted_multibranch_fork_at_stem_limb():
+    """On a 3-limb Y-fork where the stem is shorter than the two mature arms, potency_prior starts pseudotime at the stem and recovers both fates."""
+    rng = np.random.default_rng(202619)
+    s_stem = np.linspace(0.0, 1.0, 120)
+    s_a = np.linspace(0.0, 2.5, 180)
+    s_b = np.linspace(0.0, 2.5, 180)
+    X_2d = np.vstack([
+        np.column_stack([-1.2 * (1.0 - s_stem), np.zeros_like(s_stem)]),
+        np.column_stack([s_a, 0.8 * s_a]),
+        np.column_stack([s_b, -0.8 * s_b]),
+    ])
+    q_mat, _ = np.linalg.qr(rng.standard_normal((12, 2)))
+    X = X_2d @ q_mat.T + rng.normal(0.0, 0.08, (480, 12))
+    true_prog = np.concatenate([s_stem, 1.0 + s_a, 1.0 + s_b])
+    pot = 1.0 - true_prog / true_prog.max() + rng.normal(0.0, 0.05, 480)
+
+    m = Rheon(device="cpu", random_state=0).fit(X, potency_prior=pot)
+    assert m.abstained_ is False
+    assert m.orientation_identifiable_ is True
+    assert m.root_distance_ is None
+    assert m.n_fates_ == 2
+    assert float(spearmanr(true_prog, m.pseudotime_)[0]) > 0.88

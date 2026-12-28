@@ -5,14 +5,6 @@ import pytest
 from rheon import geometry, topology
 
 
-@pytest.fixture
-def cp():
-    gpu = pytest.importorskip('cupy')
-    if not gpu.is_available() or gpu.cuda.runtime.is_hip:
-        pytest.skip('CUDA required')
-    return gpu
-
-
 @pytest.mark.parametrize('kind', ['random', 'tied', 'negative', 'replicated', 'small'])
 def test_site_order(kind):
     rng = np.random.default_rng(13)
@@ -88,7 +80,7 @@ def test_allocation_failure(cp, monkeypatch):
         calls.append(True)
         raise cp.cuda.memory.OutOfMemoryError(10, 1)
 
-    monkeypatch.setattr(_ordered, '_module', refuse)
+    monkeypatch.setattr(_ordered, 'kernels', refuse)
     reference = topology._landmarks(y, 23)
     actual = topology._landmarks(y, 23, 'cuda')
     np.testing.assert_array_equal(actual[0], reference[0])

@@ -80,23 +80,14 @@ def test_single_reader_and_error_policy(monkeypatch):
         geometry.project(z)
 
 
-def test_full_column_pivots_in_small_workspace(monkeypatch):
+def test_every_axis_points_to_the_cell_farthest_out(monkeypatch):
     x = np.random.default_rng(48).normal(size=(73, 17))
     x[10] = -x[4]
     x[4, 2], x[10, 2] = -100., 100.
     signs = np.sign(x[np.argmax(abs(x), axis=0), np.arange(x.shape[1])])
-    y = x.copy()
+    monkeypatch.setattr(device, 'cores', lambda: 4)
+    monkeypatch.setattr(geometry, 'BLOCK_BYTES', 1024)
     axes = np.eye(x.shape[1])
-    shape = y.shape
-    monkeypatch.setattr(geometry, 'BLOCK_BYTES', shape[0] * y.itemsize)
-    argmax = np.argmax
-
-    def bounded(a, *args, **kwargs):
-        if a.ndim == 2 and len(a) == shape[0]:
-            assert a.shape[1] == 1
-        return argmax(a, *args, **kwargs)
-
-    monkeypatch.setattr(geometry.np, 'argmax', bounded)
-    geometry._canonical_axes(y, axes, np.arange(17., 0., -1), 0., None)
+    y = geometry._canonical_axes(x.copy(), axes, np.arange(17., 0., -1), 0., None)
     np.testing.assert_array_equal(y, x * signs)
     np.testing.assert_array_equal(axes, np.diag(signs))

@@ -186,24 +186,3 @@ def positive_factor(matrix, budget=None):
     lu = splu(ordered.tocsc(), permc_spec="NATURAL", diag_pivot_thresh=0,
               options={"SymmetricMode": True})
     return ProfileSolve(lu, order)
-
-
-def iterative_shift(weight):
-    """Prove neither layout fits after adding a nonzero diagonal.
-
-    The graph must be canonical. The caller also checks that no existing
-    entry vanishes and that the diagonal is new, so its insertion adds
-    exactly n values and n indices, never changing the neighbor spans.
-    """
-    n = weight.shape[0]
-    length = weight.nnz + n
-    if (not n or weight.shape[1] != n or length >= 1 << 31 or
-            weight.indices.dtype != np.int32 or weight.indptr.dtype != np.int32 or
-            weight.dtype != np.float64 or not weight.has_canonical_format):
-        return False
-    entries = length * (weight.indices.itemsize + weight.dtype.itemsize)
-    capacity = max(BLOCK_BYTES, entries + weight.indptr.nbytes)
-    if entries <= capacity - 2 * weight.indptr.nbytes:
-        return False
-    widest = capacity // (n * np.dtype(float).itemsize)
-    return _exceeds_band(weight, widest)

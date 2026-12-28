@@ -1,19 +1,9 @@
 """Balls that the device finds for many passes at once must be those of single queries, and lead to the same groups."""
-from contextlib import nullcontext
-
 import numpy as np
 import pytest
 
 from rheon import gaps, graph
-from rheon.geometry import project
-
-
-@pytest.fixture
-def gpu():
-    cp = pytest.importorskip('cupy')
-    if not cp.is_available() or cp.cuda.runtime.is_hip or int(cp.cuda.Device().compute_capability) < 80:
-        pytest.skip('integer matrix instructions required')
-    return cp
+from rheon.geometry import SAME, project
 
 
 def two(x, small, link):
@@ -26,7 +16,7 @@ def two(x, small, link):
 
 @pytest.mark.parametrize('shape', [(413, 7), (519, 26), (1030, 47)])
 @pytest.mark.parametrize('scale', [1., 2.**90, 2.**-90, 2.**399, 2.**-399])
-def test_pass_radius_and_peak(gpu, shape, scale):
+def test_pass_radius_and_peak(cp, shape, scale):
     from rheon._passes import Passes
 
     x = np.random.default_rng(121).normal(size=shape) * scale
@@ -35,39 +25,45 @@ def test_pass_radius_and_peak(gpu, shape, scale):
     cells, plan = two(x, 27, (125, 216))
     np.testing.assert_array_equal(plan.peak, [[27, 0]])
     np.testing.assert_array_equal(plan.size, [[len(x)-27, 27]])
-    w = Passes(gpu, cells, plan, len(x).bit_length())
-    with gpu.cuda.Stream(non_blocking=True):
+    w = Passes(cp, cells, plan, len(x).bit_length())
+    with cp.cuda.Stream(non_blocking=True):
         radius, ball = w.ball(0)
         low = w.summit(0, radius)
     q = (x[125]+x[216])/2
-    assert cells.reach(q, 54, np.ones(2, bool)) == radius
-    np.testing.assert_array_equal(ball, cells.within(q, radius))
+    squared, expected = cells.ball(q, 54, np.ones(2, bool))
+    assert squared == radius
+    np.testing.assert_array_equal(ball, expected)
     expected = cells.within(x[27], radius)
     np.testing.assert_array_equal(low, expected[cells.basin[expected] == 1])
-    turned = Passes(gpu, cells, plan.turned(), len(x).bit_length(), most=1)
+    turned = Passes(cp, cells, plan.turned(), len(x).bit_length(), most=1)
     expected = cells.within(x[0], radius)
     np.testing.assert_array_equal(turned.summit(0, radius), expected[cells.basin[expected] == 0])
 
 
-def test_ambiguous_radius_is_left_to_the_index(gpu):
+def test_ball_whose_last_cells_are_as_far(cp):
+    """All of them are in it."""
     from rheon._passes import Passes
 
     x = np.zeros((347, 3))
     x[0, 0], x[1, 0] = -1., 1.
     x[2:, 1] = 2.
-    w = Passes(gpu, *two(x, 37, (0, 1)), 9)
-    assert w.ball(0) is None and w.data is not None
+    radius, ball = Passes(cp, *two(x, 37, (0, 1)), 9).ball(0)
+    assert radius == 4/SAME
+    np.testing.assert_array_equal(ball, np.arange(347))
+    radius, ball = Passes(cp, *two(np.zeros((347, 3)), 37, (0, 1)), 9).ball(0)
+    assert radius == 0
+    np.testing.assert_array_equal(ball, np.arange(347))
 
 
-def test_small_pieces_are_not_asked_for(gpu):
+def test_small_pieces_are_not_asked_for(cp):
     from rheon._passes import Passes
 
     x = np.random.default_rng(5).normal(size=(500, 4))
-    w = Passes(gpu, *two(x, 8, (3, 90)), 9)
+    w = Passes(cp, *two(x, 8, (3, 90)), 9)
     assert not gaps._can_dip(8, 500) and w.ball(0) is None and w.counts(0) is None and w.data is None
 
 
-def test_same_groups_with_and_without_the_device(gpu, monkeypatch):
+def test_same_groups_with_and_without_the_device(cp, monkeypatch):
     from rheon._passes import Passes
 
     rng = np.random.default_rng(0)
@@ -96,9 +92,8 @@ def test_same_groups_with_and_without_the_device(gpu, monkeypatch):
     assert any(balls)
 
     def reject(self, start, m):
-        raise gpu.cuda.memory.OutOfMemoryError(1, 1)
+        raise cp.cuda.memory.OutOfMemoryError(1, 1)
 
     monkeypatch.setattr(Passes, '_batch', reject)
-    monkeypatch.setattr('rheon._passes._workspace', lambda cp: nullcontext())
     check()
     assert balls and not any(balls)

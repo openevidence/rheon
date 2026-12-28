@@ -1,120 +1,107 @@
-"""CUDA does not need to load two independent runtimes to fit a walk."""
+"""One of CuPy and Torch is enough, and either runs the same programs."""
+import subprocess
 import sys
 
 import numpy as np
 import pytest
 from scipy import sparse
 
-from rheon import arrival, conditional, device, graph, model, spectral
+from rheon import graph, model
 
 
-@pytest.fixture
-def standalone(monkeypatch):
-    cp = pytest.importorskip("cupy")
-    if cp.cuda.runtime.is_hip or not cp.is_available():
-        pytest.skip("requires a CUDA device")
-    monkeypatch.setitem(sys.modules, "torch", None)
-    return cp
-
-
-def test_selects_installed_cuda(standalone):
+def test_selects_the_device_by_size(cp):
     assert model._backend("auto", 5000) == "cuda"
     assert model._backend("cpu", 5000) == "cpu"
     assert model._backend("auto", 10) == "cpu"
 
 
-def test_center_step_without_second_runtime(standalone):
-    rng = np.random.default_rng(628)
-    x = rng.standard_normal((109, 7))
-    x[:50, 0] += 4
-    centers = np.stack([x[:50].mean(0), x[50:].mean(0)])
-    args = x, 0.4, centers, np.array([0.3, 0.7])
-    reference, score = conditional._fit(*args)
-    actual, ours = conditional._fit(*args, device="cuda")
-    np.testing.assert_allclose(actual, reference, rtol=0, atol=1e-12)
-    assert abs(ours - score) < 1e-12
-
-
-def test_sparse_products_without_second_runtime(standalone):
-    n = 1001
-    idx = np.arange(n)
-    x = (1.0 + np.abs(idx[:, None] - idx))**-2
-    h = sparse.csr_matrix(x)
-    apply = device.action(h, "cuda")
-    source = np.random.default_rng(44).standard_normal((n, 41))
-    for v in (source[:, 0], source[:, :1], source[:, ::3], source[:, 2:]):
-        np.testing.assert_allclose(apply @ v, h @ v, atol=1e-13, rtol=1e-13)
-
-
-def test_positive_systems_without_second_runtime(standalone):
-    n = 900
-    links = np.full(n - 1, -0.15)
-    h = sparse.diags((links, np.ones(n), links), (-1, 0, 1), format="csr")
-    y = np.random.default_rng(78).normal(size=(n, 3))
-    y[:, 0] = 0
-    x, ok = arrival._gpu_batched_cg(h, y)
-    assert ok.all()
-    np.testing.assert_allclose(h @ x, y, atol=1e-13, rtol=1e-13)
-    sources = np.array([0, 201, n - 1])
-    expected = arrival._scaled_green(h, sources, 0.7)
-    on_device = arrival._scaled_green(device.to_cuda_csr(h), sources, 0.7)
-    assert np.isfinite(on_device).all() and on_device.min() < -750
-    np.testing.assert_allclose(on_device, expected, atol=1e-10, rtol=0)
-
-
-def test_bracketed_pairs_on_a_circle(standalone):
-    # The circle is large enough for the device sparse action. The seven
-    # requested modes end halfway through a repeated pair.
-    n, band = 1280, 280
-    j = np.arange(n)
-    distance = np.abs(j[:, None] - j)
-    distance = np.minimum(distance, n - distance)
-    matrix = ((distance > 0) & (distance <= band)) / (2 * band)
-    h = sparse.csr_matrix(matrix)
-    stationary = np.full(n, 1 / np.sqrt(n))
-    expected = np.sort(np.fft.rfft(matrix[0]).real[1:-1])[::-1]
-    values, vectors = spectral.spectrum(h, stationary, device="cuda")(7)
-    np.testing.assert_allclose(values, np.repeat(expected[:4], 2), atol=2e-13, rtol=0)
-    residual = h @ vectors - vectors * values
-    np.testing.assert_allclose(residual, 0, atol=n * np.finfo(float).eps, rtol=0)
-    np.testing.assert_allclose(vectors.T @ vectors, np.eye(8), atol=1e-12, rtol=0)
-
-
-def test_query_calibration_without_second_runtime(standalone):
-    from rheon.online import Calibration
-
-    rng = np.random.default_rng(723)
-    x = rng.normal(size=(4107, 3))
-    y = rng.normal(size=(20, 3))
-    residual = np.zeros(len(y))
-    table = Calibration.fit(x, device="cuda")
-    p = table.pvalues(y, residual, device="cuda")
-    expected = Calibration.fit(x).pvalues(y, residual)
-    np.testing.assert_array_equal(p, expected)
-
-
-def test_unencoded_search_shapes(standalone):
+def test_search_without_the_domain_of_the_device(cp):
     from scipy.spatial.distance import cdist
 
-    for n, d in ((101, 3), (201, 129)):
+    for n, d in ((101, 3), (201, 1025)):
         x = np.random.default_rng(n).normal(size=(n, d))
         y = x[::-5].copy()
         j, distance = graph.nearest(x, 10, query=y, device="cuda")
         ref = cdist(y, x, "sqeuclidean")
         np.testing.assert_array_equal(j, np.argsort(ref, axis=1)[:, :10])
-        np.testing.assert_allclose(distance, np.take_along_axis(ref, j, axis=1), rtol=1e-14, atol=0)
+        np.testing.assert_allclose(distance, np.take_along_axis(ref, j, axis=1), rtol=1e-12, atol=0)
 
 
-def test_scaled_right_sides(standalone):
-    n = 511
+@pytest.mark.parametrize("without", ["cupy", "torch"])
+def test_a_fit_with_either_runtime(cp, without, tmp_path):
+    """The other one cannot even be imported."""
+    script = tmp_path / "fit.py"
+    script.write_text(f"""
+import sys
+class Without:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] == {without!r}:
+            raise ModuleNotFoundError(name)
+sys.meta_path.insert(0, Without())
+import numpy as np
+from rheon import Rheon
+from rheon.device import cuda_array
+rng = np.random.default_rng(3)
+t = rng.random(5000)
+x = np.c_[np.cos(3 * t), np.sin(3 * t), np.zeros((5000, 8))] * 12 + rng.normal(size=(5000, 10))
+if cuda_array("cuda") is None:
+    print("missing")
+else:
+    a, b = (Rheon(device=device, random_state=0).fit(x, root=int(np.argmin(t))) for device in ("cpu", "cuda"))
+    assert not a.abstained_ and b.device_ == "cuda" and a.n_fates_ == b.n_fates_
+    for name in ("pseudotime_", "root_distance_", "fate_probs_"):
+        np.testing.assert_allclose(getattr(a, name), getattr(b, name), rtol=0, atol=1e-9)
+    p, q = (m.transform(x[:200] + 0.01) for m in (a, b))
+    np.testing.assert_allclose(p["p_id"], q["p_id"], rtol=0, atol=1e-12)
+""")
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-3000:]
+    if "missing" in done.stdout:
+        pytest.skip("The other runtime is not installed")
+
+
+def test_positive_systems(cp):
+    """Every column is solved on its own scale, and a zero one at once."""
+    from rheon._positive import refine, solve
+    from rheon.device import upload
+
+    n = 911
     links = np.full(n - 1, -0.15)
     h = sparse.diags((links, np.ones(n), links), (-1, 0, 1), format="csr")
-    y = np.random.default_rng(3248).normal(size=(n, 43))
+    rng = np.random.default_rng(3248)
+
+    class Matrix:
+        def __init__(self):
+            self.cp, self.shape, self.dense = cp, h.shape, upload(cp, h.toarray())
+
+        def multiply(self, x, out):
+            from rheon._walks import combine
+
+            combine(cp, self.dense, x.get(), out)
+
+    y = rng.normal(size=(n, 6))
     y[:, 2] = 0
-    scale = np.ldexp(1., np.resize([-650, 0, 650], y.shape[1]))
-    x, ok = arrival._gpu_batched_cg(h, y * scale)
-    assert ok.all()
-    assert np.isfinite(x).all()
+    scale = np.ldexp(1.0, np.resize([-650, 0, 650], y.shape[1]))
+    x, ok = solve(Matrix(), y * scale, np.finfo(float).eps, 2000)
+    assert ok.all() and np.isfinite(x).all()
     np.testing.assert_allclose(h @ (x / scale), y, atol=1e-13, rtol=1e-13)
-    _, first = arrival._gpu_batched_cg(h, y, max_iter=1)
+    _, first = solve(Matrix(), y, np.finfo(float).eps, 1)
     assert first.sum() == 1 and first[2]
+    for exponent in (-670, 510):
+        t = np.ldexp(y[:, 0], exponent)
+        assert refine(Matrix(), t, np.ldexp(np.finfo(float).eps, exponent), 1) is None
+        v = refine(Matrix(), t, np.ldexp(np.finfo(float).eps, exponent), n)
+        np.testing.assert_allclose(np.ldexp(h @ v, -exponent), y[:, 0], atol=5e-13)
+
+
+@pytest.mark.parametrize("kind", ["i4", "u4", "i8", "u8"])
+def test_numbers_are_sorted_with_and_without_a_sign(cp, kind):
+    from rheon.device import upload
+
+    info = np.iinfo(kind)
+    x = np.random.default_rng(5).integers(info.min, info.max, 5000, dtype=kind, endpoint=True)
+    np.testing.assert_array_equal(cp.sort(upload(cp, x, kind)).get(), np.sort(x))
+    np.testing.assert_array_equal(cp.argsort(upload(cp, x, kind)).get(), np.argsort(x, kind="stable"))
+    y = upload(cp, x, kind)
+    y.sort()
+    np.testing.assert_array_equal(y.get(), np.sort(x))

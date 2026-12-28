@@ -10,25 +10,17 @@ the two components present immediately before it. No tie is reordered.
 """
 from __future__ import annotations
 
-from functools import lru_cache
-from importlib.resources import files
-
 import numpy as np
 
-from ._cosine import _workspace
-from .device import cuda_array, upload
+from .device import cuda_array, program, upload, workspace
 
 
-@lru_cache(None)
-def _module():
-    import cupy as cp
-
-    code = files(__package__).joinpath('_arms.cu').read_text(encoding='utf-8')
-    return cp.RawModule(code=code, options=('--std=c++17',))
+def kernels():
+    return program('_arms.cu', fused=True)
 
 
 def _call(name, count, *args):
-    _module().get_function(name)(((count+127)//128,), (128,), args)
+    kernels()(name, ((count+127)//128,), 128, *args)
 
 
 def _double(name, x, other):
@@ -69,7 +61,7 @@ def recover(height, level, row, col, least, device):
     if high-low >= 1 << 53 or n*max(abs(low), abs(high)) >= 1 << 62:
         return None
     try:
-        with _workspace(cp):
+        with workspace(cp):
             return _ordered(cp, height, high, level, row, col, np.int32(least))
     except cp.cuda.memory.OutOfMemoryError:
         return None
@@ -91,23 +83,22 @@ def _ordered(cp, height, high, level, row, col, least):
     _call('parts', m, path, parent, lev, begin, size, visit, group, sites)
     del path
     group, other = _double('flatten', group, other)
-    total = cp.zeros(n+1, cp.int64)
-    cp.cumsum(upload(cp, height, np.int64)[visit], out=total[1:])
+    cells = visit.get()
+    total = upload(cp, np.r_[0, np.cumsum(height[cells])], np.int64)
     excess = cp.empty(m-1, cp.int64)
     count = cp.zeros(m, cp.int32)
     _call('eligible', m, parent, begin, size, group, total, lev, np.int64(high), excess, count, least, sites)
     marks = cp.zeros(n, cp.int32)
     _call('split_at', n, b, begin, count, marks, sites)
-    cp.cumsum(marks, out=marks)
+    marks = upload(cp, np.cumsum(marks.get()), np.int32)
     keep = cp.empty(m-1, cp.uint8)
     _call('terminals', m, parent, begin, size, group, count, marks, keep, least, sites)
     found = np.flatnonzero(keep.get())
     del marks, total, keep, count
     if not len(found):
         return []
-    index = upload(cp, found, np.int32)
-    order = level[(group[parent[index], 0]-n).get()]
-    start, length, mass = begin[index].get(), size[index].get(), excess[index].get()
+    order = level[group.get()[parent.get()[found], 0] - n]
+    start, length, mass = (a.get()[found] for a in (begin, size, excess))
     del excess
     place = start
     if np.unique(order).size < len(order):
@@ -121,8 +112,7 @@ def _ordered(cp, height, high, level, row, col, least):
             up, swap = swap, up
         _call('shifts', n, a, b, size, winner, group, sites)
         delta, _ = _double('sum_path', group, other)
-        place = start + delta[index, 1].get()
-    cells = visit.get()
+        place = start + delta.get()[found, 1]
     out = []
     for j in np.lexsort((place, order)):
         part = cells[start[j]:start[j]+length[j]].astype(np.int64)

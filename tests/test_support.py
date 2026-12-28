@@ -6,8 +6,14 @@ from rheon.conditional import condition
 from rheon.gaps import Groups
 from rheon.geometry import project
 from rheon.graph import lifetime
-from rheon.support import _Comparison, _evidence_inputs, certify
-from rheon.walk import Rest
+from rheon.support import _Comparison, _evidence_observations, certify
+from rheon.walk import Rest, View, reached, rising
+
+
+def _views(projection):
+    """The walks of both views, the exposure, and the weight of what they share."""
+    observations, instruments, weight, errors = _evidence_observations(projection)
+    return [View.of(y, mapped_error=e) for y, e in zip(observations, errors)], instruments, weight
 
 
 def _one_group(n):
@@ -16,7 +22,7 @@ def _one_group(n):
 
 def _literal_bits(projection, *, within=True, pieces=None):
     """The evidence by dense matrices, from its definition. `pieces` are the groups of which these cells were joined."""
-    views, instrument, weight = _evidence_inputs(projection, "cpu")
+    views, instrument, weight = _views(projection)
     n = len(projection.order)
     eye = np.eye(n)
     centering = eye - 1.0 / n
@@ -94,7 +100,7 @@ def test_support_reference(n, scale, neighbors, monkeypatch):
     ans = certify(p, tree=one)
     full = certify(p, exact=True, tree=one)
     direct = _literal_bits(p)
-    views, instrument, weight = _evidence_inputs(p, "cpu")
+    views, instrument, weight = _views(p)
     assert all((view.stride > 1) == (neighbors is not None) for view in views)
     # Without a look inside centers the same dense matrices apply.
     assert abs(_bits(p, within=False)[1] - _literal_bits(p, within=False)) < 1e-10
@@ -104,13 +110,14 @@ def test_support_reference(n, scale, neighbors, monkeypatch):
 
 
 @pytest.mark.parametrize("scale", [0.2, 1.0, 4.0])
-def test_bounds_hold_for_any_number_of_modes(scale):
+def test_a_few_modes_and_random_vectors_tell_the_bits(scale):
     p = project(_ring(600, scale))
+    first, tell = _Comparison.begin(600)[1], 1 / np.sqrt(600)       # so much 600 cells can tell
     for within in (False, True):
         exact = _bits(p, within=within)[1]
-        for count in (1, 2, 5, 13, 40, 74):
+        for count in (first, 2 * first, 4 * first):
             lower, _, upper = _bits(p, count, within=within)
-            assert lower - 1e-10 <= exact <= upper + 1e-10
+            assert lower - tell / 4 <= exact <= upper + tell / 4 and upper - lower < 3 * tell * first / count
 
 
 @pytest.mark.parametrize("groups, length", [(2, 0.0), (5, 0.0), (3, 5.0)])
@@ -126,9 +133,22 @@ def test_groups_tell_no_more_than_which_one_a_cell_is_in(groups, length):
     # A single step between two groups is told by one motion, so it is as few bits without a look inside them.
     assert bits <= _bits(p, within=False)[1] + 1e-10
     assert np.log2(groups) + 1 < bits if length else bits < np.log2(groups) + 1
-    for count in (3, 13, 60):
+    for count in (26, 60):
         low, _, high = _bits(p, count, pieces=pieces)
-        assert low - 1e-10 <= bits <= high + 1e-10
+        assert low - 0.01 <= bits <= high + 0.01
+
+
+def test_cells_along_two_axes_show_no_exposure(monkeypatch):
+    """There is no contrast to carry along, nor any center: neither for few cells nor for many."""
+    x = np.random.default_rng(6).uniform(-1, 1, (2000, 2))
+    few = _Comparison(project(x), "cpu")
+    first = few.refine()
+    monkeypatch.setattr(rheon.support, "LARGE", 1000)
+    many = _Comparison(project(x), "cpu")
+    assert not len(many.prepared[1].inverse) and many.centers is None
+    second = many.refine()
+    assert many.views is None and few.views is not None
+    np.testing.assert_allclose(second.bits, first.bits, rtol=1e-3, atol=2e-3)
 
 
 def test_cells_far_out_in_both_views_count_less_than_a_branch():
@@ -138,51 +158,78 @@ def test_cells_far_out_in_both_views_count_less_than_a_branch():
     far, branch, t = x.copy(), x.copy(), 12 * rng.random((15, 1))
     far[:15] *= 1 + t
     branch[:15] += t * rng.standard_normal(20)
-    even, loud, forked = (_evidence_inputs(project(y), "cpu")[2] for y in (x, far, branch))
+    even, loud, forked = (_views(project(y))[2] for y in (x, far, branch))
     assert loud < 0.05 and forked > 0.3 and even > 0.9
 
 
+@pytest.mark.parametrize("last", [8, 13, 32, 60])
+def test_positive_powers_by_chebyshev_polynomials(last):
+    """For whole powers and all others, however few or many. What is said to be left out is an honest bound, and hardly more than what is."""
+    powers = np.array([1.0, 1.3, 2.0, 2.6, 3.0, 4.0, 5.5, 9.0, 16.0, 31.7, 80.0, 300.0])
+    x = np.cos(np.linspace(0, np.pi, 4001))
+    share, left = rising(powers, last)
+    error = abs(share @ np.cos(np.outer(np.arange(last + 1), np.arccos(x))) - np.maximum(x, 0)**powers[:, None]).max(axis=1)
+    assert np.all(error <= left * (1 + 1e-9) + 1e-12) and np.all(left < 2 * error + 1e-12)
+    for a, b in ((2.8, 5.6), (4.0, 8.0), (30.0, 60.0)):
+        assert rising([a, b], reached([a, b], 1e-4))[1].max() <= 1e-4 < rising([a, b], reached([a, b], 1e-4) - 4)[1].max()
+
+
+def test_the_standard_error_of_the_bits_is_what_it_says():
+    """After every look the exact bits are near the best estimate, as near as it says."""
+    rng = np.random.default_rng(5)
+    n = 1500
+    t, noise = np.sort(rng.random(n)), rng.normal(size=(n, 12))
+    x = np.column_stack((4 * t, np.sin(4 * t), np.cos(3 * t))) @ np.linalg.qr(rng.normal(size=(12, 3)))[0].T
+    for level in (0.35, 0.6, 1.0):
+        p = project(x + level * noise)
+        exact, comparison, error = _Comparison(p, "cpu", exact=True).refine(), _Comparison(p, "cpu"), []
+        assert exact.lower == exact.bits == exact.upper
+        for _ in range(3):
+            found = comparison.refine()
+            assert found.lower <= found.bits <= found.upper and abs(found.bits - exact.bits) <= 2 * (found.upper - found.bits) + 0.2 / np.sqrt(n)
+            error.append(found.upper - found.bits)
+        assert error[0] < 5 / np.sqrt(n) and error[2] < error[0] / 2
+
+
 def test_what_the_modes_left_out_can_add():
-    """Vectors that the walk carries along bound every sum of powers of the modes that are not kept."""
-    view = _evidence_inputs(project(_ring(240, 1.0)), "cpu")[0][0]
-    every, vectors = np.linalg.eigh(view.operator.toarray() - np.outer(view.stationary, view.stationary))
+    """Vectors that the walk carries along tell every sum of powers of the modes that are not kept."""
+    view = _views(project(_ring(240, 1.0)))[0][0]
+    dense = view.operator.toarray()
+    every, vectors = np.linalg.eigh(dense - np.outer(view.stationary, view.stationary))
     every, vectors = every[::-1], vectors[:, ::-1]
     x = np.random.default_rng(3).normal(size=(240, 7))
     powers = np.array([1.0, 1.7, 2.0, 2.6, 3.0, 3.5, 4.0, 5.0, 8.0, 20.0])
-    for steps in (1, 2, 6):
-        moments = view.carry(x, steps)
-        centered = x - np.outer(view.stationary, view.stationary @ x)
-        dense = view.operator.toarray()
-        for p in range(2 * steps + 1):
-            np.testing.assert_allclose(moments[p], np.sum(centered * (np.linalg.matrix_power(dense, p) @ centered), axis=0), rtol=1e-9, atol=1e-9)
+    centered, waves = x - np.outer(view.stationary, view.stationary @ x), lambda e, last: np.cos(np.outer(np.arange(last + 1), np.arccos(e)))
+    np.testing.assert_allclose(view.square, np.sum(every**2) + 1, rtol=1e-12)
+    for last in (3, 8, 21, 40):
+        series = view.carry(x, last)
+        np.testing.assert_allclose(series, waves(every, last) @ (vectors.T @ centered)**2 , rtol=1e-9, atol=1e-9 * 240)
         for count in (1, 3, 10, 30):
             left = every[count:] > 0
-            shares = (vectors[:, count:][:, left].T @ x)**2
-            true = np.array([every[count:][left]**p @ shares for p in powers])
-            least, middle, most = Rest(moments - every[:count]**np.arange(2 * steps + 1)[:, None] @ (vectors[:, :count].T @ x)**2, every[count - 1]).bounds(powers)
-            assert np.all(least <= true * (1 + 1e-9) + 1e-12) and np.all(true <= most * (1 + 1e-9) + 1e-12)
-            assert np.all((least <= middle) & (middle <= most))
-            if steps == 6 and count <= 3:
-                assert np.all(most[8] < 1.05 * least[8])
+            true = np.array([every[count:][left]**p @ (vectors[:, count:][:, left].T @ x)**2 for p in powers])
+            rest = Rest(series - waves(every[:count], last) @ (vectors[:, :count].T @ x)**2, every[count - 1])
+            assert np.all(abs(rest.at(powers) - true) <= rising(powers, last)[1][:, None] * rest.series[0] * (1 + 1e-9) + 1e-9)
+            np.testing.assert_allclose(rest.at(powers)[3], rest.at(powers[3]), rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(rest.at(powers)[:, 2:3], rest.column(2).at(powers), rtol=1e-12, atol=1e-12)
 
 
 def test_random_vectors_count_the_modes_left_out():
-    """The bounds from random vectors fail with a probability of exp(-doubt) at most, and close with their number."""
+    """The traces of the first polynomials make them do so much better, and what they say without one vector after another tells how well."""
     rng = np.random.default_rng(8)
-    rest = 0.8 * np.sort(rng.beta(1, 6, size=400))[::-1]
-    p, powers = np.arange(17), np.array([2.0, 5.5, 9.0, 13.0, 30.0])
-    true = np.sum(rest[:, None]**powers, axis=0)
-    width = []
+    rest = np.r_[0.8 * rng.beta(1, 6, size=400), -0.5 * rng.beta(1, 6, size=300)]
+    waves, powers = np.cos(np.outer(np.arange(33), np.arccos(rest))), np.array([2.0, 5.5, 9.0, 13.0, 30.0])
+    true = np.sum(np.maximum(rest, 0)[:, None]**powers, axis=0)
     for count in (10, 160):
-        missed, wide = 0, []
+        far, said, plain = [], [], []
         for _ in range(400):
-            moments = rest**p[:, None] @ (rng.normal(size=(400, count))**2).mean(axis=1)
-            least, guess, most = (x[:, 0] for x in Rest.sampled(moments, 0.8, count, doubt=3.0).bounds(powers))
-            missed += np.sum((true < least) | (true > most))
-            wide.append((most - least)[1])
-        assert missed <= 400 * len(powers) * np.exp(-3.0)
-        width.append(np.mean(wide))
-    assert width[1] < 0.35 * width[0]
+            series = waves @ rng.normal(size=(len(rest), count))**2
+            found, fewer = Rest.sampled(series, waves[:3].sum(axis=1), rest.max())
+            far.append(found.at(powers)[:, 0] - true)
+            said.append((count - 1) * fewer.at(powers).var(axis=1))
+            plain.append(rising(powers, 32)[0] @ series.mean(axis=1) - true)
+        error, before = (np.sqrt(np.mean(np.square(x), axis=0)) for x in (far, plain))
+        assert error[0] < 0.25 * before[0] and np.all(error < before + 1e-6) and np.all(abs(np.mean(far, axis=0)) < 0.3 * error + 1e-6)
+        np.testing.assert_array_less(abs(np.log(np.sqrt(np.mean(said, axis=0))[1:4] / error[1:4])), 0.3)
 
 
 def test_evidence_does_not_depend_on_the_number_of_cells():

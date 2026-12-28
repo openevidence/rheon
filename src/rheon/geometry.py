@@ -6,11 +6,14 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy import sparse
 
+from . import _level
 from .frame import pivot_basis, registered_order
+from .tables import host, norms, on_device, peaks, products, scaled, sums, take
 
 
 # Size of one temporary dense matrix, not a statistical sample size.
 BLOCK_BYTES = 64 * 1024**2
+MANY = 4096                         # cells: to find the nearest others of more than these again and again takes a large part of the time of a fit
 EPS = np.finfo(np.float64).eps
 SAME = 1 - float(np.sqrt(EPS))      # distances whose squares differ by less than this factor are equal but for rounding
 
@@ -57,9 +60,8 @@ def dense(x) -> np.ndarray:
     return out
 
 
-def _canonical_axes(scores: np.ndarray, axes: np.ndarray, values: np.ndarray,
-                    precision: float, visits):
-    """Resolve each covariance multiplicity using a common observation flag."""
+def _canonical_axes(scores, axes: np.ndarray, values: np.ndarray, precision: float, visits):
+    """Resolve each covariance multiplicity using a common observation flag, and turn every axis to the side of the cell farthest out."""
     unresolved = []
     breaks = np.flatnonzero(np.diff(values) < -precision) + 1
     for group in np.split(np.arange(len(values)), breaks):
@@ -77,31 +79,16 @@ def _canonical_axes(scores: np.ndarray, axes: np.ndarray, values: np.ndarray,
         spaces = np.arange(len(values))
         for tied, _ in unresolved:
             spaces[tied] = tied[0]
-        order, basis = registered_order(scores, visits, spaces)
-        if basis is not None:
-            axes[:] = axes @ basis
-            scores[:] = scores @ basis
+        known = host(scores)
+        order, basis = registered_order(known, visits, spaces)
+        turn = np.eye(len(values)) if basis is None else basis
         for tied, condition in unresolved:
-            rotation = pivot_basis(scores[:, tied], order, scores, condition)
-            axes[:, tied] = axes[:, tied] @ rotation
-            scores[:, tied] = scores[:, tied] @ rotation
-    if len(values):
-        def peaks(sl):
-            return np.argmax(np.abs(scores[sl]), axis=0) + sl.start
-
-        panels = list(blocks(len(scores), len(values)))
-        cols = np.arange(len(values))
-        if len(panels) * len(values) <= rows_per_block(1):
-            index = np.stack(_slices(scores, panels, peaks))
-            pick = np.argmax(np.abs(scores[index, cols]), axis=0)
-            anchor = index[pick, cols]
-        else:
-            anchor = np.empty(len(values), dtype=np.intp)
-            for sl in blocks(len(values), len(scores)):
-                anchor[sl] = np.argmax(np.abs(scores[:, sl]), axis=0)
-        sign = np.sign(scores[anchor, cols])
-        axes *= sign
-        scores *= sign
+            turn[:, tied] = turn[:, tied] @ pivot_basis(known @ turn[:, tied], order, known, condition)
+        axes[:] = axes @ turn
+        scores = products(scores, turn)
+    sign = np.sign(peaks(scores)[0])
+    axes *= sign
+    return scaled(scores, sign, own=True)
 
 
 @dataclass
@@ -159,11 +146,15 @@ class Projection:
         if not self.concentration:
             return scores
         w = self.reliability
-        valid = w > 0
-        return scores[:, valid] * np.sqrt(w[valid])
+        valid = np.flatnonzero(w > 0)
+        return scaled(scores, np.sqrt(w[valid]), columns=valid)
 
     def transform(self, x):
         return self.standardize(x) @ self.axes
+
+    def stored(self):
+        """The same with all numbers on the host."""
+        return replace(self, scores=host(self.scores))
 
     def inverse_rows(self, v: np.ndarray) -> np.ndarray:
         out = np.empty_like(v)
@@ -309,175 +300,214 @@ def tail_level(values, n):
     return tail[hi-1] + fraction * (tail[hi] - tail[hi-1])
 
 
-def unexplained(scores, noise=0.0, share=None, *, device="cpu"):
+def _beside(x, columns, other, k, weight, error, rows, device):
+    """What is left of the variance along these columns once the k nearest others in the table `other` have told where a cell is. Only `rows` are asked, if
+    they are given."""
+    from .device import action
+    from .graph import nearest
+
+    weight = weight if rows is None else weight[rows] / weight[rows].sum()
+    left = _level.beside(x, columns, other, k, weight, error, rows) if on_device(x) else None
+    if left is not None:
+        return left
+    x, other = host(x)[:, columns], host(other)
+    if rows is None:
+        own, (near, squared) = x, nearest(other, k, device=device)
+    else:
+        own, (near, squared) = x[rows], nearest(other, k + 1, other[rows], device=device)
+        others = near != rows[:, None]          # a cell finds itself, but for more copies along these axes than it asks for
+        others[:, -1] &= others.sum(axis=1) <= k
+        near, squared = near[others].reshape(-1, k), squared[others].reshape(-1, k)
+    # Distances within rounding of each other are equal. Where all are, they tell nothing.
+    told = np.maximum(0.0, squared[:, -1:] - squared - error)
+    told /= np.maximum(told.sum(axis=1, keepdims=True), np.finfo(float).tiny)
+    around = action(sparse.csr_matrix((told.ravel(), near.ravel(), np.arange(0, near.size + 1, k)), shape=(len(own), len(x)))) @ x
+    return np.einsum("i,ik,ik->k", weight, own, own - around)
+
+
+def unexplained(scores, noise=0.0, weight=None, *, rows=None, device="cpu"):
     """What is left of the variance along every axis once the nearest other cells along the other half of the axes have told where a cell is.
 
     The noise of a cell along one axis has nothing to do with its noise along the axes of the other half, by which its neighbors are found, nor with theirs. So
     the mean product of its place and that of its neighbors is no more than the variance of the signal, and what is left is no less than that of the noise. An
     axis counts for how near two cells are as far as it holds more than `noise`. A neighbor counts the less the farther it is, and the last one not at all: so
-    it does not matter which of several at the same distance that is. If there are copies of a cell each is one row, and `share` holds how many of all cells it
-    stands for.
+    it does not matter which of several at the same distance that is. If there are copies of a cell each is one row, and `weight` holds how many of all cells it
+    stands for. If `rows` are given only these cells are asked, but all others can be their neighbors.
     """
-    from .device import action
-    from .graph import nearest
+    from .device import share
 
     n, d = scores.shape
-    share = np.full(n, 1.0 / n) if share is None else share
-    left = np.einsum("i,ij,ij->j", share, scores, scores)
+    weight = np.full(n, 1.0 / n) if weight is None else weight
+    left = sums(scores, scores, weight=weight)
     if n < 3 or d < 2:
         return left
     k = min(n - 1, int(np.ceil(np.log2(n))) + 1)
-    sure = np.sqrt(np.maximum(0.0, left - (noise or 0.0)) / np.maximum(left, np.finfo(float).tiny))
-    for j in (0, 1):
-        own = scores[:, j::2]
-        told = np.flatnonzero(sure[1 - j::2]) * 2 + 1 - j
-        if not len(told):
-            continue
-        other = scores[:, told] * sure[told]
-        near, squared = nearest(other, k, device=device)
-        # Distances within rounding of each other are equal. Where all are, they tell nothing.
-        error = 8 * (d + 2) * EPS * np.max(squared_norm(other))
-        weight = np.maximum(0.0, squared[:, -1:] - squared - error)
-        weight /= np.maximum(weight.sum(axis=1, keepdims=True), np.finfo(float).tiny)
-        around = action(sparse.csr_matrix((weight.ravel(), near.ravel(), np.arange(0, n * k + 1, k)), shape=(n, n)), device) @ own
-        left[j::2] = np.einsum("i,ik,ik->k", share, own, own - around)
+    sure = np.sqrt(np.maximum(0.0, left - noise) / np.maximum(left, np.finfo(float).tiny))
+
+    def half(j):
+        own, told = np.arange(j, d, 2), np.flatnonzero(sure[1 - j::2]) * 2 + 1 - j
+        if len(told):
+            other = scaled(scores, sure[told], columns=told)
+            left[own] = _beside(scores, own, other, k, weight, 8 * (d + 2) * EPS * np.max(norms(other)), rows, device)
+    share(half, (0, 1), 1 if on_device(scores) else None)
     return left
 
 
-def noise_level(projection, visits=None, share=None, *, device="cpu"):
+def noise_level(projection, visits=None, weight=None, *, device="cpu"):
     """The variance of the noise along an axis: that is all there is along most axes beyond the first two. Of as many clusters as there are axes no axis is
     noise, but along each of them the neighbors tell the cluster.
 
     Which cells are near is told by the axes that hold more than noise. Of d principal axes of nothing but noise the smallest has (1 - sqrt(d / n))^2 times its
-    variance and the largest (1 + sqrt(d / n))^2 times (Marchenko and Pastur). The fixed-point iteration begins from zero noise for every dataset size and
-    iterates until the noise level changes by less than the sqrt(2 / n_eff) sampling precision (using Kish effective unique-site count for exact copy invariance).
+    variance and the largest (1 + sqrt(d / n))^2 times (Marchenko and Pastur). So the level that is sought is needed to find it. Iteration starts from zero
+    noise across every dataset size and settles to a fixed point within sampling precision. It is found
+    again as long as it moves on by more than chance: n cells tell a variance to the share sqrt(2 / n) of it. If some cells stand for more than others, n is
+    the number of equal ones that tell as much (Kish).
+
+    It takes long to find the nearest others of many cells again and again. So some of them find a first level, from which all cells settle to their own.
     """
     from .support import _chart
 
-    v = projection.values
+    v, rows = projection.values, len(projection.scores)
     if not len(v):
         return 0.0
-    # Effective unique-site count (Kish n_eff) is strictly invariant under k-fold duplication of X.
-    if share is None:
-        n_eff = float(len(projection.scores))
-    else:
-        s_arr = np.asarray(share, dtype=np.float64)
-        n_eff = 1.0 / max(float(s_arr @ s_arr), np.finfo(float).tiny)
-    n_int = max(1, int(round(n_eff)))
+    n = rows if weight is None else 1.0 / (weight @ weight)
     # Of axes with nearly the same variance rounding decides which is which. So they are turned as for the evidence, before the halves are told apart.
     turned = _chart(replace(projection, noise=0.0, excess=v), visits).scores
-    edge = np.sqrt(len(v) / n_eff)
+    edge = np.sqrt(len(v) / n)
 
-    def level(noise=0.0):
-        left = np.sort(np.maximum(unexplained(turned, noise, share, device=device)[2:], 0.0))[::-1]
-        return float(tail_level(np.r_[v[:2], left], n_int)) if left.any() else 0.0
+    def moved(found, some=None):
+        left = np.sort(np.maximum(unexplained(turned, found * (1 + edge)**2, weight, rows=some, device=device)[2:], 0.0))[::-1]
+        return float(tail_level(np.r_[v[:2], left], n)) if left.any() else 0.0
 
-    # Single unified zero-noise starting iterate across all sample sizes (zero size-threshold cliffs).
-    found, step = 0.0, 0.0
-    while True:
-        before, found = found, level(found * (1 + edge)**2)
-        if abs(found - before) <= np.sqrt(2 / n_eff) * before or (found - before) * step < 0:
-            return found
-        step = found - before
+    def settled(found, close, some=None):
+        last = None
+        while True:
+            now = moved(found, some)
+            step, rate = now - found, 0.0
+            if last is not None and found != last[0]:
+                rate = (now - last[1]) / (found - last[0])
+            if abs(step) <= close * found or last is not None and step * (last[1] - last[0]) < 0:
+                return now
+            # On to where this rate leads, if that is anywhere.
+            nxt = now + (step * rate / (1 - rate) if 0 < rate < 1 else 0.0)
+            last, found = (found, now), float(np.clip(nxt, 0.0, float(v.max())))
+
+    chance = np.sqrt(2 / n)
+    if rows <= MANY:
+        return settled(0.0, chance)
+    some = np.arange(rows // MANY, rows, rows // (MANY // 2))
+    return settled(settled(0.0, np.sqrt(2 / len(some)), some), chance)
+
+
+class _Cells:
+    """All cells of a table: their center, their radial order, the scale, and their coordinates along any axes. `_project.Cells` is the same on the device."""
+
+    def __init__(self, x):
+        n, d = x.shape
+        unit = np.dtype(np.longdouble).itemsize
+        # A fixed reduction order makes the mean independent of the order
+        # in which visits collapse to sites. Centering on an observed value
+        # also makes a constant feature exactly zero before any squares.
+        center = np.empty(d)
+
+        def center_panel(sl):
+            columns = np.sort(dense(x[:, sl]), axis=0).astype(np.longdouble)
+            offset = columns[n // 2].copy()
+            columns -= offset
+            center[sl] = offset + columns.mean(axis=0)
+
+        _slices(x, blocks(d, n, item_bytes=unit), center_panel)
+        radii = np.empty(n, dtype=np.longdouble)
+
+        def radius_panel(sl):
+            centered = dense(x[sl]).astype(np.longdouble)
+            centered -= center
+            radii[sl] = squared_norm(centered)
+
+        _slices(x, blocks(n, d, item_bytes=unit), radius_panel)
+        self.x, self.center, self.order = x, center, np.argsort(radii, kind="stable")
+        self.size, self.power = np.frexp(np.sqrt(np.mean(radii[self.order])))
+        self.scale = np.ldexp(np.longdouble(float(self.size)), self.power)
+        if not np.isfinite(self.scale):
+            raise ValueError("Observation values exceed the floating point range")
+        self.copies = self._arrange(radii[self.order])
+
+    def _arrange(self, radii):
+        """Put cells with the same radius in the order of their coordinates. How many copies of every cell there are: none for all but the first of them."""
+        copies, same = np.ones(len(radii), dtype=np.int64), radii[1:] == radii[:-1]
+        at = np.flatnonzero(np.r_[same, False] | np.r_[False, same])
+        if len(at):
+            rows = _ordered(self.x, self.order[at])
+            by = np.lexsort((*rows.T[::-1], radii[at]))
+            self.order[at], rows = self.order[at[by]], rows[by]
+            first = np.flatnonzero(np.r_[True, (radii[at[1:]] != radii[at[:-1]]) | np.any(rows[1:] != rows[:-1], axis=1)])
+            copies[at] = 0
+            copies[at[first]] = np.diff(np.r_[first, len(at)])
+        return copies
+
+    def reduced(self):
+        """The variances along the principal axes, the axes, and what of a variance is rounding."""
+        return _reduction(self.x, self.center, self.scale, self.order)
+
+    def turned(self, axes, *, record=True):
+        """The coordinates of all cells along these axes, and the sums of their squares."""
+        x, order, center, scale = self.x, self.order, self.center, self.scale
+        n, d = x.shape
+        scores = np.empty((n, axes.shape[1])) if record else None
+
+        def quotient(sl):
+            # Materialize the high part only once, for both the row scores
+            # and the unrounded Rayleigh quotients. An isolated axis changes
+            # at most its sign under registration, leaving its square intact.
+            raw = _ordered(x, order[sl]).astype(np.longdouble)
+            raw -= center
+            raw /= scale
+            hi = raw.astype(float)
+            raw -= hi
+            lo = raw.astype(float)
+            del raw
+            high = np.matmul(hi, axes, out=scores[sl] if record else None)
+            z = high.astype(np.longdouble)
+            z += lo @ axes
+            z *= z
+            return z.sum(axis=0)
+
+        power = np.zeros(axes.shape[1], dtype=np.longdouble)
+        for part in _slices(x, list(blocks(n, d, item_bytes=2 * np.dtype(np.longdouble).itemsize)), quotient):
+            power += part
+        if record:
+            # A copy has the same coordinates to the last bit, wherever in a block of rows it is multiplied.
+            for i in np.flatnonzero(self.copies > 1):
+                scores[i:i + self.copies[i]] = _scaled(_ordered(x, order[i:i + 1]), center, scale) @ axes
+        return scores, power
 
 
 def project(x, *, visits=None, device="cpu") -> Projection:
     """Centered coordinates from all rows and all measured features."""
+    from ._project import Cells
+
     x = observations(x)
     n, d = x.shape
-    unit = np.dtype(np.longdouble).itemsize
-    # A fixed reduction order makes the mean independent of the order
-    # in which visits collapse to sites. Centering on an observed value
-    # also makes a constant feature exactly zero before any squares.
-    center = np.empty(d)
-
-    def center_panel(sl):
-        columns = np.sort(dense(x[:, sl]), axis=0).astype(np.longdouble)
-        offset = columns[n // 2].copy()
-        columns -= offset
-        center[sl] = offset + columns.mean(axis=0)
-
-    _slices(x, blocks(d, n, item_bytes=unit), center_panel)
-    radii = np.empty(n, dtype=np.longdouble)
-
-    def radius_panel(sl):
-        centered = dense(x[sl]).astype(np.longdouble)
-        centered -= center
-        radii[sl] = squared_norm(centered)
-
-    _slices(x, blocks(n, d, item_bytes=unit), radius_panel)
-    order = np.argsort(radii, kind="stable")
-    size, power = np.frexp(np.sqrt(np.mean(radii[order])))
-    scale = np.ldexp(np.longdouble(float(size)), power)
-    if not np.isfinite(scale):
-        raise ValueError("Observation values exceed the floating point range")
-    if scale == 0:
-        return Projection(center, 1.0, np.empty((d, 0)), np.empty(0),
-                          np.empty((n, 0)), order, 0.0)
-    values, axes, precision = _reduction(x, center, scale, order)
-    scores = np.empty((n, len(values)))
-
-    def quotient(sl, record=True):
-        # Materialize the high part only once, for both the row scores
-        # and the unrounded Rayleigh quotients. An isolated axis changes
-        # at most its sign under registration, leaving its square intact.
-        raw = _ordered(x, order[sl]).astype(np.longdouble)
-        raw -= center
-        raw /= scale
-        hi = raw.astype(float)
-        raw -= hi
-        lo = raw.astype(float)
-        del raw
-        high = np.matmul(hi, axes, out=scores[sl] if record else None)
-        z = high.astype(np.longdouble)
-        z += lo @ axes
-        z *= z
-        return z.sum(axis=0)
-
-    panels = list(blocks(n, d, item_bytes=2 * unit))
-    sums = _slices(x, panels, quotient)
-    # Enforce bit-for-bit identical scores for bit-for-bit identical rows regardless of BLAS SIMD blocking.
-    copies = np.ones(n, dtype=np.int64)     # of every cell; none for all but the first of them
-    if n > 1 and len(values):
-        ord_rad = radii[order]
-        ties = np.flatnonzero(ord_rad[1:] == ord_rad[:-1])
-        if len(ties):
-            splits = np.flatnonzero(np.diff(ties) > 1) + 1
-            for run in np.split(ties, splits):
-                lo, hi = int(run[0]), int(run[-1]) + 2
-                rows_ord = order[lo:hi]
-                sub_x = dense(_ordered(x, rows_ord))
-                _, inv_u = np.unique(sub_x, axis=0, return_inverse=True)
-                lex = np.argsort(inv_u, kind="stable")
-                order[lo:hi] = rows_ord[lex]
-                sub_x = sub_x[lex]
-                scores[lo:hi] = scores[lo:hi][lex]
-                inv_u = inv_u[lex]
-                counts_u = np.bincount(inv_u)
-                for uid in np.flatnonzero(counts_u > 1):
-                    members = np.flatnonzero(inv_u == uid)
-                    rep_row = _scaled(sub_x[members[0]:members[0] + 1], center, scale)
-                    scores[lo + members] = rep_row @ axes
-                    copies[lo + members] = 0
-                    copies[lo + members[0]] = len(members)
-    _canonical_axes(scores, axes, values, precision, None if visits is None else visits[order])
-
-    # Recompute the quotients after a rotation within a multiple
-    # eigenspace. Retain the exactly pooled public scores above.
+    cells = Cells.of(x, device) or _Cells(host(x))
+    order, mantissa, exponent = cells.order, float(cells.size), int(cells.power)
+    if not cells.scale:
+        return Projection(cells.center, 1.0, np.empty((d, 0)), np.empty(0), np.empty((n, 0)), order, 0.0)
+    values, axes, precision = cells.reduced()
+    scores, power = cells.turned(axes)
+    scores = _canonical_axes(scores, axes, values, precision, None if visits is None else visits[order])
+    # Recompute the quotients after a rotation within a multiple eigenspace.
     if np.any(np.diff(values) == 0):
-        sums = _slices(x, panels, lambda sl: quotient(sl, record=False))
-    numerator = np.zeros(len(values), dtype=np.longdouble)
-    for part in sums:
-        numerator += part
-    denominator = np.sum(axes.astype(np.longdouble) * axes, axis=0)
-    refined = numerator / (denominator * n)
+        power = cells.turned(axes, record=False)[1]
+    center, copies = cells.center, cells.copies
+    del cells
+    refined = power / (np.sum(axes.astype(np.longdouble) * axes, axis=0) * n)
     groups = np.flatnonzero(np.diff(values)) + 1
     for group in np.split(np.arange(len(values)), groups):
         refined[group] = np.mean(refined[group])
     # Copies of a cell have its noise as well. They are no neighbors that tell its place.
-    one = slice(None) if copies.all() else np.flatnonzero(copies)
-    p = Projection(center, float(size), axes, refined.astype(float), scores, order, 0.0, None, int(power))
-    noise = noise_level(replace(p, scores=scores[one]), None if visits is None else visits[order][one],
+    one = np.flatnonzero(copies)
+    p = Projection(center, mantissa, axes, refined.astype(float), scores, order, 0.0, None, exponent)
+    noise = noise_level(p if copies.all() else replace(p, scores=take(scores, one), order=order[one]), None if visits is None else visits[order][one],
                         None if copies.all() else copies[one] / n, device=device)
     return replace(p, noise=noise, excess=(refined - noise).astype(float))
 

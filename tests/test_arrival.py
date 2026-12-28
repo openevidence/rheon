@@ -4,8 +4,8 @@ from scipy import sparse
 from scipy.stats import rankdata, spearmanr
 
 from rheon import Rheon
+from rheon._walks import Here
 from rheon.arrival import Arrival, Axes, _log_resolvent, _scaled_green
-from rheon.device import cuda_array, to_cuda_csr
 from rheon.graph import Transfer, neighborhood, tract_size, transport
 from rheon.kinetic import harmonics
 
@@ -25,16 +25,31 @@ def test_first_passage(n):
         np.testing.assert_allclose(a.log_green(index), z, atol=1e-9, rtol=0)
         slow = _log_resolvent(g.p, index, a.decay)
         np.testing.assert_allclose(slow, z, atol=1e-12, rtol=0)
-        chart, depth = a.chart(a.log_green(index), index)
+        charts, way = a.charts([index, 7])
         work = p @ (-np.log(p @ np.exp(z)))
-        np.testing.assert_allclose(chart, local.average(rankdata(work) / (n + 1)), atol=1e-13)
-        np.testing.assert_allclose(np.diff(depth), np.diff(local.average(work)), atol=1e-9)
+        np.testing.assert_allclose(charts[:, 0], local.average(rankdata(work) / (n + 1)), atol=1e-13)
+        np.testing.assert_allclose(way[0], local.average(work)[[index, 7]] - local.average(work)[index], atol=1e-9)
+
+
+def test_a_place_of_several_cells():
+    """The walk to it is the one that stops at any of them, and what other walks say there is the mean over them."""
+    rng = np.random.default_rng(51)
+    x = rng.normal(size=(300, 4))
+    local = neighborhood(x)
+    graph = transport(x, local)
+    walk, place = Arrival(graph, local), np.array([3, 40, 77])
+    visits = np.linalg.inv(np.eye(300) - walk.alpha * graph.p.toarray())
+    for factor in (walk.factor, None):
+        walk.factor = factor
+        np.testing.assert_allclose(walk.log_green_batch([place, 5]), np.log(np.column_stack((visits[:, place].sum(axis=1), visits[:, 5]))), rtol=0, atol=1e-9)
+        _, way = walk.charts([place, 5])
+        np.testing.assert_allclose(way[1, 0], np.mean([walk.charts([cell, 5])[1][1, 0] for cell in place]), rtol=1e-12)
 
 
 def test_deep_log_tail():
     n = 210
     p = sparse.diags([np.ones(n-1), np.ones(n-1)], [-1, 1])
-    p = (sparse.diags(1 / p.sum(axis=1).A.ravel()) @ p).tocsr()
+    p = (sparse.diags(1 / np.asarray(p.sum(axis=1)).ravel()) @ p).tocsr()
     z = _log_resolvent(p, 0, 4)
     assert np.isfinite(z).all() and z[-1] < np.log(np.finfo(float).tiny)
     assert np.all(np.diff(z) < 0)
@@ -42,12 +57,9 @@ def test_deep_log_tail():
     assert np.max(abs(expected - z[1:-1])) < 1e-11
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("link", [1e-3, 1e-30, 1e-60])
-def test_a_pair_of_cells_with_hardly_a_link(link, device):
+def test_a_pair_of_cells_with_hardly_a_link(link):
     """The chance to come there is as exact as elsewhere. It would be lost to rounding if the steps of the solver fitted the other cells."""
-    if device == "cuda" and cuda_array("cuda") is None:
-        pytest.skip("needs CuPy and a GPU")
     n, decay, poles = 400, 1 / 20, np.array([0, 200])
     rng, w = np.random.default_rng(1), np.zeros((n, n))
     for k in range(1, 41):
@@ -56,19 +68,15 @@ def test_a_pair_of_cells_with_hardly_a_link(link, device):
     w += w.T
     degree = w.sum(axis=1)
     true = np.column_stack([_log_resolvent(sparse.csr_matrix(w / degree[:, None]), i, decay) for i in poles])
-    h = sparse.csr_matrix(np.eye(n) - np.exp(-decay) * w / np.sqrt(np.outer(degree, degree)))
-    z = _scaled_green(h if device == "cpu" else to_cuda_csr(h), poles, -np.expm1(-decay))
+    walk = Here(sparse.csr_matrix(w / np.sqrt(np.outer(degree, degree))), None, order=rng.permutation(n))
+    z = _scaled_green(walk, np.eye(n)[:, poles], -np.expm1(-decay))
     np.testing.assert_allclose(z + np.log(degree)[poles] / 2 - np.log(degree)[:, None] / 2, true, atol=1e-10, rtol=0)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_what_no_walker_reaches_has_no_value(device):
+def test_what_no_walker_reaches_has_no_value():
     """And it does not keep the solver going."""
-    if device == "cuda" and cuda_array("cuda") is None:
-        pytest.skip("needs CuPy and a GPU")
-    p = sparse.block_diag([np.full((40, 40), 1 / 40), np.full((9, 9), 1 / 9)], format="csr")
-    h = (sparse.identity(49, format="csr") - 0.9 * p).tocsr()
-    z = _scaled_green(h if device == "cpu" else to_cuda_csr(h), 3, 0.1)
+    p = sparse.block_diag([sparse.csr_matrix(np.full((40, 40), 1 / 40)), sparse.csr_matrix(np.full((9, 9), 1 / 9))], format="csr")
+    z = _scaled_green(Here(p, None), np.eye(49)[:, 3:4], 0.1)
     assert np.isfinite(z[:40]).all() and np.isnan(z[40:]).all()
 
 

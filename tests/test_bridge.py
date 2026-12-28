@@ -34,9 +34,9 @@ def test_reverse_nominations_certify_the_large_component(monkeypatch):
     # its third neighbor is farther than the known minimum in either direction.
     x = np.array([0., 1., 2., 3., 5., 11.])[:, None]
     labels = np.array([0, 0, 0, 0, 0, 1])
-    def redundant(*args):
+    def redundant(*args, **options):
         raise AssertionError("The shortlist proves all contacts between these components")
-    monkeypatch.setattr(graph, "_closest_pair", redundant)
+    monkeypatch.setattr(graph, "_closest_pairs", redundant)
     _all_pairs(x, labels, 3)
 
 

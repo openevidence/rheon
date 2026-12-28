@@ -17,12 +17,12 @@ from scipy import sparse
 from scipy.fft import next_fast_len
 from scipy.linalg.lapack import dptsv
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial import cKDTree
 from scipy.special import betainc, betaln, expit, log_ndtr, logsumexp
 
-from .device import cuda_array, upload
+from .device import pieces, share, upload
 from .geometry import EPS, SAME, blocks, squared_norm
 from .graph import _closest_pair, nearest, neighborhood
+from .tables import argsort, beside, counting, host, norms, numbered, on_device, scaled, sums, take, whole
 
 WAY = 64                            # steps, at most, in which the density along the way between two groups is resolved
 SQUARE_BITS = 16                    # of the whole numbers whose products are summed
@@ -72,7 +72,6 @@ def gap(count, blur, inside=None):
     large_edge = edge >= (steps / 6.0)
     if np.any(large_edge):
         k_harm = np.arange(1, 13, dtype=np.float64)
-        # shape (n_large, 12) @ (12, steps) -> (n_large, steps)
         e_lg = edge[large_edge][:, None]
         decay = np.exp(-2.0 * (np.pi * k_harm[None, :] * e_lg / steps) ** 2) / (np.pi * k_harm[None, :])
         basis = np.sin(2.0 * np.pi * k_harm[:, None] * (j_bins[None, :] + 0.5) / steps)
@@ -313,14 +312,14 @@ def mean_bits(n):
     return 62 - int(n).bit_length()
 
 
-def _mean(z, unit):
-    """The mean of these rows in whole numbers of a unit: the same in every order and on every device."""
-    return np.rint(z * unit).astype(np.int64).sum(axis=0) / (len(z) * unit)
+def _mean(z, unit, part=None):
+    """The mean of these rows, or of those marked in `part`, in whole numbers of a unit: the same in every order and on every device."""
+    return whole(z, unit, part) / ((len(z) if part is None else np.count_nonzero(part)) * unit)
 
 
 def _axis(z, squared):
     """First principal axis of the points of a ball around the origin. It rests on whole numbers too: 2^21 squares of 16 bits have an exact sum in a double."""
-    square, total = 0, 0
+    square, total, z = 0, 0, host(z)
     for sl in blocks(len(z), max(4, z.shape[1])):
         q = np.rint(z[sl] * _unit(squared, SQUARE_BITS))
         square, total = square + (q.T @ q).astype(np.int64), total + q.sum(axis=0).astype(np.int64)
@@ -328,118 +327,59 @@ def _axis(z, squared):
 
 
 def principal(square, total, n):
-    total = total.astype(float)
-    return np.linalg.eigh(square - np.outer(total, total) / n)[1][:, -1]
+    """The first principal axis of n cells from the sums of the products of their coordinates and of these; or those of many sets of cells."""
+    total = np.asarray(total, dtype=float)
+    return np.linalg.eigh(square - total[..., :, None] * total[..., None, :] / np.asarray(n)[..., None, None])[1][..., -1]
 
 
 class _Cells:
     """Cells in space, the variance of their noise in every coordinate up to a common factor, and the number of the basin of each. `own` holds how much more
     noise than the average every cell has."""
 
-    def __init__(self, x, noise, basin, *, device="cpu", own=None):
-        self.x, self.noise, self.basin, self.own = x, noise, basin, own
+    def __init__(self, x, noise, basin, *, own=None):
+        self.table, self.noise, self.basin, self.own = x, noise, basin, own
         self.basins = int(basin.max()) + 1
-        self._tree = self._torch = self._image = self._names = None
-        if device == "cuda" and len(x) >= 8192 and cuda_array(device) is None:
-            try:
-                import torch
+        self._image = self._names = self._tiles = None
 
-                if torch.cuda.is_available():
-                    with torch.no_grad():
-                        self._x_g = torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float64, device="cuda")
-                        self._norm_g = (self._x_g * self._x_g).sum(dim=1)
-                        self._basin_g = torch.as_tensor(basin, dtype=torch.int64, device="cuda")
-                    self._torch = torch
-            except Exception:
-                self._torch = None
+    @cached_property
+    def x(self):
+        return host(self.table)
 
     def moved(self, basin):
         """The same cells in other basins."""
         new = copy(self)
         new.basin, new._names = basin, None
-        new.__dict__.pop("places", None)
-        if self._torch is not None:
-            new._basin_g = self._torch.as_tensor(basin, dtype=self._torch.int64, device="cuda")
         return new
 
     def image(self, cp):
-        """The coordinates on the device, all cells of one after those of another, and the basins."""
+        """The coordinates and the basins on the device."""
         if self._image is None:
-            self._image = upload(cp, self.x.T)
+            self._image = upload(cp, self.table)
         if self._names is None:
             self._names = upload(cp, self.basin, np.int32)
         return self._image, self._names
 
-    @cached_property
-    def places(self):
-        """All cells, basin by basin, and where each basin begins."""
-        return np.argsort(self.basin, kind="stable"), np.r_[0, np.cumsum(np.bincount(self.basin, minlength=self.basins))]
+    def tiles(self, cp):
+        """The coordinates in an order in which cells near each other follow each other, this order, and the box around every tile of them."""
+        if self._tiles is None:
+            from ._near import Tree, boxes
 
-    @property
-    def space(self):
-        if self._tree is None:
-            self._tree = cKDTree(self.x)
-        return self._tree
+            tree = Tree.over(cp, self.table)
+            x, order = (upload(cp, self.table), counting(len(self.table))) if tree is None else (tree.x, tree.order)
+            self._tiles = x, order, *boxes(cp, x)
+        return self._tiles
 
-    def within(self, point, squared, *, small=None):
-        """Cells no farther from the point than this, closest first."""
-        # For low-D tiny balls (e.g. 2D uniform disc tiny local peaks), cKDTree visits only O(small) cells vs O(n) GPU scan.
-        if self._torch is not None and not (small is not None and small < 512 and self.x.shape[1] <= 4):
-            torch = self._torch
-            with torch.no_grad():
-                pt_g = torch.as_tensor(np.ascontiguousarray(point), dtype=torch.float64, device="cuda")
-                pt_n2 = (pt_g * pt_g).sum()
-                d2_est = self._norm_g + pt_n2 - 2.0 * torch.mv(self._x_g, pt_g)
-                # Certified FP64 rounding margin on ||x||^2 + ||p||^2 - 2 x.p before exact shortlist check.
-                tol = 32.0 * (self._x_g.shape[1] + 2) * EPS * (self._norm_g + pt_n2 + 1.0)
-                cand = torch.nonzero(d2_est <= float(squared) + tol, as_tuple=False).view(-1)
-                if cand.numel() == 0:
-                    return np.empty(0, dtype=np.int64)
-                diff = self._x_g[cand] - pt_g
-                d2_ex = (diff * diff).sum(dim=1)
-                m_ex = d2_ex <= float(squared)
-                if not bool(m_ex.any()):
-                    return np.empty(0, dtype=np.int64)
-                keep = cand[m_ex]
-                _, ord_k = torch.sort(d2_ex[m_ex], stable=True)
-                return keep[ord_k].cpu().numpy()
-        cells = np.array(self.space.query_ball_point(point, np.sqrt(squared) / SAME), dtype=np.int64)
-        d = squared_norm(self.x[cells] - point)
-        order = np.lexsort((cells, d))
-        return cells[order[d[order] <= squared]]
+    def within(self, point, squared):
+        """Cells no farther from the point than this."""
+        return np.flatnonzero(norms(self.table, center=point) <= squared)
 
-    def reach(self, point, count, own):
-        """Squared radius of the ball around the point that holds so many cells of the basins marked in `own`."""
-        if self._torch is not None:
-            torch = self._torch
-            with torch.no_grad():
-                pt_g = torch.as_tensor(np.ascontiguousarray(point), dtype=torch.float64, device="cuda")
-                pt_n2 = (pt_g * pt_g).sum()
-                d2_all = self._norm_g + pt_n2 - 2.0 * torch.mv(self._x_g, pt_g)
-                own_idx = torch.nonzero(torch.as_tensor(own, device="cuda")[self._basin_g], as_tuple=False).view(-1)
-                d2_est = d2_all[own_idx]
-                k_eff = min(int(count), int(d2_est.numel()))
-                val_est = float(torch.kthvalue(d2_est, k_eff).values.item())
-                tol_g = 32.0 * (self._x_g.shape[1] + 2) * EPS * (self._norm_g[own_idx] + pt_n2 + 1.0)
-                below = own_idx[d2_est < val_est - tol_g]
-                band = own_idx[(d2_est >= val_est - tol_g) & (d2_est <= val_est + tol_g)]
-                if band.numel() > 0:
-                    diff_b = self._x_g[band] - pt_g
-                    d2_b = (diff_b * diff_b).sum(dim=1)
-                    need = k_eff - int(below.numel())
-                    if 1 <= need <= int(d2_b.numel()):
-                        return float(torch.kthvalue(d2_b, need).values.item()) / SAME
-                diff_f = self._x_g[own_idx] - pt_g
-                d2_own = (diff_f * diff_f).sum(dim=1)
-                return float(torch.kthvalue(d2_own, k_eff).values.item()) / SAME
-        m = 2 * count
-        while True:
-            m = min(m, len(self.x))
-            cells = np.atleast_1d(self.space.query(point, m)[1])
-            cells = cells[own[self.basin[cells]]]
-            if len(cells) >= count or m == len(self.x):
-                return squared_norm(self.x[cells[:count]] - point).max() / SAME
-            m *= 2
+    def ball(self, point, count, own):
+        """The ball around the point that holds so many cells of the basins marked in `own`: its squared radius, and all cells in it."""
+        far = norms(self.table, center=point)
+        near = far[own[self.basin]]
+        last = min(count, len(near)) - 1
+        squared = float(np.partition(near, last)[last]) / SAME
+        return squared, np.flatnonzero(far <= squared)
 
 
 class _Pieces:
@@ -525,31 +465,38 @@ class _Line:
 
     squared: float
     unit: float                 # of the whole numbers in which means are taken
-    y: np.ndarray               # cells of the two pieces
+    y: np.ndarray               # cells of the two pieces, a table that may be on the device
     own: np.ndarray             # the variance of the noise of each, as a multiple of the average
     side: np.ndarray            # whether they are of the second one
     others: object              # gives the cells of all other pieces
     middle: np.ndarray
     axis: np.ndarray
     length: float
-    along: np.ndarray           # where the cells of the two pieces are on the line, in this order
-    order: np.ndarray
-    width: float                # the mean squared distance of the cells of the two pieces from the line
+    on: np.ndarray              # where the cells of the two pieces are on the line
+    width: float                # and their mean squared distance from it
+
+    @cached_property
+    def order(self):
+        return argsort(self.on, device="cuda" if on_device(self.y) else "cpu")
+
+    @cached_property
+    def along(self):
+        return self.on[self.order]
 
     @cached_property
     def beside(self):
         """The cells of all other pieces in the order in which they lie along the line, and where that is."""
         z = self.others()
-        place = (z - self.middle[0]) @ self.axis
+        place = beside(z, self.axis, self.middle[0])[0]
         by = np.argsort(place, kind="stable")
-        return z[by], place[by]
+        return take(z, by), place[by]
 
     def cut(self, count):
         """The emptiest slice across the line with so many cells of the two pieces: these, and where it begins and ends."""
         left, right = self.along[:-count - 1], self.along[count + 1:]
         wide = (right - left) * ((left + right >= 0) & (left + right <= 2 * self.length))
         t = int(np.argmax(wide))
-        return (self.y[self.order[t + 1:t + 1 + count]], left[t], right[t]) if wide[t] > 0 else None
+        return (take(self.y, self.order[t + 1:t + 1 + count]), left[t], right[t]) if wide[t] > 0 else None
 
     def even(self, cuts, n):
         """The widest of these slices that holds nothing of the two sides. There the cells lie evenly. A slice that reaches into a side holds a thinner one that
@@ -577,9 +524,9 @@ class _Line:
         other, place = self.beside
         others = other[np.searchsorted(place, left, side="right"):np.searchsorted(place, right, side="left")]
         center, here = (_mean(inner, self.unit), _crossing(inner, self.axis, self.unit)) if count else (self.middle[0], np.zeros(inner.shape[1]))
-        own, near = (_across(z - center, self.axis) for z in (inner, others))
+        own, near = (beside(z, self.axis, center)[1] for z in (inner, others))
         across = float(near.min()) * SAME if len(near) else np.inf
-        few = np.count_nonzero(own < across), sum(np.count_nonzero(_across(z - here, self.axis) < self.width) for z in (inner, others))
+        few = np.count_nonzero(own < across), sum(np.count_nonzero(beside(z, self.axis, here)[1] < self.width) for z in (inner, others))
         return few, float(right - left) / 2, (across, self.width)
 
 
@@ -596,7 +543,7 @@ class Looks:
     """
 
     def __init__(self, cells, plan, k, *, cp=None):
-        self.cells, self.plan, self.k, self.n = cells, plan, k, len(cells.x)
+        self.cells, self.plan, self.k, self.n = cells, plan, k, len(cells.table)
         self.small = plan.size.min(axis=1)
         self.batches, self.last = None, (None, None)
         if cp is not None:
@@ -611,35 +558,24 @@ class Looks:
         return self.last[1]
 
     def _line(self, r):
-        x, basin, number, (first, middle, last) = self.cells.x, self.cells.basin, self.plan.number, self.plan.edge[r]
-        i, j = self.plan.between[r]
-        point, count = (x[i] + x[j]) / 2, 2 * int(self.small[r])
+        x, basin, number, (first, middle, last) = self.cells.table, self.cells.basin, self.plan.number, self.plan.edge[r]
+        point, count = host(take(x, self.plan.between[r])).sum(axis=0) / 2, 2 * int(self.small[r])
         found = self.batches[0].ball(r) if self.batches else None
-        if found is None:
-            own = (number >= first) & (number < last)
-            if self.plan.size[r].sum() <= 4096:
-                by, start = self.cells.places
-                d = squared_norm(x[np.concatenate([by[start[b]:start[b + 1]] for b in np.flatnonzero(own)])] - point)
-                squared = float(np.partition(d, count - 1)[count - 1]) / SAME
-            else:
-                squared = self.cells.reach(point, count, own)
-            found = squared, self.cells.within(point, squared, small=count // 2)
-        squared, ball = found
+        squared, ball = self.cells.ball(point, count, (number >= first) & (number < last)) if found is None else found
         group = number[basin[ball]]
         own = (group >= first) & (group < last)
-        y, side = x[ball[own]] - point, group[own] >= middle
+        at, side = ball[own], group[own] >= middle
         if side.all() or not side.any():
             return None
-        unit = _unit(squared, mean_bits(self.n))
-        middle = np.stack([_mean(y[part], unit) for part in (~side, side)])
+        y, unit = _around(x, at, point), _unit(squared, mean_bits(self.n))
+        middle = np.stack([_mean(y, unit, part) for part in (~side, side)])
         length = float(np.linalg.norm(middle[1] - middle[0]))
         if not length > 0:
             return None
         axis = (middle[1] - middle[0]) / length
-        along = (y - middle[0]) @ axis
-        order = np.argsort(along, kind="stable")
-        noisy = np.ones(len(y)) if self.cells.own is None else self.cells.own[ball[own]]        # their own noise, not the mask of these cells
-        return _Line(squared, unit, y, noisy, side, lambda: x[ball[~own]] - point, middle, axis, length, along[order], order, float(_across(y - middle[0], axis).mean()))
+        on, across = beside(y, axis, middle[0])
+        noisy = np.ones(len(y)) if self.cells.own is None else self.cells.own[at]               # their own noise, not the mask of these cells
+        return _Line(squared, unit, y, noisy, side, lambda: _around(x, ball[~own], point), middle, axis, length, on, float(across.mean()))
 
     def levels(self, r):
         """The numbers of cells in the slices."""
@@ -659,21 +595,22 @@ class Looks:
         if line is None:
             return few.ravel(), most.ravel()
         few, most = few.copy(), most.copy()
-        x, peak, (first, last) = self.cells.x, self.plan.peak[r, c], self.plan.edge[r, c:c + 2]
+        x, (first, last) = self.cells.table, self.plan.edge[r, c:c + 2]
+        peak = host(take(x, self.plan.peak[r, c:c + 1]))[0]
         z = self.batches[c].summit(r, line.squared) if self.batches else None
         if z is None:
-            z = self.cells.within(x[peak], line.squared, small=int(self.small[r]))
+            z = self.cells.within(peak, line.squared)
             group = self.plan.number[self.cells.basin[z]]
             z = z[(group >= first) & (group < last)]
-        z = x[z] - x[peak]
+        z = _around(x, z, peak)
         direction = _axis(z, line.squared)
-        from_peak = np.abs(z @ direction)
+        from_peak = np.abs(beside(z, direction)[0])
         for t, count in enumerate(levels):
             found = line.slice(count)
             if found is not None:
                 few[:, t], half, across = found
-                inner = z[from_peak <= half * SAME]
-                off = _across(inner - _mean(inner, line.unit), direction)
+                inner = take(z, np.flatnonzero(from_peak <= half * SAME))
+                off = beside(inner, direction, _mean(inner, line.unit))[1]
                 most[:, t] = [np.count_nonzero(off < a) - 1 for a in across]
         return few.ravel(), most.ravel()
 
@@ -715,16 +652,15 @@ class Looks:
         each other, in steps of two, to as wide as the pieces. All widths count alike. A narrow tube could have been laid in as many places as the slice holds
         times its own cells, and somewhere among strays there is always a way: so the odds of a way are divided by that number.
         """
-        on = (line.y - line.middle[0]) @ line.axis
         center, width, found = line.middle[0], np.inf, []
         if len(between):
             center = _crossing(between, line.axis, line.unit)
-            width = float(_across(between[_nearer(_across(between, line.axis))] - center, line.axis).mean())
+            width = float(beside(between, line.axis, center)[1][_nearer(beside(between, line.axis)[1])].mean())
             width = max(width, len(center) / line.unit**2)      # The center is given in whole numbers of a unit.
-        far, away = _across(line.y - center, line.axis), _across(between - center, line.axis)
+        far, away = beside(line.y, line.axis, center)[1], beside(between, line.axis, center)[1]
         while True:
             near = far <= width
-            found.append((*self._shadow(line, on, near), len(between) / max(np.count_nonzero(away <= width), 1)))
+            found.append((*self._shadow(line, near), len(between) / max(np.count_nonzero(away <= width), 1)))
             if near.all():
                 break
             width = max(2 * width, float(far[~near].min()))     # Every tube holds more cells than the one before.
@@ -741,14 +677,13 @@ class Looks:
         odds = np.minimum(odds + np.log(np.maximum(places, 1.0)), 700.0)
         return float(np.log(len(odds)) - logsumexp(-odds))
 
-    def _shadow(self, line, on, near):
-        """Where these cells are on the line, how far scatter carries them along it, in shares of its length, for each kind of cells, and the kind of every
-        cell. `on` holds where every cell is on the line.
+    def _shadow(self, line, near):
+        """Where these cells are on the line, how far scatter carries them along it, in shares of its length, for each kind of cells, and the kind of every cell.
 
         Scatter carries cells over the edges of a gap no farther than the cells of either side spread along the line, and no farther than noise that would
         explain their spread across it. A cell with more noise is carried farther: cells whose variance is the same but for a factor of two are of one kind.
         """
-        edge = (len(line.axis) + 1) / line.unit                 # A knot of copies is its own middle, not between the two, whichever way that is rounded.
+        on, edge = line.on, (len(line.axis) + 1) / line.unit    # A knot of copies is its own middle, not between the two, whichever way that is rounded.
         between = near & (on > edge) & (on < line.length - edge)
         spread, noise = [], self.cells.noise @ line.axis**2
         rest = self.cells.noise.sum() - noise
@@ -759,22 +694,31 @@ class Looks:
                     continue
                 spread.append(float(np.mean(from_middle[side]**2)) / level)
                 if rest > EPS * noise:
-                    y = line.y[side]
-                    spread.append(float(_across(y - y.mean(axis=0), line.axis).sum()) / max(len(y) - 1, 1) * noise / rest / level)
+                    spread.append(_scatter(line.y, line.axis, side) * noise / rest / level)
         own = line.own[between]
         kind = np.maximum(np.rint(np.log2(own)), 0).astype(np.int64)
         many = np.maximum(np.bincount(kind), 1)
         return on[between] / line.length, np.sqrt(min(spread, default=noise) * np.bincount(kind, own) / many) / line.length, kind
 
 
-def _across(off, axis):
-    """Squared distance from an axis."""
-    return squared_norm(off) - (off @ axis)**2
+def _around(x, rows, point):
+    """These cells as seen from a point."""
+    if on_device(x):
+        return scaled(take(x, rows), less=point, own=True)
+    z = np.empty((len(rows), x.shape[1]))
+    share(lambda sl: np.subtract(x[rows[sl]], point, out=z[sl]), pieces(*z.shape))
+    return z
+
+
+def _scatter(z, axis, part):
+    """The variance of the cells marked in `part` across this axis, in all directions together."""
+    count = np.count_nonzero(part)
+    return float(beside(z, axis, sums(z, weight=part.astype(float)) / count)[1][part].sum()) / max(count - 1, 1)
 
 
 def _crossing(z, axis, unit):
     """Where a way crosses a slice: the mean of those of its cells that are nearer to the line through the pass than they are on average."""
-    return _mean(z[_nearer(_across(z, axis))], unit)
+    return _mean(z, unit, _nearer(beside(z, axis)[1]))
 
 
 def _nearer(off):
@@ -799,6 +743,50 @@ class Groups:
     @property
     def leaves(self):
         return len(self.size) - len(self.left)
+
+    @property
+    def close(self):
+        """How close bounds on the bits of every node have to be: two standard errors to either side of the best estimate that n cells allow. What one cell tells
+        about two normal views that share so many bits varies by sqrt(1 - 4^-bits) log2(e), which is 1.25 for a single bit."""
+        return 4 * np.sqrt(3 / 4) * np.log2(np.e) / np.sqrt(self.size)
+
+    @property
+    def entropy(self):
+        """The entropy of the pieces inside every node given that its own merge is open, each earlier merge counted by its `way`."""
+        m = self.leaves
+        places = np.zeros(len(self.size))
+        places[:m] = np.bincount(self.label, minlength=m)
+        mean, given = np.zeros(len(self.size)), np.zeros(len(self.size))
+        for q, (one, two, w) in enumerate(zip(self.left, self.right, self.way)):
+            v = m + q
+            places[v] = places[one] + places[two]
+            if places[v] > 0:
+                p = places[one] / places[v]
+                step = -(p * np.log2(p) + (1.0 - p) * np.log2(1.0 - p)) if 0.0 < p < 1.0 else 0.0
+                sub = (places[one] * mean[one] + places[two] * mean[two]) / places[v]
+                mean[v] = sub + w * step
+                given[v] = sub + step
+        return given
+
+    def guessed(self, known):
+        """For every node what is known of it, or else of the smallest one that holds it, or if there is none of the largest inside that. NaN is not known."""
+        held, inside = known.copy(), known.copy()
+        span = np.where(np.isnan(known), -1.0, self.size)
+        joined = list(zip(range(self.leaves, len(self.size)), self.left, self.right))
+        for v, *both in reversed(joined):
+            for u in both:
+                if np.isnan(held[u]):
+                    held[u] = held[v]
+        for v, one, two in joined:
+            if np.isnan(inside[v]):
+                pick = one if (span[one], -one) >= (span[two], -two) else two
+                span[v], inside[v] = span[pick], inside[pick]
+        out = np.where(np.isnan(held), inside, held)
+        for v, *both in reversed(joined):
+            for u in both:
+                if np.isnan(out[u]):
+                    out[u] = out[v]
+        return np.nan_to_num(out)
 
     def pieces(self, node):
         stack, found = [node], []
@@ -831,8 +819,9 @@ def _landscape(x, k, device, near):
         if result is not None:
             rank, basin, found, separate = result
             if separate is not None:
-                found += [(i, j, int(basin[i]), int(basin[j])) for _, i, j in _bridges(x, separate, device=device)]
+                found += [(i, j, int(basin[i]), int(basin[j])) for _, i, j in _bridges(host(x), separate, device=device)]
             return rank, basin, found
+    x = host(x)
     rank, basin, at, p, q = _basins(neighborhood(x, k, device=device, near=near))
     return rank, basin, _passes(x, basin, at, p, q, device=device)
 
@@ -876,7 +865,7 @@ def _own_noise(projection):
         return None
     weight = np.where(v > 0.0, np.minimum(1.0, noise / np.where(v > 0.0, v, noise))**2 / np.maximum(v, noise), 0.0)
     weight[:2] = 0.0
-    power, energy = weight * v, np.einsum("ij,ij,j->i", x, x, weight)
+    power, energy = weight * v, norms(x, weight)
     mean, spread = energy.mean(), energy.var()
     if not spread > 0:
         return None
@@ -898,12 +887,12 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
     x = projection.metric()
     k = min(n - 1, int(np.ceil(np.log2(n))))
     rank, basin, found = _landscape(x, k, device, near)
-    roots, basin, count = np.unique(basin, return_inverse=True, return_counts=True)
+    roots, basin, count = numbered(basin)
     m, way = len(roots), np.ones(len(found))
     if m > 1:
         found = np.column_stack((np.array(found)[:, :2], np.searchsorted(roots, np.array(found)[:, 2:]))).tolist()
         # In these coordinates the variance of the noise is proportional to the reliability.
-        cells = _Cells(x, projection.reliability[projection.reliability > 0], basin, device=device, own=_own_noise(projection))
+        cells = _Cells(x, projection.reliability[projection.reliability > 0], basin, own=_own_noise(projection))
         pieces, cp = _Pieces(count, roots, rank), None if near is None or near.packed is None else near.packed.cp
 
         def looks(passes):
@@ -927,10 +916,10 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
         for r in dips:
             way[r] = looks([found[r]]).way(0)
         if cp is not None:
-            from ._cosine import _release_unused
+            from .device import release_unused
 
             planned = cells = None                              # the cells on the device
-            _release_unused()
+            release_unused()
     # Join the pieces again, the surest way first.
     sure = [p[2:] for p, w in zip(found, way) if w == 1]
     a, b = np.array(sure, dtype=np.int64).reshape(-1, 2).T
@@ -959,7 +948,7 @@ def together(trees) -> Groups:
         [t.way for t in trees], [t.size[:t.leaves] for t in trees] + [t.size[t.leaves:] for t in trees])))
 
 
-def averaged(forest: Groups, share, refine, *, decide=1.0):
+def averaged(forest: Groups, share, refine, time=None, *, decide=1.0):
     """Bounds on the evidence at every piece, averaged over all levels of doubt.
 
     At level c every way is cut that exists with a probability below c, and a piece has the evidence of the group that holds it then. The average over all
@@ -973,7 +962,9 @@ def averaged(forest: Groups, share, refine, *, decide=1.0):
     piece.
 
     `refine(node)` returns ever tighter bounds on the bits two views share inside one group, and the best estimate so far. n cells cannot be told apart by
-    more than log2(n) bits, which bounds a group not looked at yet. Groups are refined until every piece is decided. Returns both bounds and the estimate.
+    more than log2(n) bits, which bounds a group not looked at yet. Groups are refined until every piece is decided, or its bounds are as close as the bits of
+    all its groups can be known (`Groups.close`), those first that may tell most for the `time(node)` that it takes. Returns both bounds and the estimate, in
+    which a group that was never looked at shows as much as its nearest relative (`Groups.guessed`).
     """
     m, total = forest.leaves, len(forest.size)
     inner = m + np.argsort(-forest.way, kind="stable")
@@ -996,13 +987,15 @@ def averaged(forest: Groups, share, refine, *, decide=1.0):
         np.put_along_axis(more, by, most, axis=1)
         return step[rows, None] * np.log2(1 + more)
 
-    lo, hi, best = np.zeros(total), np.where(forest.size < 4, 0.0, np.log2(np.maximum(forest.size, 1.0))), np.zeros(total)
+    close = step @ forest.close[group]
+    lo, hi = np.zeros(total), np.where(forest.size < 4, 0.0, np.log2(np.maximum(forest.size, 1.0)))
+    best = np.where(hi > 0, np.nan, 0.0)        # not looked at yet
     lower, upper = shared(lo, slice(None)), shared(hi, slice(None))
     while True:
         a, b = lower.sum(axis=0), upper.sum(axis=0)
-        waiting = (a < decide) & (b >= decide) & (b - a > 1.0 / len(forest.label))
+        waiting = (a < decide) & (b >= decide) & (b - a > close)
         if not waiting.any():
-            return a, b, np.clip(shared(best, slice(None)).sum(axis=0), a, b)
+            return a, b, np.clip(shared(forest.guessed(best), slice(None)).sum(axis=0), a, b)
         # The group in whose rows most is still open for the cells that wait. If their own groups are known, others decide, but none that surely shows more
         # than they do: it counts for them either way.
         open_ = (upper - lower) * waiting * forest.size[:m]
@@ -1010,6 +1003,8 @@ def averaged(forest: Groups, share, refine, *, decide=1.0):
         if not gain.any():
             row = np.r_[0.0, np.cumsum(open_.sum(axis=1))]
             gain = (row[end] - row[begin]) * forest.size * (hi > lo) * (lo < hi[group[open_ > 0]].max())
+        if time is not None:
+            gain[gain > 0] /= [time(v) for v in np.flatnonzero(gain > 0)]
         # Equal unanswered mass has no preferred component. Refining one
         # tie and exiting early gives a different estimate when reversing
         # two groups of the same size, even if both decisions agree.

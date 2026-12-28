@@ -13,6 +13,7 @@ from .device import action
 from .field import Velocity
 from .geometry import EPS, Projection, blocks, dense
 from .graph import Neighborhood, Transfer
+from .tables import host
 
 
 @dataclass(frozen=True)
@@ -59,9 +60,9 @@ def ordinal_evidence(u, label):
 
 def tangent(graph: Transfer, u, scores, *, device: str = "cpu"):
     """Local sum of clock displacement times coordinate displacement."""
-    from ._transit import Final
+    from ._resident import Resident
 
-    p = action(graph.walk if device == 'cuda' and isinstance(graph, Final) else graph.p, device)
+    p, scores = graph if isinstance(graph, Resident) else action(graph.p), host(scores)
     drift = p @ u - u
     out = np.empty_like(scores)
     for sl in blocks(scores.shape[1], len(u)):
@@ -234,17 +235,14 @@ def velocity_evidence(
             return NEUTRAL
         f_use = field[idx] * w_pos[:, None]
         ord_use = projection.order[idx]
-        s_use = projection.scores[idx] * w_pos[:, None]
+        s_use = host(projection.scores)[idx] * w_pos[:, None]
     else:
         f_use = field
         ord_use = projection.order
-        s_use = projection.scores
-    # Row-normalize tangent and velocity to unit vectors identically to _spatial_block_pvalue
-    # so high-norm outlier velocity cells cannot flip alignment sign (exact orthogonal invariance).
+        s_use = host(projection.scores)
     if weights is not None:
         w_row = w_pos
         f_raw = np.asarray(field[idx], dtype=np.float64)
-        # Check non-zero weighted tangent field
         if float(np.linalg.norm(f_use)) <= np.sqrt(EPS) * max(1.0, float(np.linalg.norm(s_use))):
             return NEUTRAL
     else:
@@ -277,11 +275,12 @@ def velocity_evidence(
         v_blk = dense(velocity[:, sl])[ord_keep]
         v_blk *= inv_v[:, None]
         cross[:, sl] = f_unit.T @ v_blk
+    field_norm = float(np.linalg.norm(f_unit))
     alignment = float(np.einsum("ij,ji->", cross, projection.axes))
     triangular = np.linalg.qr(projection.axes, mode="r")
     singular = np.linalg.svd(triangular @ cross, compute_uv=False)
     total = float(singular.sum())
-    if total <= np.sqrt(EPS) * max(1.0, float(np.linalg.norm(f_unit)) * max(1.0, float(np.linalg.norm(cross)))):
+    if total <= np.sqrt(EPS) * max(1.0, field_norm * max(1.0, float(np.linalg.norm(cross)))):
         return NEUTRAL
     bound = _haar_bound(singular, alignment, d)
     sgn = float(np.sign(alignment))
@@ -421,14 +420,12 @@ def flow(
     At a single cell they are mostly noise; `local` averages them over tracts.
     """
     from ._motion import Tracts
-    from ._transit import Final
+    from ._resident import Resident
 
-    if factored and device == 'cuda' and isinstance(graph, Final) and isinstance(local, Tracts):
-        result = graph.displacement(u, projection.scores, projection.order, local)
-        if result is not None:
-            transport, drift = result
-            transport *= beta * float(projection.scale) / 2
-            return Velocity(transport, projection.axes), projection.inverse_rows(beta * drift)
+    if factored and isinstance(graph, Resident) and isinstance(local, Tracts):
+        transport, drift = graph.displacement(u, projection.scores, projection.order, local)
+        transport *= beta * float(projection.scale) / 2
+        return Velocity(transport, projection.axes), projection.inverse_rows(beta * drift)
     transport, drift = tangent(graph, u, projection.scores, device=device)
     if local is not None:
         transport, drift = local.average(transport), local.average(drift)
@@ -474,6 +471,7 @@ def circular_tangent(graph: Transfer, theta, scores):
     dth, _, _, _ = circular_step_stats(graph, theta)
     q_mat = sparse.csr_matrix((p.data * dth, p.indices, p.indptr), shape=p.shape)
     drift = np.asarray(q_mat.sum(axis=1)).ravel()
+    scores = host(scores)
     out = np.empty_like(scores, dtype=np.float64)
     for sl in blocks(scores.shape[1], n):
         x = scores[:, sl]

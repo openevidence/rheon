@@ -8,15 +8,16 @@ sphericity after estimating memberships from the same observations.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cached_property, reduce
 import math
 
 import numpy as np
 from scipy.spatial.distance import cdist
 from scipy.special import digamma, expit, gammaln, polygamma
 
-from .device import cuda_array, share, upload
+from .device import share
 from .geometry import EPS, blocks, squared_norm
+from .tables import beyond, cross, host, norms, on_device, products, scaled, sums, take
 
 
 def _scale(values, n, features):
@@ -33,17 +34,18 @@ def _scale(values, n, features):
 
 def _corners(x, rank):
     """Successive extremes normal to the affine hull of earlier choices."""
-    y = x[:, :rank].copy()
+    y = scaled(x, columns=np.arange(rank))
     indices = []
     for j in range(rank + 1):
-        i = np.argmax(squared_norm(y))
+        i = int(np.argmax(norms(y)))
         indices.append(i)
+        row = host(take(y, np.array([i])))[0]
         if j:
-            axis = y[i] / np.linalg.norm(y[i])
-            y -= np.outer(y @ axis, axis)
+            axis = row / np.linalg.norm(row)
+            y = products(y, np.eye(rank) - np.outer(axis, axis))
         else:
-            y -= y[i]
-    return x[indices], np.ones(rank + 1) / (rank + 1)
+            y = scaled(y, less=row, own=True)
+    return host(take(x, np.array(indices))), np.ones(rank + 1) / (rank + 1)
 
 
 def _moments(x, power, noise):
@@ -53,22 +55,32 @@ def _moments(x, power, noise):
     centers are orthogonal up to their masses. Subtract the two noise
     pairings with the constant coordinate before diagonalizing.
     """
-    z = np.column_stack((np.ones(len(x)), x[:, :len(power)] / np.sqrt(power)))
-    u = z[np.argmax(squared_norm(z))].copy()
-    u[0] = 0.0
+    z = scaled(x, 1 / np.sqrt(power), columns=np.arange(len(power)))
+    u = np.r_[0.0, host(take(z, np.array([np.argmax(norms(z))])))[0]]
     cov = np.r_[0.0, noise / power]
-    first = np.eye(1, len(u)).ravel()
-    moment = (z.T * (z @ u)) @ z / len(x)
-    moment -= np.outer(first, u * cov)
-    moment -= np.outer(u * cov, first)
+    weight, moment = host(products(z, u[1:, None]))[:, 0], np.empty((len(u), len(u)))
+    moment[0, 0], moment[0, 1:], moment[1:, 1:] = weight.sum(), sums(z, weight=weight), cross(scaled(z, rows=weight), z)
+    moment[1:, 0] = moment[0, 1:]
+    moment /= len(x)
+    moment[0] -= u * cov
+    moment[:, 0] -= u * cov
     _, axes = np.linalg.eigh(moment)
-    p = (z @ axes)**2
-    p /= p.sum(axis=1)[:, None]
-    mass = p.sum(axis=0)
-    return (p.T @ x) / mass[:, None], mass / len(x)
+    p = _shares(products(z, axes[1:]), axes[0])
+    mass = sums(p)
+    return cross(p, x) / mass[:, None], mass / len(x)
 
 
-def _posterior(x, scaled, bias, log_prior, *, xp=np):
+def _shares(x, more):
+    """(x + more)² over its sum in every row."""
+    if on_device(x):
+        from ._centers import shares
+
+        return shares(x, more)
+    x = (x + more)**2
+    return x / x.sum(axis=1)[:, None]
+
+
+def _posterior(x, by, bias, log_prior):
     """One exponential per cell and center, including very unlikely centers.
 
     Subtract the best geometric score per cell before adding log prior:
@@ -79,19 +91,19 @@ def _posterior(x, scaled, bias, log_prior, *, xp=np):
     @ A lies between one and the number of centers. A/s thus keeps the
     relative cell weights for a center's mean without dividing by exp(c).
     """
-    a = scaled @ x.T
+    a = by @ x.T
     a += bias[:, None]
-    best = xp.amax(a, 0)
+    best = np.amax(a, 0)
     a -= best
     a += log_prior[:, None]
-    peak = xp.amax(a, 0)
+    peak = np.amax(a, 0)
     a -= peak
-    shift = xp.amax(a, 1)
+    shift = np.amax(a, 1)
     a -= shift[:, None]
-    xp.exp(a, out=a)
-    s = xp.exp(shift) @ a
+    np.exp(a, out=a)
+    s = np.exp(shift) @ a
     a /= s
-    return (best + (peak + xp.log(s))).sum(), shift, a
+    return (best + (peak + np.log(s))).sum(), shift, a
 
 
 def _probabilities(p):
@@ -99,7 +111,7 @@ def _probabilities(p):
     return (p if live.all() else p[live]).T
 
 
-def _climb(step, centers, log_prior, n, xp=np):
+def _climb(step, centers, log_prior, n):
     """The state of a mixture from which the last step gained anything, and the log likelihood, by the EM algorithm.
 
     Every step goes on along the one before, as far as Nesterov's rule has it. If that loses likelihood, the next one begins where the last one ended.
@@ -107,7 +119,7 @@ def _climb(step, centers, log_prior, n, xp=np):
     last, since, end, found = -np.inf, 0, (centers, log_prior), None
     while True:
         likelihood, *new = step(centers, log_prior)
-        good = bool(np.isfinite(float(likelihood))) and all(bool(xp.all(xp.isfinite(arr))) for arr in new)
+        good = bool(np.isfinite(float(likelihood))) and all(bool(np.all(np.isfinite(arr))) for arr in new)
         if (not good or not (likelihood >= last)) and since:
             (centers, log_prior), since = end, 0
             continue
@@ -121,40 +133,18 @@ def _climb(step, centers, log_prior, n, xp=np):
             centers, log_prior = (b + beta * (b - a) for a, b in zip(end, new))
         else:
             centers, log_prior = new
-        if not (bool(xp.all(xp.isfinite(centers))) and bool(xp.all(xp.isfinite(log_prior)))):
+        if not (bool(np.all(np.isfinite(centers))) and bool(np.all(np.isfinite(log_prior)))):
             centers, log_prior = new
             since = 0
         else:
             since = since + 1
         log_prior = log_prior - log_prior.max()
-        log_prior -= xp.log(xp.exp(log_prior).sum())
+        log_prior -= np.log(np.exp(log_prior).sum())
         end = new
 
 
-def _fit_cuda(x, noise, centers, prior, xp):
-    """The same iteration as _fit on the device."""
-    def array(a):
-        if hasattr(xp, "as_tensor"):
-            return xp.as_tensor(a, dtype=xp.float64, device="cuda")
-        return upload(xp, a)
-
-    def table(means, log_prior):
-        return _posterior(y, means / noise, -(means * means).sum(axis=1) / (2 * noise), log_prior, xp=xp)
-
-    def step(means, log_prior):
-        likelihood, shift, a = table(means, log_prior)
-        mass = a.sum(axis=1)
-        return likelihood.item(), (a @ y) / mass[:, None], shift + xp.log(mass) - math.log(len(x))
-
-    y = array(x)
-    found, likelihood = _climb(step, array(centers), xp.log(array(prior)), len(x), xp)
-    _, shift, a = table(*found)
-    a *= xp.exp(shift)[:, None]
-    return _probabilities(a.get() if hasattr(a, "get") else a.cpu().numpy()), likelihood / len(x)
-
-
-def _statistics(x, scaled, bias, log_prior):
-    likelihood, shift, a = _posterior(x, scaled, bias, log_prior)
+def _statistics(x, by, bias, log_prior):
+    likelihood, shift, a = _posterior(x, by, bias, log_prior)
     return likelihood, shift, a.sum(axis=1), a @ x
 
 
@@ -173,44 +163,42 @@ def _pieces(n, k):
     return list(blocks(n, 32 * k))
 
 
-def _fit(x, noise, centers, prior, *, device="cpu"):
+def _fit(x, noise, centers, prior):
     """Fit a common-variance mixture until likelihood gain is unresolved.
 
     A component may have positive mass smaller than a double. Factor
     its scale out before forming its conditional mean.
     """
-    if device == "cuda":
-        xp = cuda_array(device)
-        if xp is None:
-            import torch as xp
-            out_of_memory = xp.cuda.OutOfMemoryError
-        else:
-            out_of_memory = xp.cuda.memory.OutOfMemoryError
-        try:
-            return _fit_cuda(x, noise, centers, prior, xp)
-        except out_of_memory:
-            # Large membership tables need not fit on the GPU.
-            pass
     n, k = len(x), len(centers)
-    pieces = _pieces(n, k)
 
     def given(centers, log_prior):
         return centers / noise, -squared_norm(centers) / (2 * noise), log_prior
 
     def step(centers, log_prior):
-        state, stats = given(centers, log_prior), None
-        for part in share(lambda sl: _statistics(x[sl], *state), pieces):
-            stats = part if stats is None else _combine(stats, part)
-        likelihood, shift, mass, moment = stats
+        likelihood, shift, mass, moment = statistics(*given(centers, log_prior))
         return likelihood, moment / mass[:, None], shift + np.log(mass) - math.log(n)
+
+    if on_device(x):
+        from ._centers import Posteriors
+
+        table = Posteriors(x, k)
+        statistics, memberships = table.statistics, table.memberships
+    else:
+        pieces = _pieces(n, k)
+
+        def statistics(*state):
+            return reduce(_combine, share(lambda sl: _statistics(x[sl], *state), pieces))
+
+        def memberships(*state):
+            p = np.empty((k, n))
+            for sl in blocks(n, k):
+                _, shift, a = _posterior(x[sl], *state)
+                np.multiply(a, np.exp(shift)[:, None], out=p[:, sl])
+            return _probabilities(p)
 
     # Only the posteriors of the last state are written out, not a table at every step.
     found, likelihood = _climb(step, centers, np.log(prior), n)
-    p, state = np.empty((k, n)), given(*found)
-    for sl in blocks(n, k):
-        _, shift, a = _posterior(x[sl], *state)
-        np.multiply(a, np.exp(shift)[:, None], out=p[:, sl])
-    return _probabilities(p), likelihood / n
+    return memberships(*given(*found)), likelihood / n
 
 
 def _log_density(gap, width, length):
@@ -234,14 +222,23 @@ def _log_density(gap, width, length):
     return shape * np.log(rate) - gammaln(shape) + (shape - 1) * log_gap - rate * gap + gap
 
 
-def _quadratic_variance(dist, p):
-    """Sum of the within-site variances of squared distances to centers."""
-    mean = np.sum(p * dist, axis=1)
-    return np.sum(p * (dist - mean[:, None])**2)
+def _spread(x, p, centers, share, between):
+    """Sums over all cells: how much the squared distance to a center varies with the center, once with a `share` for every axis and once with one for all;
+    and the mean of the latter times the mean squared distance from that center to the others."""
+    if on_device(x):
+        from ._centers import spread
+
+        return spread(x, p, centers, share, between)
+
+    def variance(dist):
+        mean = np.sum(p * dist, axis=1)
+        return np.sum(p * (dist - mean[:, None])**2)
+    dist, root = cdist(x, centers, "sqeuclidean"), np.sqrt(share)
+    return variance(cdist(x * root, centers * root, "sqeuclidean")), variance(dist), np.sum(p * dist * (p @ between))
 
 
 def _shape_correction(x, means, p, shared, values):
-    """Second-order correction for averaging log(AM/GM) over assignments.
+    """Second-order correction for averaging log(AM/GM) over assignments, from coordinates in which the scatter along every axis is one.
 
     With S the scatter from one assignment and T its mean, the trace
     term contributes -Var(tr S) / (2 tr(T)^2). For the determinant the
@@ -250,15 +247,9 @@ def _shape_correction(x, means, p, shared, values):
     At a site, contract pairs of outer products uu' and vv' via
     2 u'v = |u|^2 + |v|^2 - |u-v|^2. No site-by-center-by-axis tensor.
     """
-    raw = cdist(x, means, "sqeuclidean") / values.sum()
-    trace = _quadratic_variance(raw, p)
-    scale = np.sqrt(values)
-    centers = means / scale
-    dist = cdist(x / scale, centers, "sqeuclidean")
-    between = cdist(centers, centers, "sqeuclidean")
-    det = (_quadratic_variance(dist, p) / 2
-           + np.sum(p * dist * (p @ between))
-           - np.sum(shared * between**2) / 4)
+    between = cdist(means, means, "sqeuclidean")
+    trace, whole, both = _spread(x, p, means, values / values.sum(), between)
+    det = whole / 2 + both - np.sum(shared * between**2) / 4
     return (det / len(values) - trace) / 2
 
 
@@ -275,11 +266,11 @@ def _weight(x, p, features):
     width = min(d, n - p.shape[1])
     if width < 2:
         return 0.5  # No shape statistic in one dimension: equal prior weights.
-    mass = p.sum(axis=0)
-    means = (p / mass).T @ x
-    shared = p.T @ p
-    residual = x - p @ means
-    scatter = residual.T @ residual
+    mass = sums(p)
+    means, shared = cross(p, x) / mass[:, None], cross(p, p)
+    residual = beyond(x, p, means)
+    scatter = cross(residual, residual)
+    del residual
     # The covariance of the uncertain center is the missing part of
     # total within-group scatter. Add positive terms, even for near ties.
     for j in range(len(means) - 1):
@@ -290,9 +281,9 @@ def _weight(x, p, features):
     if values[0] <= 0:
         return 0.0  # Singular within-group law: GM/AM vanishes.
     gap = np.log(values.mean()) - np.mean(np.log(values))
-    gap += _shape_correction(x @ axes, means @ axes, p, shared, values)
-    z = p / np.sqrt(mass)
-    gram = z.T @ z
+    axes /= np.sqrt(values)
+    gap += _shape_correction(products(x, axes), means @ axes, p, shared, values)
+    gram = shared / np.sqrt(np.outer(mass, mass))
     trace = n - gram.trace()
     square = n - 2 * gram.trace() + np.sum(gram**2)
     length = max(features, trace**2 / square)
@@ -301,57 +292,67 @@ def _weight(x, p, features):
 
 @dataclass
 class Condition:
-    membership: np.ndarray
+    membership: np.ndarray      # or a table on the device
     weight: float
 
     @cached_property
     def basis(self):
         """For memberships P let R = I - P diag(1'P)^(-1) P'. On the centered subspace R = I - V V'. This is V."""
-        v = self.membership / np.sqrt(self.membership.sum(axis=0))
-        return v - v.mean(axis=0)
+        v = scaled(self.membership, 1 / np.sqrt(sums(self.membership)))
+        return scaled(v, less=sums(v) / len(v), own=True)
+
+    @cached_property
+    def shared(self):
+        """The products of its columns."""
+        return cross(self.basis, self.basis)
 
     def within(self, walk):
-        """This walk A from within centers, R^(1/2) A R^(1/2), of which the part along R itself has no direction.
-
-        R is a positive contraction, so the modes left out add no more to trace and norm than before, but for the products of what V has of them and of the
-        kept ones.
-        """
-        v, z, w = self.basis, walk.modes.shadow, walk.weights
-        h = v.T @ v
-        square = len(v) - 1 - 2 * np.trace(h) + (h * h).sum()
-        gram = walk.modes.gram - z.T @ z
-        length = np.diag(gram) - (z * z).sum(axis=0) + np.sum(z * (h @ z), axis=0)
-        root = np.sqrt(w)
-        slowest = np.linalg.eigvalsh(root[:, None] * gram * root)[-1] if len(w) else 0.0
-        kept = math.sqrt(max(0.0, w @ (z.T @ z)**2 @ w))
-        _, guess, most = (float(x.sum()) for x in walk.modes.taken.bounds(walk.half))
-        squares = float(walk.modes.taken.bounds(2 * walk.half)[2].sum())
-        return replace(
-            walk, trace=float(w @ np.diag(gram)), power=float(w @ gram**2 @ w), flat=float(w @ length), slowest=float(max(0.0, slowest)), room=float(square),
-            more_trace=(max(0.0, walk.more_trace[0] - most), max(0.0, walk.more_trace[1] - guess), walk.more_trace[2]),
-            more_power=(max(0.0, walk.more_power[0] - 2 * squares), walk.more_power[1], walk.more_power[2] + 2 * kept * min(walk.error, most)))
+        """This walk A from within centers, R^(1/2) A R^(1/2), of which the part along R itself has no direction."""
+        m, w = walk.modes, walk.weights
+        if m.within_cache is None:
+            h, z = self.shared, m.shadow
+            gram = m.gram - z.T @ z
+            length = np.diag(gram) - (z * z).sum(axis=0) + np.sum(z * (h @ z), axis=0)
+            m.within_cache = gram, m.gram_square - gram**2, length, float(len(self.membership) - 1 - 2 * np.trace(h) + (h * h).sum()), {}
+        gram, loss, length, room, seen = m.within_cache
+        if walk.half not in seen:
+            root = np.sqrt(w)
+            seen[walk.half] = float(max(0.0, np.linalg.eigvalsh(root[:, None] * gram * root)[-1])) if len(w) else 0.0
+        rest = max(0.0, walk.rest - float(m.taken.at(walk.half).sum()))
+        return replace(walk, trace=float(w @ np.diag(gram)) + rest, power=max(0.0, walk.power - float(w @ loss @ w)),
+                       flat=float(w @ length) + rest, slowest=seen[walk.half], room=room, rest=rest)
 
     def average(self, full, within):
         if self.weight == 1.0:
-            return within  # Avoid zero times an infinite upper bound.
+            return within  # Avoid zero times infinity.
         return (1 - self.weight) * full + self.weight * within
 
 
 class Pieces(Condition):
     """The groups of which a larger one is made. No cell is in more than one of them."""
 
+    def __init__(self, membership, weight, entropy=None):
+        super().__init__(membership, weight)
+        self._entropy = entropy
+
     @classmethod
-    def of(cls, label):
+    def of(cls, label, entropy=None):
         label = np.unique(label, return_inverse=True)[1]
         table = np.zeros((len(label), label.max() + 1))
         table[np.arange(len(label)), label] = 1.0
-        return cls(table, 1.0)
+        return cls(table, 1.0, entropy)
+
+    @cached_property
+    def entropy(self):
+        if self._entropy is not None:
+            return float(self._entropy)
+        share = self.membership.mean(axis=0)
+        return -float(share @ np.log2(share))
 
     def average(self, full, within):
         """Two views that both know the group of a cell share no more by that than the entropy of the groups, however far apart these are. All else that they
         share is shared inside the groups."""
-        share = self.membership.mean(axis=0)
-        return min(full, within - float(share @ np.log2(share)))
+        return min(full, within + self.entropy)
 
 
 def condition(projection, *, device="cpu"):
@@ -364,13 +365,13 @@ def condition(projection, *, device="cpu"):
     if not rank or rank + 1 >= n or noise <= 0:
         return None
     starts = _moments(x, values[:rank] - noise, noise), _corners(x, rank)
-    (p, first), (q, second) = share(lambda start: _fit(x, noise, *start, device=device), starts, None if device == "cpu" else 1)
+    (p, first), (q, second) = share(lambda start: _fit(x, noise, *start), starts, None if device == "cpu" else 1)
     # Break arithmetic ties in start order. A term l_i of the mixture
     # score is at most |x_i|^2 / (2 * noise), so the sum of the absolute
     # terms is at most sum(|x_i|^2 / noise - l_i), even with cancellation.
     # Compare means using the summation errors of both reductions.
     gamma = n * EPS / (1 - n * EPS)
-    energy = np.mean(squared_norm(x)) / noise
+    energy = np.mean(norms(x)) / noise
     if second - first > gamma * (2 * energy - first - second):
         p = q
     del q

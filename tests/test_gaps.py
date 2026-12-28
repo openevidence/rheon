@@ -145,8 +145,7 @@ def test_odds_of_a_lower_density_are_the_mean_over_all_factors(few, many, share)
 def _line(place):
     """A line from 0 to 1 with cells at these places and nothing beside it."""
     n = len(place)
-    return _Line(1.0, 2.0**40, place[:, None], np.ones(n), np.arange(n) >= n // 2, lambda: np.zeros((0, 1)), np.array([[0.0], [1.0]]), np.ones(1), 1.0, place,
-                 np.arange(n), 1.0)
+    return _Line(1.0, 2.0**40, place[:, None], np.ones(n), np.arange(n) >= n // 2, lambda: np.zeros((0, 1)), np.array([[0.0], [1.0]]), np.ones(1), 1.0, place, 1.0)
 
 
 def test_a_slice_is_even_unless_it_reaches_into_a_side():
@@ -232,6 +231,21 @@ def _literal(trees, bits, share):
     return out
 
 
+def _closeness(trees):
+    """How close the bits of the groups that hold every piece can be known (`Groups.close`), averaged over the levels."""
+    out = []
+    for tree in trees:
+        cut, close = np.r_[1.0, tree.way, 0.0], tree.close
+        for piece in range(tree.leaves):
+            v, total = piece, 0.0
+            for r, (high, low) in enumerate(zip(cut[:-1], cut[1:])):
+                if r and piece in tree.pieces(tree.leaves + r - 1):
+                    v = tree.leaves + r - 1
+                total += (high - low) * close[v]
+            out.append(total)
+    return np.array(out)
+
+
 def test_the_shared_evidence_is_the_average_over_levels_that_its_text_defines():
     rng = np.random.default_rng(9)
     for leaves in ([1], [5], [12], [1, 1, 1], [4, 7, 1], [9, 3]):
@@ -252,11 +266,36 @@ def test_the_shared_evidence_is_the_average_over_levels_that_its_text_defines():
         for decide in (np.median(literal), 1.0):
             lower, upper, best = averaged(forest, share, closer, decide=decide)
             assert np.all(lower <= literal + 1e-9) and np.all(upper >= literal - 1e-9) and np.all((lower <= best) & (best <= upper))
-            sure = np.abs(literal - decide) > 2.0 / len(forest.label)
+            # A piece nearer to the decision than its groups can be known may be left as it is.
+            close = _closeness(trees)
+            assert np.all((lower >= decide) | (upper < decide) | (upper - lower <= close + 1e-12))
+            sure = np.abs(literal - decide) > close + 1e-9
             np.testing.assert_array_equal((lower >= decide)[sure], (literal >= decide)[sure])
         width[:] = 0
         exact = averaged(forest, share, lambda v: (node[v], node[v], node[v]), decide=np.inf)[0]
         assert np.all(exact <= literal + 1e-9)
+
+
+def test_the_bits_of_a_group_are_asked_for_as_closely_as_its_cells_can_tell_them():
+    """Two standard errors of the mean of what a cell tells about two normal views that share one bit."""
+    rng, n, square = np.random.default_rng(3), 400_000, 1 - 4.0**-1
+    x = rng.standard_normal(n)
+    y = np.sqrt(square) * x + np.sqrt(1 - square) * rng.standard_normal(n)
+    told = -0.5 * np.log2(1 - square) + (x * x + y * y - (x * x - 2 * np.sqrt(square) * x * y + y * y) / (1 - square)) / 2 * np.log2(np.e)
+    assert told.mean() == pytest.approx(1, abs=0.01)
+    tree = Groups(np.zeros(n, dtype=int), np.empty(0, dtype=int), np.empty(0, dtype=int), np.empty(0), np.array([float(n)]))
+    assert tree.close[0] == pytest.approx(4 * told.std() / np.sqrt(n), rel=0.01)
+
+
+def test_a_group_that_was_not_looked_at_is_like_its_nearest_relative():
+    x = np.nan
+    #    0   1      5       0, 1 -> 4; 4, 2 -> 5; 5, 3 -> 6
+    tree = Groups(np.repeat(np.arange(4), [5, 4, 3, 2]), np.array([0, 4, 5]), np.array([1, 2, 3]), np.array([0.9, 0.5, 0.1]), np.array([5, 4, 3, 2, 9, 12, 14.0]))
+    np.testing.assert_array_equal(tree.guessed(np.array([1, x, x, x, 2, x, 3])), [1, 2, 3, 3, 2, 3, 3])
+    np.testing.assert_array_equal(tree.guessed(np.array([1, x, x, x, x, x, x])), np.ones(7))
+    np.testing.assert_array_equal(tree.guessed(np.array([x, 1, x, x, x, x, x])), np.ones(7))
+    np.testing.assert_array_equal(tree.guessed(np.array([x, 1, 2, x, x, x, x])), [1, 1, 2, 1, 1, 1, 1])
+    np.testing.assert_array_equal(tree.guessed(np.full(7, x)), np.zeros(7))
 
 
 def test_order_rotation_shift_and_scale_do_not_matter():
@@ -447,7 +486,7 @@ def test_a_way_can_be_as_thin_as_no_cell_or_one():
     y = 0.2 * rng.normal(size=(120, 4)) + np.where(side, 1.0, 0.0)[:, None] * np.eye(4)[0]
     cells = _Cells(y, np.ones(4), np.zeros(120, dtype=np.int64))
     middle, along = np.stack([y[~side].mean(axis=0), y[side].mean(axis=0)]), y[:, 0] - y[~side, 0].mean()
-    line = _Line(9.0, 2.0**30, y, np.ones(120), side, lambda: y[:0], middle, np.eye(4)[0], 1.0, np.sort(along), np.argsort(along), 0.16)
+    line = _Line(9.0, 2.0**30, y, np.ones(120), side, lambda: y[:0], middle, np.eye(4)[0], 1.0, along, 0.16)
     looks = object.__new__(Looks)                       # only the cells are asked for
     looks.cells = cells
     for between in (y[:0], y[:1], np.repeat(y[:1], 9, axis=0)):
@@ -481,3 +520,16 @@ def test_knots_of_copies_look_the_same_from_everywhere(bridge):
         for way, size in found[1:]:
             np.testing.assert_allclose(way, found[0][0], atol=1e-7)
             np.testing.assert_array_equal(size, found[0][1])
+
+
+def test_tree_entropy_telescopes_to_shannon_entropy_when_ways_are_open_and_vanishes_when_closed():
+    label = np.repeat(np.arange(4), [5, 3, 6, 2])
+    left, right, size = np.array([0, 4, 5]), np.array([1, 2, 3]), np.array([5, 3, 6, 2, 8, 14, 16.0])
+    open_tree = Groups(label, left, right, np.ones(3), size)
+    closed_tree = Groups(label, left, right, np.zeros(3), size)
+    share = np.array([5, 3, 6, 2]) / 16.0
+    full_entropy = -float(share @ np.log2(share))
+    root_step = -((14 / 16) * np.log2(14 / 16) + (2 / 16) * np.log2(2 / 16))
+    assert open_tree.entropy[-1] == pytest.approx(full_entropy, rel=1e-12)
+    assert closed_tree.entropy[4] == pytest.approx(-((5 / 8) * np.log2(5 / 8) + (3 / 8) * np.log2(3 / 8)), rel=1e-12)
+    assert closed_tree.entropy[-1] == pytest.approx(root_step, rel=1e-12)

@@ -57,14 +57,7 @@ def test_exact_seed_invariance_and_role_swap_reversal():
     assert float(spearmanr(m0.pseudotime_, m_rev.pseudotime_)[0]) < -0.999
 
 
-def test_cpu_cuda_exact_parity():
-    try:
-        import torch
-        has_cuda = torch.cuda.is_available()
-    except ImportError:
-        has_cuda = False
-    if not has_cuda:
-        pytest.skip("CUDA unavailable")
+def test_cpu_cuda_exact_parity(cp):
     X, t, _ = _make_bifurcation(n=600, d=10, seed=103)
     root = int(np.argmin(t))
     mc = Rheon(device="cpu", random_state=0).fit(X, root=root)
@@ -202,7 +195,8 @@ def test_harmonics_half_integer_trace_terminates_fast():
 def test_positive_factor_and_scaled_green_subnormal():
     """Memory-accounted RCM positive_factor and log-scaled CG resolve deep passage tails accurately."""
     from scipy import sparse
-    from rheon.arrival import _log_error, _scaled_green
+    from rheon._walks import Here
+    from rheon.arrival import _scaled_green
     from rheon.solve import positive_factor
 
     n = 120
@@ -213,7 +207,7 @@ def test_positive_factor_and_scaled_green_subnormal():
     assert fac is not None
     rhs = np.zeros(n); rhs[0] = 1.0
     u_fac = fac.solve(rhs)
-    z_cg = _scaled_green(mat, 0, 0.1)
+    z_cg = _scaled_green(Here(sparse.diags([np.full(n - 1, 0.5)] * 2, [-1, 1], format="csr"), None), np.eye(n)[:, :1], 0.1)[:, 0]
     assert z_cg is not None
     np.testing.assert_allclose(np.exp(z_cg), u_fac, rtol=1e-7, atol=1e-12)
     # Budget smaller than matrix returns None cleanly
@@ -310,6 +304,7 @@ def test_committors_tilted_chain_and_ring_cg_conservation(monkeypatch):
     """Forced-CG absorption must preserve unit mass and match direct solve on strongly tilted chains/rings."""
     from types import SimpleNamespace
     from scipy import sparse
+    from rheon import _ending
     import rheon.fate as fate_mod
 
     n = 360
@@ -319,12 +314,12 @@ def test_committors_tilted_chain_and_ring_cg_conservation(monkeypatch):
     u = np.linspace(0.0, 1.0, n)
     g = SimpleNamespace(weight=w0)
     accept = sparse.csr_matrix(([1.0, 1.0], ([0, n - 1], [0, 1])), shape=(n, 2))
-    orig_pf = fate_mod.positive_factor
+    orig_pf = _ending.positive_factor
     for tilt in (0.0, 80.0, 180.0, 540.0, 680.0):
         wt = fate_mod.tilted(g, u, tilt)
-        monkeypatch.setattr(fate_mod, "positive_factor", orig_pf)
+        monkeypatch.setattr(_ending, "positive_factor", orig_pf)
         p_dir = fate_mod.committors(wt, accept, 10.0)
-        monkeypatch.setattr(fate_mod, "positive_factor", lambda op, *a, **kw: None)
+        monkeypatch.setattr(_ending, "positive_factor", lambda op, *a, **kw: None)
         p_cg = fate_mod.committors(wt, accept, 10.0)
         assert float(np.max(np.abs(p_cg - p_dir))) < 1e-11
         assert float(np.max(np.abs(p_cg.sum(axis=1) - 1.0))) < 1e-12
@@ -336,9 +331,9 @@ def test_committors_tilted_chain_and_ring_cg_conservation(monkeypatch):
     ur = np.abs(np.linspace(-1.0, 1.0, nr))
     acc_r = sparse.csr_matrix(([1.0, 1.0], ([0, nr // 2], [0, 1])), shape=(nr, 2))
     wt_r = fate_mod.tilted(SimpleNamespace(weight=wr0), ur, 56.0)
-    monkeypatch.setattr(fate_mod, "positive_factor", orig_pf)
+    monkeypatch.setattr(_ending, "positive_factor", orig_pf)
     p_dir_r = fate_mod.committors(wt_r, acc_r, 10.0)
-    monkeypatch.setattr(fate_mod, "positive_factor", lambda op, *a, **kw: None)
+    monkeypatch.setattr(_ending, "positive_factor", lambda op, *a, **kw: None)
     p_cg_r = fate_mod.committors(wt_r, acc_r, 10.0)
     assert float(np.max(np.abs(p_cg_r - p_dir_r))) < 1e-12
     assert float(np.max(np.abs(p_cg_r.sum(axis=1) - 1.0))) < 1e-12

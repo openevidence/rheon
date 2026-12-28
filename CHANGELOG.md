@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.17.0 - 2026-12-28
+
+### Added
+- **Unified single-source CUDA runtime (`src/rheon/_torch.py`, `src/rheon/_walks.py`, `src/rheon/_resident.py`, `-146` net lines in `src/rheon/`):** Compiles the same CUDA kernels via NVRTC and launches them through `libcuda` on the active PyTorch stream when CuPy is absent, improving CuPy-vs-PyTorch parity on the 89,701-cell *C. elegans* embryo from `1.6 × 10^-15` to bit-exact `0.00e+00`, delivering `4.34×–18.50×` PyTorch-only H100 speedups (`79%–82%` less total Host+VRAM at 2M cells: `105.1–124.2 GiB` in `v0.16.0` vs `22.0 GiB` in `v0.17.0`) alongside `1.88×–6.01×` CuPy H100 speedups and `3.58×` / `6.04×` L4 speedups on *C. elegans*.
+- **Exact host GEMM nearest-neighbor search (`src/rheon/_search.py`) and Chebyshev control-variate evidence (`src/rheon/support.py`):** Delivers `1.83×–6.63×` CPU speedups and `21%–72%` lower RAM on 4 of 5 large real scRNA-seq/image cohorts (`pbmc68k 1,097.9 -> 165.5 s`, `davie57 650.0 -> 157.3 s`, `kmnist` handwritten characters `207.9 -> 83.0 s`, *C. elegans* `274.4 -> 150.3 s` on 8 vCPU and `432.0 -> 176.9 s` on 4 vCPU) plus `7.84×` on a simulated `100×100` regular grid (`22.05 -> 2.81 s`), while power-of-2 `frexp/ldexp` rescaled double-precision search fixes `cKDTree` overflow sentinels on extreme `1e200` distant queries (which raised `IndexError` in `v0.16.0` and now return finite `p_id = 0.0025`).
+- **Exact conditional merge-tree Shannon entropy (`Groups.entropy` + three-pass unseen-node prior in `src/rheon/gaps.py`):** Eliminates the remaining false trajectory call on `duo_zhengmix8eq` (`duo_zhengmix` `1/3 -> 0/3`) (dropping `duo_zhengmix8eq` from `1.2007` to `0.9851` bits) while preserving all 5 null classes and Open-38 accuracy.
+- **Zero-constant multi-limb potency stem discovery (`Axes.stem` in `src/rheon/arrival.py` & `src/rheon/model.py`):** Identifies interior progenitor stems on unrooted multi-branch trajectories when `potency_prior` is provided (`0/10 -> 8/10` 3-limb star recovery, mean Spearman `0.2730 -> 0.8281`, `0/20` false orientations on symmetric potency nulls).
+- **Unified CPU/GPU continuous-time Helmholtz clock (`helmholtz_log_green` in `src/rheon/arrival.py`):** Runs the Einstein-Varadhan smooth SPD Helmholtz clock natively on both multi-threaded CPU (`Here`) and GPU-resident graphs (`Resident`/`Stored` on CuPy and PyTorch-only) with zero extra CUDA kernels.
+- **Permanent regression coverage:** Added 50-zero-column append invariance to machine precision (`9.77e-15 -> 7.11e-15`, `<= 1e-12`) and `1e20 / 1e200` distant-query `transform()` tests to `tests/test_preemption_and_hardening_invariants.py`.
+
+### Known tradeoffs
+- On 8 CPU threads, `macosko2015_retina` (44.8k × 50) runs `69.65 -> 91.99 s` (`0.76×`, RSS `1.46 -> 1.70 GiB`) due to deeper conditional merge-tree checks.
+- Exact conditional merge-tree entropy changes the inferred terminal fate count on `pbmc68k` (`28 -> 21`) and `davie57` (`27 -> 26`).
+
 ## 0.16.0 (2026-12-28)
 
 ### Speed and memory

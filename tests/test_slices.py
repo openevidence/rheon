@@ -8,14 +8,6 @@ from rheon import _passes, gaps, graph
 from rheon.geometry import project
 
 
-@pytest.fixture
-def gpu():
-    cp = pytest.importorskip('cupy')
-    if not cp.is_available() or cp.cuda.runtime.is_hip or int(cp.cuda.Device().compute_capability) < 80:
-        pytest.skip('integer matrix instructions required')
-    return cp
-
-
 def measured(p, table):
     """The groups, and what was counted at every pass and by whom."""
     calls = []
@@ -32,7 +24,7 @@ def measured(p, table):
 
 
 @pytest.mark.parametrize('kind', ['separate', 'mixed', 'tied'])
-def test_counts_of_every_pass(gpu, kind):
+def test_counts_of_every_pass(cp, kind):
     rng = np.random.default_rng(0)
     n = 2193
     x = rng.normal(size=(n, 10))
@@ -43,10 +35,10 @@ def test_counts_of_every_pass(gpu, kind):
     p = project(x)
     table = graph.Contacts.shared(p.metric(), device='cuda')
     assert table.packed is not None
-    with patch.object(_passes, 'BLOCK_BYTES', 1 << 30):
+    with patch.multiple(_passes, BLOCK_BYTES=1 << 30, FEW=1 << 30):
         expected, calls = measured(p, table)
-    # Enough room for all ballots of one pass. Force several batches.
-    with gpu.cuda.Stream(non_blocking=True), patch.object(_passes, 'BLOCK_BYTES', 2*n*8):
+    # Room for eight passes: several batches.
+    with cp.cuda.Stream(non_blocking=True), patch.multiple(_passes, BLOCK_BYTES=1, ROOM=1 << 20):
         actual, checks = measured(p, table)
     assert not any(row[2] for row in calls) and any(row[2] for row in checks)
     if kind == 'separate':
@@ -72,10 +64,10 @@ def _one(cp, x):
 
 @pytest.mark.parametrize('d', [5, 37, 128])
 @pytest.mark.parametrize('exp', [0, 98, -98])
-def test_counts_of_one_pass(gpu, d, exp):
+def test_counts_of_one_pass(cp, d, exp):
     x = np.random.default_rng(853).normal(size=(911, d))*2.**exp
-    fast, slow = _one(gpu, np.asfortranarray(x))
-    with gpu.cuda.Stream(non_blocking=True):
+    fast, slow = _one(cp, np.asfortranarray(x))
+    with cp.cuda.Stream(non_blocking=True):
         for c in (0, 1):
             assert fast.batches[c].counts(0) is not None
             for a, b in zip(fast.counts(0, c), slow.counts(0, c), strict=True):
@@ -84,7 +76,7 @@ def test_counts_of_one_pass(gpu, d, exp):
 
 
 @pytest.mark.parametrize('n', [3000, 40000])
-def test_means_and_axes_are_the_same_in_every_order(gpu, n):
+def test_means_and_axes_are_the_same_in_every_order(cp, n):
     """They are sums of whole numbers. So the counts of large balls are proven too."""
     rng = np.random.default_rng(12)
     x = rng.normal(size=(n, 6))*np.linspace(1, .4, 6)
@@ -98,14 +90,14 @@ def test_means_and_axes_are_the_same_in_every_order(gpu, n):
     np.testing.assert_allclose(gaps._mean(z, unit), z.mean(axis=0), rtol=0, atol=1e-9)
     off = z - z.mean(axis=0)
     assert abs(gaps._axis(z, squared) @ np.linalg.eigh(off.T @ off)[1][:, -1]) > 1 - 1e-9
-    fast, slow = _one(gpu, x)
+    fast, slow = _one(cp, x)
     for c in (0, 1):
         assert fast.batches[c].counts(0) is not None
         np.testing.assert_array_equal(fast.counts(0, c), slow.counts(0, c))
 
 
 @pytest.mark.parametrize('failure', ['allocation', 'eigen', 'boundary', 'range'])
-def test_what_is_not_proven_is_counted_by_the_host(gpu, monkeypatch, failure):
+def test_what_is_not_proven_is_counted_by_the_host(cp, monkeypatch, failure):
     from rheon import _slices
 
     x = np.random.default_rng(853).normal(size=(911, 9))
@@ -116,10 +108,10 @@ def test_what_is_not_proven_is_counted_by_the_host(gpu, monkeypatch, failure):
     else:
         def unavailable(*args):
             if failure == 'allocation':
-                raise gpu.cuda.memory.OutOfMemoryError(1, 1)
+                raise cp.cuda.memory.OutOfMemoryError(1, 1)
             raise np.linalg.LinAlgError
         monkeypatch.setattr(_slices, 'measure', unavailable)
-    fast, slow = _one(gpu, x)
+    fast, slow = _one(cp, x)
     for c in (0, 1):
         assert fast.batches[c].counts(0) is None
         for a, b in zip(fast.counts(0, c), slow.counts(0, c), strict=True):

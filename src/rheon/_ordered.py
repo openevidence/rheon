@@ -1,39 +1,30 @@
 """Certified greedy coverings and parallel ranks of ordered values."""
 from __future__ import annotations
 
-from functools import lru_cache
-from importlib.resources import files
-
 import numpy as np
 
-from ._cosine import _workspace
-from .device import cuda_array, upload
+from .device import cuda_array, program, upload, workspace
 from .geometry import EPS
+from .tables import PIECE, columns, host, on_device, scaled, take
 
 
-@lru_cache(None)
-def _module():
-    import cupy as cp
-
-    code = files(__package__).joinpath('_ordered.cu').read_text(encoding='utf-8')
-    return cp.RawModule(code=code, options=('--std=c++17', '--fmad=false'))
+def kernels():
+    return program("_ordered.cu", PIECE=PIECE)
 
 
 def _traverse(cp, y, square, size, gap):
     n, d = y.shape
-    x, norms = upload(cp, y.T), upload(cp, square)
+    x, norms = columns(y), upload(cp, square)
     m = (n+255)//256
     peaks = cp.empty((m, 3), cp.float64)
     dist = cp.empty(n, cp.float64)
-    pick = cp.empty(size+1, cp.int32)
-    pick[0] = int(square.argmax())
+    pick, run = upload(cp, np.full(size+1, square.argmax()), np.int32), kernels()
     fail = cp.zeros(1, cp.int32)
-    improve, choose = (_module().get_function(s) for s in ('improve', 'choose'))
     shape = np.int32(n), np.int32(d), np.float64(-np.inf)
     compare = np.int32(m), np.float64(gap), np.float64(-np.inf)
     for t in range(size):
-        improve((m,), (256,), (x, norms, dist, pick, peaks, np.int32(t), *shape))
-        choose((1,), (256,), (peaks, pick, fail, np.int32(t), *compare))
+        run('improve', (m,), 256, x, norms, dist, pick, peaks, np.int32(t), *shape)
+        run('choose', (1,), 256, peaks, pick, fail, np.int32(t), *compare)
     return None if fail.get()[0] else pick.get()
 
 
@@ -62,7 +53,7 @@ def landmarks(y, square, size, device):
     u = (y.shape[1] + 5) * EPS
     gap = 8 * u * biggest / (1 - 2 * u)
     try:
-        with _workspace(cp):
+        with workspace(cp):
             order = _traverse(cp, y, square, size, gap)
     except cp.cuda.memory.OutOfMemoryError:
         return None
@@ -73,10 +64,26 @@ def landmarks(y, square, size, device):
     # landmark, so even the bits of the radius are those of the host.
     j = order[-1]
     pick = order[:-1].astype(np.int64)
-    values = square[j] + square[pick] - 2 * (y[pick] @ y[j])
-    near = pick[values <= values.min() + gap]
-    cover = min(square[j] + square[i] - 2 * (y @ y[i])[j] for i in near)
-    return pick, float(np.sqrt(max(cover, 0.0)))
+    values = square[j] + square[pick] - 2 * (host(take(y, pick)) @ host(take(y, order[-1:]))[0])
+    if not on_device(y):
+        near = pick[values <= values.min() + gap]
+        values = np.array([square[j] + square[i] - 2 * (y @ y[i])[j] for i in near])
+    return pick, float(np.sqrt(max(values.min(), 0.0)))
+
+
+def _ranks(cp, x, uncertainty=None):
+    """The rank of every entry of x among all, as `geometry.midrank`, on the device; None if the comparisons could leave the range of a double."""
+    n, values = len(x), cp.sort(x)
+    largest = float(np.max([abs(float(values[i].get())) for i in (0, n - 1)]))     # nan if there is any
+    if uncertainty is None:
+        uncertainty = n * EPS / (1 - n * EPS) * largest
+    tol, grid, close = np.float64(2 * uncertainty), ((n+127)//128,), cp.zeros(1, cp.int32)
+    if not largest <= np.finfo(float).max - tol:
+        return None
+    kernels()('close', grid, 128, values, close, np.int32(n), tol)
+    out = cp.empty(n, cp.float64)
+    kernels()('rank_rows', grid, 128, x, values, out, np.int32(n), tol, np.int32(close.get()[0]))
+    return out
 
 
 def midrank(x, uncertainty, device):
@@ -86,17 +93,24 @@ def midrank(x, uncertainty, device):
             or not np.isscalar(uncertainty) or np.asarray(uncertainty).dtype != np.float64
             or not 0 <= uncertainty <= np.finfo(float).max / 2):
         return None
-    tol = np.float64(2 * uncertainty)
     try:
-        with _workspace(cp):
-            rows = upload(cp, x)
-            values = cp.sort(rows)
-            known = values.get()
-            if not np.maximum(abs(known[0]), abs(known[-1])) <= np.finfo(float).max - tol:
-                return None
-            overlap = np.int32(not np.all(np.diff(known) > tol))
-            out = cp.empty(len(x), cp.float64)
-            _module().get_function('rank_rows')(((len(x)+127)//128,), (128,), (rows, values, out, np.int32(len(x)), tol, overlap))
-            return out.get()
+        with workspace(cp):
+            out = _ranks(cp, upload(cp, x), uncertainty)
+            return None if out is None else out.get()
     except cp.cuda.memory.OutOfMemoryError:
         return None
+
+
+def responses(x, direction):
+    """The correlation of a direction with the ranks of the cells along every column of a table on the device."""
+    cp, (n, d), found = cuda_array("cuda"), x.shape, np.zeros(x.shape[1])
+    with workspace(cp):
+        direction, parts = upload(cp, direction), cp.empty(((n + PIECE - 1) // PIECE, 3), cp.float64)
+        for j in range(d):
+            rank = _ranks(cp, scaled(x, columns=np.array([j])).reshape(n))
+            kernels()('correlate', ((len(parts)+127)//128,), 128, rank, direction, parts, np.int32(n), np.float64((n + 1) / 2))
+            # Both are taken from their means; the direction has mean zero.
+            total, square, product = parts.get().sum(axis=0)
+            length = np.sqrt(max(0.0, square - total**2 / n))
+            found[j] = product / length if length else 0.0
+    return found

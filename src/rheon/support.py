@@ -7,7 +7,7 @@ that only have the same centers.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from functools import cache, partial
+from functools import cache, cached_property, partial
 
 import numpy as np
 
@@ -16,10 +16,11 @@ from .conditional import Pieces
 from .device import cuda_array, share
 from ._cosine import Coordinates, factor
 from .gaps import averaged, groups, together
-from .geometry import EPS, Projection, blocks, midrank, project, rows_per_block, squared_norm
+from .geometry import EPS, Projection, midrank, project
 from .graph import lifetime, tract_size
-from .spectral import SMALL
-from .walk import Carried, ChebyshevRest, Modes, Rest, View, Walk, _ChebyshevTraceBasis, probes
+from .spectral import LARGE, SMALL
+from .tables import above, argsort, column, host, norms, on_device, peaks, products, scaled, squares, sums, take
+from .walk import Carried, Modes, Rest, View, Walk, probes
 
 
 @dataclass(frozen=True)
@@ -65,61 +66,36 @@ class Instruments:
             return np.column_stack(tuple(self.table.panels()))
         return np.column_stack((self.left, self.right))
 
+    @cached_property
+    def paired(self):
+        """How far every contrast and its partner are the same."""
+        return self.table.paired if self.table is not None else np.einsum("ij,ij->j", self.left, self.right)
+
     def contraction(self, a, b, product):
-        """What exposure explains of the overlap of two walks, and how much the modes left out may change that."""
+        """What exposure explains of the overlap of two walks, and what exposure on one side and on the other explains of it together."""
         size = len(self.inverse)
         left, right = slice(0, size), slice(size, 2 * size)
-
-        def carried(walk):
-            """Every contrast in the kept modes at the end of the walk, less its part in a walk without a direction; its length, and that of what is left out."""
-            onto, flat = walk.modes.onto, walk.flat / walk.room
-            part = walk.weights[:, None] * onto
-            length = np.einsum("ij,ij->j", part, walk.modes.gram @ part - 2 * flat * onto) + flat**2
-            return part, flat, np.sqrt(np.maximum(0.0, length)), np.sqrt(walk.modes.stray.bounds(2 * walk.half)[2]) + walk.more_trace[2] / walk.room
-
-        (x, f, wide, off), (y, g, long, out) = carried(a), carried(b)
-        paired = self.table.paired if self.table is not None else np.einsum("ij,ij->j", self.left, self.right)
-        both = f * g * paired
-        value = radius = 0.0
-        for one, other in ((left, right), (right, left)):
-            value += np.einsum("ij,ij->j", x[:, one], product @ y[:, other]) + both
-            value -= g * np.einsum("ij,ij->j", x[:, one], a.modes.onto[:, other]) + f * np.einsum("ij,ij->j", b.modes.onto[:, one], y[:, other])
-            radius += off[one] * (long[other] + out[other]) + wide[one] * out[other]
-        return float(self.inverse @ value) / 2, float(self.inverse @ radius) / 2
-
-    def contracted_twice(self, a, b):
-        """What exposure on one side and on the other explains of it together, and how much the modes left out may change that."""
-        size = len(self.inverse)
-        left, right = slice(0, size), slice(size, 2 * size)
-        paired = self.table.paired if self.table is not None else np.einsum("ij,ij->j", self.left, self.right)
-
-        def inside(walk):
-            onto, rest = walk.modes.onto, np.sqrt(walk.modes.stray.bounds(walk.half)[2])
-            return (walk.weights[:, None] * onto[:, right]).T @ onto[:, left] - np.diag(walk.flat / walk.room * paired), np.outer(rest[right], rest[left])
-
-        (x, f), (y, g) = inside(a), inside(b)
-        both = np.outer(self.inverse, self.inverse)
-        return float(np.sum(both * x * y.T)), float(np.sum(both * (np.abs(x) * g.T + f * np.abs(y.T) + f * g.T)))
+        # Every contrast in the kept modes at the end of a walk, less its part in a walk without a direction.
+        (x, own, f), (y, other, g) = ((walk.weights[:, None] * walk.modes.onto, walk.modes.onto, walk.flat / walk.room) for walk in (a, b))
+        moved, value = product @ y, 2 * f * g * self.paired
+        for one, two in ((left, right), (right, left)):
+            value = value + np.sum(x[:, one] * (moved[:, two] - g * own[:, two]), axis=0) - f * np.sum(other[:, one] * y[:, two], axis=0)
+        within = [(part[:, right].T @ onto[:, left] - np.diag(h * self.paired)) for part, onto, h in ((x, own, f), (y, other, g))]
+        return float(self.inverse @ value) / 2, float(self.inverse @ (within[0] * within[1].T) @ self.inverse)
 
     def split(self, a, b, product, overlap):
-        """The part of an overlap that exposure explains, and what is left if it is taken out of both walks, each for the three bounds of the overlap.
+        """The part of an overlap that exposure explains, and what is left if it is taken out of both walks.
 
         Let Q project on exposure through its two readings. Of the overlap tr(AB) it explains tr(QAB) = x tr(AB), and tr((1 - Q) A (1 - Q) B) is left: the
         share 1 - 2 x + y with tr(QAQB) = y tr(AB). For a single motion that is (1 - x)^2, but 1 - x if exposure is one of several motions. A Q that knows
         nothing is on average a multiple of the identity, `baseline`: only what it does beyond that counts.
         """
-        if not len(self.inverse):
-            return [(0.0, 1.0)] * 3
-        (once, r), (twice, t), chance = self.contraction(a, b, product), self.contracted_twice(a, b), self.baseline
-        found = []
-        # Where there may be no overlap all of it may be exposure, but the best guess is that nothing needs to be explained.
-        for o, sign, none in zip(overlap, (1, 0, -1), ((1.0, 0.0), (0.0, 1.0), (0.0, 1.0))):
-            if o > 0:
-                x, y = (once + sign * r) / o, (twice - sign * t) / o
-                share = float(np.clip((x - chance) / (1 - chance), 0, 1))
-                none = share, max(0.0, 1 - 2 * share + float(np.clip((y - 2 * chance * x + chance**2) / (1 - chance)**2, 0, share)))
-            found.append(none)
-        return found
+        if not len(self.inverse) or overlap <= 0:
+            return 0.0, 1.0
+        chance = self.baseline
+        x, y = (value / overlap for value in self.contraction(a, b, product))
+        share = float(np.clip((x - chance) / (1 - chance), 0, 1))
+        return share, max(0.0, 1 - 2 * share + float(np.clip((y - 2 * chance * x + chance**2) / (1 - chance)**2, 0, share)))
 
 
 def _ambiguity(scores, values, noise, whole=None):
@@ -144,44 +120,27 @@ def _ambiguity(scores, values, noise, whole=None):
         return 1.0 if whole is None else whole()
     spread = variance @ variance - variance.sum()**2 / (n + 1)
     floor = 2 * n * (n - 1 - d) / (n + 3) * spread
-    energy = squared_norm(scores)
+    energy = norms(scores)
     energy -= energy.mean()
-    center = (energy @ scores) / (2 * n * values)
-    energy -= scores @ (2 * center)
+    center = sums(scores, weight=energy) / (2 * n * values)
+    energy -= products(scores, 2 * center)
     deficit = max(0.0, 1.0 - float(energy @ energy) / floor)**2
     return float(deficit / (1.0 + (variance @ (center * center)) / (values.sum() * variance.sum())))
 
 
-def _contrasts(energy, dimension, uncertainty, *, use_torch=False):
+def _contrasts(energy, dimension, uncertainty):
     """Cosine modes of the empirical quantile, quotienting tied ranks."""
     n = len(energy)
     if not np.ptp(energy):
         return np.empty((n, 0))
     phase = (midrank(energy, uncertainty) - 0.5) * (np.pi / n)
-    if use_torch:
-        import torch
-
-        with torch.no_grad():
-            ph_g = torch.as_tensor(np.ascontiguousarray(phase), dtype=torch.float64, device="cuda")
-            ks = torch.arange(1, dimension + 1, dtype=torch.float64, device="cuda")
-            x_g = torch.cos(ph_g[:, None] * ks[None, :])
-            x_g.sub_(x_g.mean(dim=0, keepdim=True))
-            # Tall-skinny SVD via GPU QR (O(n d^2)) + tiny (d x d) SVD -> 200x faster than CPU SVD, exact FP64!
-            q_g, r_g = torch.linalg.qr(x_g, mode="reduced")
-            u_r, s_g, _ = torch.linalg.svd(r_g, full_matrices=False)
-            s_np = s_g.cpu().numpy()
-            keep = s_np > n * EPS * s_np[0]
-            if not keep.any():
-                return np.empty((n, 0))
-            keep_g = torch.as_tensor(np.flatnonzero(keep), dtype=torch.long, device="cuda")
-            return (q_g @ u_r[:, keep_g]).cpu().numpy()
     x = np.cos(np.outer(phase, np.arange(1, dimension + 1)))
     x -= x.mean(axis=0)
     u, s, _ = np.linalg.svd(x, full_matrices=False)
     return u[:, s > n * EPS * s[0]]
 
 
-def _told(place, energy, uncertainty):
+def _told(place, energy, uncertainty, *, device="cpu"):
     """The share of the exposure that the place on an axis tells.
 
     Both energies measure the exposure, with errors that are independent. So their covariance is its variance, and what their means over the tracts along
@@ -192,8 +151,8 @@ def _told(place, energy, uncertainty):
     if not all(np.ptp(e) for e in energy):
         return 1.0
     n = len(place)
-    by, start = np.argsort(place, kind="stable"), np.arange(0, n, tract_size(n))
-    first, second = (_direction(midrank(e, uncertainty))[by] for e in energy)
+    by, start = argsort(place, device=device), np.arange(0, n, tract_size(n))
+    first, second = (_direction(midrank(e, uncertainty, device=device))[by] for e in energy)
     whole, tracts = float(first @ second), len(start)
     ordered = np.asarray(place, dtype=np.float64)[by]
     tol = (n * EPS / (1 - n * EPS)) * float(np.max(np.abs(ordered))) if n else 0.0
@@ -226,63 +185,41 @@ def _instruments(scores, values, noise, k, *, cp=None, device="cpu", whole=None)
     weights = np.minimum(1.0, noise / values)**2 / base
     weights[:2] = 0.0
     a = weights * values
-    power = scores**2
-    power *= weights
-    energy = [power[:, j::2].sum(axis=1) for j in (0, 1)]
-    total = sum(energy)
-    spread = float(total.var())
-    r = max(0.0, 1.0 - 2.0 * (a @ a) / spread) if spread else 0.0
     # One independent contrast per diffusive width sqrt(t) in tract units.
     dimension = int(np.ceil(k / np.sqrt(lifetime(n))))
     # Propagate a one-reduction error through the standardized quadratic
     # energy before assigning ranks.
     unit = max(scores.shape) * EPS
     gamma = unit / (1 - unit)
-    radius = gamma * np.sqrt(squared_norm(scores).max())
     relative = 1.0 / base
     if noise:
         relative += 2 * (values >= noise) * (relative + 1.0 / noise)
     relative *= gamma * values.max()
-    error = (gamma * total.max() + (power @ relative).max()
-             + 2 * radius * np.sqrt((power @ weights).max())
-             + radius**2 * weights.max())
-    del power
+    even = np.arange(len(values)) % 2 == 0
+    first, second, off, twice, square = host(squares(scores, np.column_stack((weights * even, weights * ~even, weights * relative, weights**2, np.ones_like(weights))))).T
+    energy = [first.copy(), second.copy()]
+    total = sum(energy)
+    spread = float(total.var())
+    r = max(0.0, 1.0 - 2.0 * (a @ a) / spread) if spread else 0.0
+    radius = gamma * np.sqrt(square.max())
+    error = gamma * total.max() + off.max() + 2 * radius * np.sqrt(twice.max()) + radius**2 * weights.max()
+    del first, second, off, twice
     # Permuting orthonormal centered contrasts gives variance 1/(n-1)
     # per entry, hence dimension/(n-1) per column of the cross product.
     floor = np.sqrt(dimension / (n - 1))
     table = None
-    if cp is not None and n > rows_per_block(dimension):
+    if cp is not None:
         table = factor(cp, energy, dimension, error, floor)
     if table is None:
-        use_torch = False
-        if cp is None and device == "cuda" and n > rows_per_block(dimension):
-            try:
-                import torch
-
-                use_torch = bool(torch.cuda.is_available())
-            except ImportError:
-                use_torch = False
-        u, v = (_contrasts(z, dimension, error, use_torch=use_torch) for z in energy)
-        if use_torch and u.shape[1] and v.shape[1]:
-            import torch
-
-            with torch.no_grad():
-                u_g = torch.as_tensor(np.ascontiguousarray(u), dtype=torch.float64, device="cuda")
-                v_g = torch.as_tensor(np.ascontiguousarray(v), dtype=torch.float64, device="cuda")
-                cross = (v_g.T @ u_g).cpu().numpy()
-                left, s, right = np.linalg.svd(cross, full_matrices=False)
-                first = (u_g @ torch.as_tensor(np.ascontiguousarray(right.T), dtype=torch.float64, device="cuda")).cpu().numpy()
-                second = (v_g @ torch.as_tensor(np.ascontiguousarray(left), dtype=torch.float64, device="cuda")).cpu().numpy()
-                del u_g, v_g
-        else:
-            left, s, right = np.linalg.svd(v.T @ u, full_matrices=False)
-            first, second = u @ right.T, v @ left
+        u, v = (_contrasts(z, dimension, error) for z in energy)
+        left, s, right = np.linalg.svd(v.T @ u, full_matrices=False)
+        first, second = u @ right.T, v @ left
     else:
         first = second = None
         s = table.paired
     inverse = np.where(s > floor, s / (s * s + floor * floor), 0.0)
     baseline = float((s * inverse).sum() / (n - 1))
-    return Instruments(first, second, inverse, baseline, r, _ambiguity(scores, values, noise, whole), error, table, _told(scores[:, 0], energy, error)), total
+    return Instruments(first, second, inverse, baseline, r, _ambiguity(scores, values, noise, whole), error, table, _told(column(scores, 0), energy, error, device=device)), total
 
 
 def _bits(common, rank):
@@ -290,75 +227,59 @@ def _bits(common, rank):
     return np.inf if common >= 1 else float(-0.5 * rank * np.log1p(-max(0.0, common)) / np.log(2))
 
 
-def _overlap(a, b, product, crossing):
-    """What two walks share beyond chance: at least, best guess and at most; and the last two for the part that the modes left out have in it.
+def _overlap(a, b, product, crossing, by_chance):
+    """What two walks share beyond chance, and what the modes left out have in that.
 
-    `product` holds the products of the kept modes, and `crossing` what the modes left out in one view have of those kept in the other. What is left out in
-    both views can only add to that: the largest weight in one times the trace of the other, and no more than the product of the norms. By chance alone two
-    walks overlap as if one had no direction.
+    `product` holds the products of the kept modes, and `crossing` which modes of the other view were carried, what the modes left out here have of them, and
+    the unseen norm of those that were not carried. By chance alone two walks overlap as if one had no direction. What was not carried, and what is left out in
+    both views, is taken to share `by_chance` times that.
     """
-    seen = float(a.weights @ product**2 @ b.weights)
-    least, guess, most = (float(b.weights @ x + a.weights @ y) for x, y in zip(crossing[0].bounds(a.half), crossing[1].bounds(b.half)))
-    most += min(a.error * b.error, a.top * b.more_trace[2], b.top * a.more_trace[2])
-    chance = [(a.flat + x) * (b.flat + y) / a.room for x, y in zip(a.more_trace, b.more_trace)]
-    return (seen + least - chance[2], seen + guess - chance[1], seen + most - chance[0]), (guess, most)
+    rest = by_chance * a.rest * b.rest / a.room
+    for walk, other, (carried, cols, missed) in ((a, b, crossing[0]), (b, a, crossing[1])):
+        rest += float(other.weights[cols] @ carried.at(walk.half)) if len(cols) else 0.0
+        if missed:
+            rest += by_chance * missed * walk.rest / max(1.0, walk.room - len(walk.weights))
+    return float(a.weights @ product**2 @ b.weights) + rest - a.flat * b.flat / a.room, rest
 
 
-def _alignment(a, b, overlap):
-    """Cosine between two walks and the number of motions in them, for the same three bounds."""
-    found = []
-    for bound, dot in zip((2, 1, 0), overlap):
-        scale, rank = 1.0, 1.0
-        for walk in (a, b):
-            # The norm is largest with the most power and the least of it flat.
-            scale *= walk.norm(bound, 2 - bound)
-            rank *= (walk.trace + walk.more_trace[2 - bound]) / walk.norm(bound) if walk.norm(bound) else 0.0
-        found.append((min(1.0, dot / scale) if scale else float(bound == 0 and dot > 0), min(a.room, rank)))
-    return found
+def _leading(a, b, product, rest, top=None):
+    """The share of the overlap that the single motion with the largest part of it holds. The modes left out have `rest` of it."""
+    if top is None:
+        top = float(np.linalg.svd(np.sqrt(a.weights)[:, None] * product * np.sqrt(b.weights), compute_uv=False)[0]**2) if product.size else 0.0
+    total = float(a.weights @ product**2 @ b.weights) + rest
+    return min(1.0, top / total) if total > 0 else 0.0
 
 
-def _leading(a, b, product, guess, more):
-    """The share of the overlap that the single motion with the largest part of it holds, for the same three bounds in reverse. Of the overlap the modes left
-    out hold `more` at most."""
-    product = np.sqrt(a.weights)[:, None] * product * np.sqrt(b.weights)
-    total = squared_norm(product).sum()
-    if not total:
-        return float(more > 0), 0.0, 0.0
-    top = min(np.linalg.svd(product, compute_uv=False)[0]**2, total)
-    return (top + more) / (total + more), top / (total + guess), top / (total + more)
-
-
-def _compare(modes, lives, instrument, weight, centers, product):
+def _compare(a, b, instrument, weight, centers, product, by_chance=1.0, tops=None):
     """What the end points of two walkers from the same cell, one in each view, have in common.
 
     For a single motion the squared correlation of the end points is O^2 (e_a e_b)^T, O the product of the two modes and e^(T/2) what is left of each: the
     cosine of the two walks times the square of how much of the slowest motion survives in both. If exposure explains the share x of the correlation O, which
     includes the leading motion as far as it may be exposure, then (1 - x)^2 of its square is left.
     """
-    a, b = (Walk.of(m, life) for m, life in zip(modes, lives))
-    overlap, unseen = _overlap(a, b, product, [m.crossing for m in modes])
-    leading = _leading(a, b, product, *unseen) if instrument.ambiguity else (0.0,) * 3
-    share, remains = zip(*((1 - (1 - x) * (1 - instrument.ambiguity * y), left * (1 - instrument.ambiguity * y)**2)
-                           for (x, left), y in zip(instrument.split(a, b, product, overlap), leading)))
+    modes = a.modes, b.modes
+    overlap, rest = _overlap(a, b, product, [m.crossing for m in modes], by_chance)
+    share, left = instrument.split(a, b, product, overlap)
+    if instrument.ambiguity:
+        key = (a.half, b.half)
+        if tops is not None and key not in tops:
+            tops[key] = float(np.linalg.svd(np.sqrt(a.weights)[:, None] * product * np.sqrt(b.weights), compute_uv=False)[0]**2) if product.size else 0.0
+        motion = instrument.ambiguity * _leading(a, b, product, rest, None if tops is None else tops[key])
+        share, left = 1 - (1 - share) * (1 - motion), left * (1 - motion)**2
 
-    def evidence(a, b, overlap, tops):
-        """Bits, common share and number of motions: at least, best guess and at most."""
-        found = []
-        for left, top, (cosine, rank) in zip(remains, tops, _alignment(a, b, overlap)):
-            common = weight * top**2 * left * cosine
-            found.append((_bits(common, rank), common, rank))
-        return found
+    def evidence(a, b, overlap):
+        """Bits, common share and number of motions."""
+        length, size = a.norm * b.norm, float(np.sqrt(a.power * b.power))
+        common = weight * (a.slowest * b.slowest)**2 * left * min(1.0, overlap / length) if length else 0.0
+        rank = min(a.room, a.trace * b.trace / size) if size else 0.0
+        return _bits(common, rank), common, rank
 
-    found = evidence(a, b, overlap, (a.slowest * b.slowest,) * 3)
-    _, common, rank = found[1]
-    bits = [b for b, _, _ in found]
+    bits, common, rank = evidence(a, b, overlap)
     if centers is not None and centers.weight:
         first, second = centers.within(a), centers.within(b)
-        overlap, _ = _overlap(first, second, product - modes[0].shadow.T @ modes[1].shadow, [m.inside for m in modes])
-        top = first.slowest * second.slowest
-        tops = top, top, (first.slowest + first.top) * (second.slowest + second.top)
-        bits = [centers.average(x, y) for x, (y, _, _) in zip(bits, evidence(first, second, overlap, tops))]
-    return Support(bits[1], bits[0], bits[2], min(len(a.weights), len(b.weights)), max(0.0, common), instrument.reliability, share[1], rank)
+        overlap, _ = _overlap(first, second, product - modes[0].shadow.T @ modes[1].shadow, [m.inside for m in modes], by_chance)
+        bits = centers.average(bits, evidence(first, second, overlap)[0])
+    return Support(bits, bits, bits, min(len(a.weights), len(b.weights)), max(0.0, common), instrument.reliability, share, rank)
 
 
 def _direction(x):
@@ -370,6 +291,10 @@ def _direction(x):
 def _responses(scores, energy, uncertainty, *, device="cpu"):
     """The correlation of the exposure with the place on every axis, both by rank."""
     target = _direction(midrank(energy, uncertainty, device=device))
+    if on_device(scores):
+        from ._ordered import responses
+
+        return responses(scores, target)
 
     def axis(column):
         return float(np.sum(target * _direction(midrank(column, device=device))))
@@ -387,15 +312,15 @@ def _response(response, power, r, n):
 def _bounded_weights(energy: np.ndarray, w_n: np.ndarray, n_eff: float) -> np.ndarray:
     """Smooth zero-trimming fourth-order bounded-influence weights over all n sites.
 
-    Uses the upper tail quantile at mass k_log / n_eff (k_log = log2(n_eff)) with scale
+    Uses the upper tail quantile at mass k_log / n_rows (k_log = log2(n_rows)) with scale
     S = 2 * k_log * q_tail, giving single-outlier worst-case influence on E[E^2] bounded by
-    (S^2 / 2) / n_eff = O((log n_eff)^2 / n_eff) -> 0 while leaving continuous heavy tails
-    and >= log2(n_eff)-cell populations unclipped. Exact k-fold copy-invariant via Kish n_eff.
+    O((log n)^2 / n) -> 0 while leaving continuous heavy tails and >= log2(n)-cell populations
+    unclipped. Strictly invariant under k-fold duplication of X.
     """
     n_rows = len(energy)
     if n_rows <= 3 or n_eff <= 2.0:
         return w_n
-    n_scale = max(n_eff, float(n_rows))
+    n_scale = float(n_rows)
     k_log = float(np.log2(n_scale))
     q_tail = max(0.5, 1.0 - k_log / n_scale)
     ord_e = np.argsort(energy, kind="mergesort")
@@ -413,13 +338,13 @@ def _bounded_weights(energy: np.ndarray, w_n: np.ndarray, n_eff: float) -> np.nd
 def _posterior_view(projection, cols, exposure, visits=None):
     """Shrink row energy toward its expectation with uncertainty in scale. Also tell that energy, the share of rows that fill the view, and the largest gain."""
     w = projection.reliability[cols]
-    z = projection.scores[:, cols] * w
+    z = scaled(projection.scores, w, columns=cols)
     variances = projection.values[cols] * (w * w)
     power = variances.sum()
-    energy = squared_norm(z)
-    # Smooth bounded-influence Cauchy total-leverage weighting over all n sites (zero trimming,
-    # zero constants, exact k-fold copy invariance via Kish n_eff): c_i = w_i / (1 + (E_i / (n_eff * med))^3)
-    # makes the influence function c_i * E_i^2 strictly bounded as E_i -> inf without dropping any cell.
+    energy = norms(z)
+    # Smooth zero-trimming fourth-order bounded-influence weighting over all n sites:
+    # c_i = w_i / (1 + (E_i / (2 * log2(n_rows) * q_tail))**4) keeps single-outlier influence
+    # vanishing as O((log n)^2 / n) while preserving exact k-fold copy invariance.
     n_rows = len(energy)
     w_raw = np.ones(n_rows, dtype=np.float64) if visits is None else np.asarray(visits, dtype=np.float64)
     w_tot = float(w_raw.sum())
@@ -434,9 +359,8 @@ def _posterior_view(projection, cols, exposure, visits=None):
     uncertainty = projection.noise * w.sum()
     conditional = (1 - exposure) * power + exposure * energy
     gain = np.sqrt((power + uncertainty) / (conditional + uncertainty))
-    z *= gain[:, None]
-    z -= z.mean(axis=0)
-    return z, energy, occupied, float(gain.max())
+    z = scaled(z, rows=gain, own=True)
+    return scaled(z, less=sums(z) / len(z), own=True), energy, occupied, float(gain.max())
 
 
 def _packet_weights(values, power, tau, j):
@@ -462,32 +386,13 @@ def _same_packets(projection):
                for j in range(len(v)))
 
 
-def _packet_bounds(scores, values, power, tau):
-    """Squared length before projection, an upper bound on every residual length squared."""
-    n, d = scores.shape
-    squares = None
-    for sl in blocks(d, n):
-        weights = np.stack([_packet_weights(values, power, tau, j) for j in range(sl.start, sl.stop)])
-        # A packet only containing its own frequency needs no matrix of
-        # all squared scores. The self weight is exactly exp(0) = 1.
-        if np.count_nonzero(weights) == len(weights) and np.all(np.diag(weights[:, sl]) == 1.):
-            for j, w in enumerate(weights, sl.start):
-                yield w, np.square(scores[:, j])
-        else:
-            if squares is None:
-                squares = scores * scores
-            upper = (weights * weights) @ squares.T
-            yield from zip(weights, upper)
-
-
-def _packet_winner(scores, weight, basis, upper, radius):
-    """Return a pivot only if no other row can reach the original tie interval.
+def _packet_winner(row, weight, basis, most, count, radius):
+    """Whether no other row can reach the original tie interval of this one, that with the largest upper bound on the squared length of its packet, `most`.
 
     Squaring the tie test at a peak of length L gives a threshold (L² / (L + 2r))².
-    It increases with L, so even one projected row gives a lower bound on it.
+    It increases with L, so even one projected row gives a lower bound on it. `count` tells how many rows may have at least a squared length.
     """
-    i = upper.argmax()
-    a = scores[i] * weight
+    a = row * weight
     z = basis @ a
     trial = a @ a - z @ z
     # Bound both evaluations using |z|² <= |a|² ||basis||_F². Count a
@@ -496,13 +401,9 @@ def _packet_winner(scores, weight, basis, upper, radius):
     # and both forms of the tie test (six rounded operations each).
     j, d = basis.shape
     unit = ((d + 2) + (2*d + j + 4) + basis.size + 2*6) * EPS
-    margin = 2 * unit / (1 - unit) * upper[i] * (1 + np.sum(basis * basis))
+    margin = 2 * unit / (1 - unit) * most * (1 + np.sum(basis * basis))
     lower = trial - margin
-    if lower > 0:
-        threshold = (lower / (np.sqrt(lower) + 2 * radius))**2
-        if np.count_nonzero(upper >= threshold - margin) == 1:
-            return i
-    return None
+    return lower > 0 and count((lower / (np.sqrt(lower) + 2 * radius))**2 - margin) == 1
 
 
 def _packet_keys(x, visits):
@@ -513,25 +414,14 @@ def _packet_keys(x, visits):
     refine these labels but never put one label before a smaller one.
     Return one common label when distinct sites have not been proved.
     """
-    from .frame import _radius, _refine
+    from .frame import _refine
 
-    n, d = x.shape
-    order = np.argsort(x[:, 0])
-    if np.any(np.diff(x[order, 0]) == 0):
-        return np.zeros(n, dtype=np.int64)
-    distance = np.empty(n)
-    for sl in blocks(n, d):
-        ix = order[sl]
-        distance[ix] = np.linalg.norm(x[ix], axis=1)
-    counts = np.ones(n, dtype=np.int64) if visits is None else np.asarray(visits, dtype=float).astype(np.int64)
-    # For contiguous x the same row norm supplies the global radius;
-    # no second matrix of coordinate squares is needed.
-    if x.flags.c_contiguous:
-        unit = max(x.shape) * np.finfo(float).eps
-        radius = unit * distance.max() / (1 - unit)
-    else:
-        radius = _radius(x)
-    return _refine(counts, distance, radius)[0]
+    first, device = column(x, 0), "cuda" if on_device(x) else "cpu"
+    if np.any(np.diff(first[argsort(first, device=device)]) == 0):
+        return np.zeros(len(x), dtype=np.int64)
+    distance, unit = np.sqrt(norms(x)), max(x.shape) * np.finfo(float).eps
+    counts = np.ones(len(x), dtype=np.int64) if visits is None else np.asarray(visits, dtype=float).astype(np.int64)
+    return _refine(counts, distance, unit * distance.max() / (1 - unit), device=device)[0]
 
 
 def _separate(v, power, tau):
@@ -551,8 +441,8 @@ def _diagonal_chart(projection, visits, scale, gamma, power, tau):
     v = projection.values
     if not d or not _separate(v, power, tau):
         return None
-    scores = projection.scores / scale
-    positive, negative = scores.max(0), -scores.min(0)
+    scores = scaled(projection.scores, 1 / scale)
+    positive, negative = peaks(scores, 1)[0], -peaks(scores, -1)[0]
     peak = np.maximum(positive, negative)
     radius = gamma * np.sqrt(n) * (1 + np.sqrt(n)) * scale[0] / scale
     sign = np.where(positive >= negative, 1.0, -1.0)
@@ -561,15 +451,14 @@ def _diagonal_chart(projection, visits, scale, gamma, power, tau):
     for j in np.flatnonzero(competing):
         if keys is None:
             keys = _packet_keys(projection.scores, visits)
-        length = np.abs(scores[:, j])
-        rows = np.flatnonzero(length * (1 + 2 * radius[j] / peak[j]) >= peak[j])
+        place = column(scores, j)
+        rows = np.flatnonzero(np.abs(place) * (1 + 2 * radius[j] / peak[j]) >= peak[j])
         first = rows[keys[rows] == keys[rows].min()]
         if len(first) > 1:
-            order, _ = registered_order(projection.scores, visits, np.zeros(d, dtype=int))
+            order, _ = registered_order(host(projection.scores), visits, np.zeros(d, dtype=int))
             keys[order] = np.arange(n)
-        sign[j] = np.sign(float(scores[rows[keys[rows].argmin()], j]))
-    scores *= scale * sign
-    return replace(projection, scores=scores)
+        sign[j] = np.sign(float(place[rows[keys[rows].argmin()]]))
+    return replace(projection, scores=scaled(scores, scale * sign, own=True))
 
 
 def _chart(projection, visits, *, residual=False):
@@ -587,20 +476,21 @@ def _chart(projection, visits, *, residual=False):
     simple = _diagonal_chart(projection, visits, s, gamma, power, tau)
     if simple is not None:
         return simple
-    scores = x / s
-    for j, (weight, upper) in enumerate(_packet_bounds(scores, v, power, tau)):
-        basis = ray[:j]
+    scores = scaled(x, 1 / s)
+    weights = np.stack([_packet_weights(v, power, tau, j) for j in range(d)])
+    # The squared length of every packet before projection bounds that of what is left of it.
+    upper = squares(scores, (weights * weights).T)
+    most, winner = peaks(upper, 1)
+    known = host(take(scores, winner))
+    for j, (weight, i) in enumerate(zip(weights, winner.tolist())):
+        basis, a = ray[:j], known[j]
         radius = gamma * np.sqrt(n) * (1 + np.sqrt(n)) * s[0] / s[j]
-        i = _packet_winner(scores, weight, basis, upper, radius)
-        if i is None:
+        if not _packet_winner(a, weight, basis, most[j], lambda level: above(upper, np.where(np.arange(d) == j, level, np.inf))[j], radius):
             active = np.flatnonzero(weight)
-            test = scores[:, active] * weight[active]
-            squared = squared_norm(test)
-            if j:
-                part = basis[:, active]
-                if np.any(part):
-                    proj = test @ part.T
-                    squared -= squared_norm(proj)
+            test, part = scaled(scores, weight[active], columns=active), basis[:, active]
+            squared = norms(test)
+            if np.any(part):
+                squared -= norms(products(test, part.T))
             length = np.sqrt(np.maximum(0.0, squared))
             peak = length.max()
             hit = length * (1 + 2 * radius / peak) >= peak
@@ -614,16 +504,15 @@ def _chart(projection, visits, *, residual=False):
                 if np.count_nonzero(first) == 1:
                     i = rows[first.argmax()]
                 else:
-                    order, _ = registered_order(x, visits, np.zeros(d, dtype=int))
+                    order, _ = registered_order(host(x), visits, np.zeros(d, dtype=int))
                     keys[order] = np.arange(n)
                     i = order[hit[order].argmax()]
-        a = scores[i] * weight
+            a = host(take(scores, np.array([i])))[0]
+        a = a * weight
         a -= basis.T @ (basis @ a)
         a -= basis.T @ (basis @ a)
         ray[j] = a / np.linalg.norm(a)
-    change = scores @ ray.T
-    change *= s
-    return replace(projection, scores=change)
+    return replace(projection, scores=products(scores, ray.T * s))
 
 
 def _weighted_midranks_1d(x: np.ndarray, weights: np.ndarray) -> np.ndarray:
@@ -635,7 +524,6 @@ def _weighted_midranks_1d(x: np.ndarray, weights: np.ndarray) -> np.ndarray:
     cum = np.r_[0.0, np.cumsum(ws)]
     ranks = np.empty(len(xs), dtype=np.float64)
     for lo, hi in zip(edges[:-1], edges[1:]):
-        # Average rank of positions [cum[lo], cum[hi]) is 0.5 * (cum[lo] + cum[hi] - 1)
         ranks[order[lo:hi]] = 0.5 * (cum[lo] + cum[hi] - 1.0)
     return ranks
 
@@ -662,7 +550,7 @@ def _evidence_observations(projection: Projection, visits=None, *, device="cpu",
     exposure = _response(_responses(x, energy, instruments.energy_error, device=device), signal, instruments.reliability, n)
     observations, energies, occupied, gain = zip(*(_posterior_view(projection, cols, exposure, visits=visits) for cols in parts))
     unit = max(n, len(projection.center)) * EPS
-    radius = unit / (1 - unit) * np.sqrt(np.max(squared_norm(x)))
+    radius = unit / (1 - unit) * np.sqrt(np.max(norms(x)))
     mapped_errors = tuple(radius * g for g in gain)
     # An exposure moves all cells along one line, and it changes their noise with their place on it. As far as both are so, it may be all there is: one view
     # holds the signal alone (one less the sine of twice the angle between a displacement and either view), and the first axis tells the exposure.
@@ -670,8 +558,6 @@ def _evidence_observations(projection: Projection, visits=None, *, device="cpu",
     alone = 1 - 2 * held[0] * held[1] / (held[0]**2 + held[1]**2)
     # If the same few cells lie far out in both views, these agree on that, whatever the order of all others is. A factor A of mean one that the energies of
     # both views share makes their mean product and either mean square E[A^2] times as large. So the least of these three tells how much of that there is.
-    # Smooth bounded-influence cross-view leverage (apart) plus Darmois-Skitovich weighted
-    # cross-view radial independence factor (1 - max(0, Spearman_w(E_0, E_1))^2) over all n sites.
     e0, e1 = energies[0], energies[1]
     w_raw = np.ones(n, dtype=np.float64) if visits is None else np.asarray(visits, dtype=np.float64)
     w_tot = float(w_raw.sum())
@@ -691,14 +577,6 @@ def _evidence_observations(projection: Projection, visits=None, *, device="cpu",
     radial_indep = max(0.0, 1.0 - rho_e * rho_e)
     weight = projection.concentration * (1 - alone * instruments.told) * np.sqrt(np.sqrt(np.prod(occupied)) * min(1.0, apart)) * radial_indep
     return observations, instruments, float(weight), mapped_errors
-
-
-def _evidence_inputs(projection: Projection, device, visits=None):
-    prepared = _evidence_observations(projection, visits=visits, device=device)
-    if prepared is None:
-        return None
-    observations, instruments, weight, mapped_errors = prepared
-    return [View.of(y, device, me) for y, me in zip(observations, mapped_errors)], instruments, weight
 
 
 def certify(projection: Projection, *, device="cpu", exact=False, visits=None, tree=None):
@@ -731,6 +609,7 @@ def certify_together(parts, *, device="cpu", exact=False):
             share[sl] = comp_w * (leaf_mass[sl] / cm) if cm > 0.0 else 0.0
             off += t.leaves
     # The part and the node there of every node of the forest: first the pieces of all parts, then the groups joined from them.
+    entropies = [tree.entropy for tree in trees]
     where = [(i, v) for i, t in enumerate(trees) for v in range(t.leaves)] + [(i, v) for i, t in enumerate(trees) for v in range(t.leaves, len(t.size))]
     seen, held, allowed = {}, {}, max(sum(len(tree.label) for tree in trees), 10_000)**1.5
 
@@ -748,28 +627,30 @@ def certify_together(parts, *, device="cpu", exact=False):
             if tree.size[node] < len(label):
                 cells = tree.cells(node)
                 visits = None if visits is None else visits[cells]
-                projection = project(projection.scores[cells], visits=visits, device=device)
+                projection = project(take(projection.scores, cells), visits=visits, device=device)
                 visits = None if visits is None else visits[projection.order]
                 label = label[cells][projection.order]
-            seen[i, node] = _Comparison(projection, device, exact, visits=visits, whole=partial(sphere, i), pieces=None if node < tree.leaves else label)
+            seen[i, node] = _Comparison(projection, device, exact, visits=visits, whole=partial(sphere, i), pieces=None if node < tree.leaves else (label, entropies[i][node]))
         # The groups looked at last keep their graphs, as long as these take no more memory than those of all cells together, or of 10,000.
         held.pop((i, node), None)
         held[i, node] = seen[i, node].n**1.5
         while sum(held.values()) > allowed and len(held) > 1:
             oldest = next(iter(held))
-            seen[oldest].views, seen[oldest].neighbors = None, [None, None]
+            seen[oldest].forget()
             del held[oldest]
         s = seen[i, node].refine()
-        # The bits of n cells vary by more than 1 / sqrt(n) from sample to sample: closer than that they need not be known.
-        known = seen[i, node].done or s.upper - s.lower <= 1.0 / np.sqrt(forest.size[v])
+        known = seen[i, node].done or s.upper - s.lower <= forest.close[v]
         if known:
-            seen[i, node].views, seen[i, node].neighbors = None, [None, None]
+            seen[i, node].forget()
             held.pop((i, node), None)
         return (s.bits, s.bits, s.bits) if known else (s.lower, s.upper, s.bits)
 
-    lower, upper, bits = averaged(forest, share, refine)
-    # Bounds that leave a piece undecided count against it.
-    bits = np.where((lower >= 1) | (upper < 1), bits, lower)
+    def time(v):
+        """How long it takes to look at a group once more, compared with others: it grows with the cells and the modes asked for."""
+        look = seen.get(where[v])
+        return forest.size[v] * (_Comparison.begin(forest.size[v], exact)[1] if look is None else look.count)
+
+    lower, upper, bits = averaged(forest, share, refine, time)
     found, first = [], 0
     for i, tree in enumerate(trees):
         own = slice(first, first + tree.leaves)
@@ -785,119 +666,90 @@ def certify_together(parts, *, device="cpu", exact=False):
 class _Comparison:
     """What the walkers of two views have in common, resolved with twice as many modes at every call.
 
-    The other modes are not resolved. What they add is read from vectors that the walks carry along: the kept modes of the other view, the contrasts of
-    exposure and the centers, which tell their part in these exactly, and half as many random vectors as there are modes at first, which tell their number.
-    All bounds that rest on the random ones hold together with probability 1 - 1 / n. The centers of a group that was joined from others are these, `pieces`.
+    The other modes are not resolved. What they add is read from vectors that the walks carry along: the kept modes of the other view and the centers, which
+    tell their part in these exactly, and random ones, half as many as there are modes at first, which tell how many positions they tell apart: so the bits
+    have a standard error. The centers of a group that was joined from others are these, `pieces`.
     """
 
     def __init__(self, projection, device, exact=False, visits=None, whole=None, pieces=None):
         self.device, self.n = device, len(projection.order)
-        self.probes = int(np.ceil(tract_size(self.n) / np.sqrt(lifetime(self.n))))
-        self.count = self.n if exact or self.n <= SMALL else 2 * self.probes
+        self.probes, self.count = self.begin(self.n, exact)
         self.support = Support(0.0, 0.0, 0.0, 0, 0.0, 0.0)
         self.carried = None
-        self.prepared = self.views = self.first = self.centers = None
-        self.neighbors = [None, None]
+        self.prepared = self.views = self.graphs = self.first = self.centers = None
 
         def observe():
             self.prepared = _evidence_observations(projection, visits=visits, device=device, whole=whole)
-            if self.prepared is not None and device == "cpu":
+            if self.prepared is not None and device == "cpu" and self.n <= LARGE:
                 self.first = self.count, self._look(self.count)
 
         def center():
-            found = for_order(projection, device=device) if pieces is None else Pieces.of(pieces)
+            found = for_order(projection, device=device) if pieces is None else Pieces.of(*pieces) if isinstance(pieces, tuple) else Pieces.of(pieces)
             self.centers = found if found is not None and found.weight else None
         # On the host the first modes of both views and the centers are looked for at the same time, unless the steps are so short that threads wait for each
         # other longer than they work.
         share(lambda job: job(), (observe, center), None if device == "cpu" and self.n >= 2048 else 1)
         self.done = self.prepared is None
 
-    def _others(self):
-        """The exposure contrasts followed by the centers, a panel at a time."""
+    @staticmethod
+    def begin(n, exact=False):
+        """The number of random vectors for n cells, and that of the modes in the first round."""
+        count = int(np.ceil(tract_size(n) / np.sqrt(lifetime(n))))
+        return count, n if exact or n <= SMALL else 2 * count
+
+    def forget(self):
+        """The graphs of both views, which can be found again."""
+        self.views = self.graphs = None
+
+    def _contrasts(self):
+        """The contrasts of exposure, a panel at a time."""
         instruments = self.prepared[1]
         if instruments.table is None:
-            contrasts = instruments.contrasts
-            yield contrasts if self.centers is None else np.column_stack((contrasts, self.centers.basis))
+            yield instruments.contrasts
         else:
             yield from instruments.table.panels()
-            if self.centers is not None:
-                yield self.centers.basis
-
-    def _sample(self, modes):
-        """Let both walks carry the random vectors to the end of a walker's life, and all others to the resolution that decides how long it is.
-
-        What a vector x has left after half a life is x'P^p x for p = life / 2, which takes a quarter of a life.
-        """
-        z, self.carried = probes(self.n, self.probes), []
-        for m in modes:
-            sample, seen = Carried(m.view, z), m.products(z)
-            self.carried.append((*self._trace(m, sample, seen), []))
-
-    def _trace(self, m, sample, seen):
-        steps = 0
-        while True:
-            steps += 1
-            moments = sample.go(steps)
-            m.rest = self._rest(m, moments, seen)
-            (_, life, _), decisive = m.life()
-            if 4 * steps >= life:
-                break
-        return min(steps, int(np.ceil(decisive / 2))), moments
-
-    def _rest(self, m, moments, seen):
-        """The sums over all modes left out. The moments of both views are asked for."""
-        doubt = np.log(self.n * 2.0 * (len(moments) - 1))
-        return Rest.sampled(m.unseen(moments, seen).mean(axis=1), m.values[-1], self.probes, doubt)
-
-    def _complete(self, modes, whole):
-        """What the walk of each view does with the kept modes of the other one, the contrasts and the centers."""
-        product, size = modes[0].columns.T @ modes[1].columns, 2 * len(self.prepared[1].inverse)
-        first = not whole and self.carried is None
-        if first:
-            self._sample(modes)
-        # Share each contrast panel across both views before releasing it.
-        blocks = [[], []]
-        for others in self._others():
-            for i, m in enumerate(modes):
-                blocks[i].append(m.columns.T @ others)
-                if first:
-                    steps, _, history = self.carried[i]
-                    history.append(m.view.carry(others, steps))
-        if first:
-            self.carried = [(steps, moments, np.column_stack(history)) for steps, moments, history in self.carried]
-        for m, pieces in zip(modes, blocks):
-            onto = np.column_stack(pieces)
-            m.onto, m.shadow = onto[:, :size], onto[:, size:].T
-        if whole:
-            for m, other in zip(modes, modes[::-1]):
-                m.rest, m.crossing, m.stray, m.taken = Rest.nothing(), Rest.nothing(len(other.values)), Rest.nothing(size), Rest.nothing(len(m.shadow))
-                m.inside = m.crossing
-            return product
-        if not first:
-            z = probes(self.n, self.probes)
-            for m, (_, moments, _) in zip(modes, self.carried):
-                m.rest = Rest.nothing() if (len(m.values) > 0 and m.values[-1] <= 0.0) else self._rest(m, moments, m.products(z))
-        for m, other, shared, (steps, _, moments) in zip(modes, modes[::-1], (product, product.T), self.carried):
-            self._stray(m, moments)
-            crossing = m.view.carry(other.columns, steps)
-            inside = None
-            if self.centers is not None:
-                columns = other.columns - self.centers.basis @ other.shadow
-                inside = m.view.carry(columns, steps)
-            self._cross(m, other, shared, crossing, inside)
-        return product
-
-    def _stray(self, m, moments):
-        size = m.onto.shape[1]
-        known = m.unseen(moments, np.column_stack((m.onto, m.shadow.T)))
-        m.stray = Rest(known[:, :size], m.values[-1])
-        m.taken = Rest(known[:, size:], m.values[-1])
 
     @staticmethod
-    def _cross(m, other, shared, crossing, inside):
-        m.crossing = Rest(m.unseen(crossing, shared), m.values[-1])
-        if inside is not None:
-            m.inside = Rest(m.unseen(inside, shared - m.shadow.T @ other.shadow), m.values[-1])
+    def _trace(m, sample, seen):
+        """What the random vectors have of as many Chebyshev polynomials of the walk as it takes to tell how long a walker lives, and how many positions he can
+        tell apart after half of that."""
+        last = 0
+        while (need := 8 if not last else m.enough()) > last:
+            last = need
+            series = sample.go(last)
+            m.sampled(series, seen)
+        return series
+
+    def _complete(self, modes, whole):
+        """What the walk of each view does with random vectors, the centers and the kept modes of the other one."""
+        product, basis = modes[0].columns.T @ modes[1].columns, None if self.centers is None else host(self.centers.basis)
+        # Share each contrast panel across both views before releasing it.
+        onto = [[m.columns.T @ x for m in modes] for x in self._contrasts()]
+        for i, m in enumerate(modes):
+            m.onto, m.shadow = np.column_stack([pair[i] for pair in onto]), None if basis is None else basis.T @ m.columns
+        if whole:
+            empty = Rest.nothing(0), np.empty(0, dtype=np.intp), 0.0
+            for m in modes:
+                m.rest, m.taken, m.crossing, m.inside = Rest.nothing(), Rest.nothing(), empty, empty
+            return product
+        z = probes(self.n, self.probes)
+        if self.carried is None:
+            self.carried = [self._trace(m, Carried(m.view, z), m.products(z)) for m in modes]
+        for m, series in zip(modes, self.carried):
+            m.sampled(series, m.products(z))
+        for m, other, shared in zip(modes, modes[::-1], (product, product.T)):
+            cols, missed, last = m.asked(other, shared, self.centers)
+            columns, picked_shared = other.columns[:, cols], shared[:, cols]
+            m.crossing = m.unseen(m.view.carry(columns, last), picked_shared), cols, missed
+            if basis is not None:
+                m.taken = m.unseen(m.view.carry(basis, last), m.shadow.T)
+                within_prod = shared - m.shadow.T @ other.shadow
+                theirs = other.shadow[:, cols]
+                unseen_in = np.maximum(0.0, other.gram.diagonal() - (other.shadow**2).sum(axis=0) - (within_prod**2).sum(axis=0))
+                drop = np.setdiff1d(np.arange(len(other.values)), cols, assume_unique=True)
+                m.inside = (m.unseen(m.view.carry(columns - basis @ theirs, last), within_prod[:, cols]), cols,
+                            float((other.weights * unseen_in)[drop].sum()))
+        return product
 
     def _look(self, count):
         """So many modes of either view."""
@@ -911,12 +763,10 @@ class _Comparison:
         return share(look, (0, 1), None if self.device == "cpu" else 1)
 
     def _resolved(self, count):
-        # Once a mode matrix spans more than one working tile, keep
-        # only one graph and one active basis on the device at a time.
-        if self.views is None and count < self.n and self.n > rows_per_block(count):
-            cp = cuda_array(self.device)
-            if cp is not None:
-                from ._resident import paired
+        if self.views is None:
+            cp = np if self.device == "cpu" else cuda_array(self.device)
+            if cp is not None and self.n > (LARGE if cp is np else 4 * SMALL):
+                from ._walks import paired
 
                 found = paired(cp, self, count)
                 if found is not None:
@@ -926,30 +776,32 @@ class _Comparison:
         self.first = None
         exhausted = (count >= self.n - 1) or all(len(m.values) > 0 and m.values[-1] <= 0.0 for m in modes)
         product = self._complete(modes, exhausted)
-        if not exhausted and self.n > 1024 and count > self.probes and self.n * (2 * self.probes) * 8 <= 64 * 1024 * 1024:
-            deg_cap = min(count, 160)
-            for m in modes:
-                if not m.rest.top or len(m.values) >= m.n - 1:
-                    continue
-                v = m.view
-                deg = np.diff(v.operator.indptr).astype(np.float64)
-                if float(deg @ deg) > float(self.n) * float(count * count):
-                    continue
-                if not hasattr(v, "_cheb_basis"):
-                    v._cheb_basis = _ChebyshevTraceBasis(v, self.probes)
-                m.rest = ChebyshevRest(v._cheb_basis, m, deg_cap)
+        for m in modes:
+            del m.view, m.columns           # all that is asked of these from here on is in their summaries
         return modes, product
 
     def refine(self) -> Support:
+        """The bits from twice as many modes at every call, and two standard errors on either side of them."""
         if not self.done:
             _, instruments, weight, _ = self.prepared
             # Dense full decomposition is faster only at small n (<= 512); above that keep sparse Krylov iterative.
             count = self.n if (self.n <= 512 and 8 * self.count > self.n) else min(self.count, self.n - 1)
             modes, product = self._resolved(count)
             exhausted = (count >= self.n - 1) or all(len(m.values) > 0 and m.values[-1] <= 0.0 for m in modes)
-            # The longer the walk, the less is left of what both views share.
-            shortest, guess, longest = zip(*(m.life()[0] for m in modes))
-            ends = {lives: _compare(modes, lives, instruments, weight, self.centers, product) for lives in {shortest, guess, longest}}
-            self.support = replace(ends[guess], lower=min(e.lower for e in ends.values()), upper=max(e.upper for e in ends.values()))
+
+            tops = {}
+
+            def compare(walks, by_chance=1.0):
+                return _compare(*walks, instruments, weight, self.centers, product, by_chance, tops)
+            walks = [Walk.of(m, m.life, m.rest) for m in modes]
+            found = compare(walks)
+            # The standard error is how far the bits move if one random vector after another is left out (Tukey 1958), and if what is left out in both views has
+            # nothing in common, instead of as much as by chance.
+            error = 0.0
+            if not exhausted:
+                lives = [m.lives(m.fewer) for m in modes]
+                others = [compare([Walk.of(m, life[i], m.fewer.column(i)) for m, life in zip(modes, lives)]).bits for i in range(self.probes)]
+                error = 2 * float(np.hypot(np.sqrt((self.probes - 1) * np.var(others)), compare(walks, 0.0).bits - found.bits))
+            self.support = replace(found, lower=max(0.0, found.bits - error), upper=found.bits + error)
             self.done, self.count = exhausted, 2 * count
         return self.support

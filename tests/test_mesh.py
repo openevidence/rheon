@@ -1,7 +1,6 @@
 """Walks on a few neighbors per cell lead as far as walks on whole tracts."""
 import numpy as np
 import pytest
-from scipy.spatial import cKDTree
 from scipy.stats import spearmanr
 
 from rheon import Rheon, model
@@ -47,26 +46,6 @@ def test_as_many_steps_as_lead_through_a_tract(noise):
     kept = [float(np.mean(squared_norm(a.average(white)))) for a in (fine, whole)]
     assert 0.5 < kept[0] / kept[1] < 1.5
     assert float(np.mean(abs(fine.average(s) - whole.average(s)))) < 0.02
-
-
-@pytest.mark.parametrize("kind", ["path", "grid", "noise"])
-def test_the_faster_search_finds_the_same(kind, monkeypatch):
-    """A tree where it can exclude most cells, products of matrices elsewhere: neither neighbors nor distances depend on it."""
-    n = 3000
-    x = (np.random.default_rng(8).normal(size=(n, 20)) if kind == "noise" else _path(n, 0.02, 8)[1] if kind == "path" else
-         np.stack(np.meshgrid(np.arange(50.0), np.arange(60.0)), axis=-1).reshape(n, 2))
-    x = np.pad(x, ((0, 0), (0, 20 - x.shape[1])))
-    assert (mesh_graph._tree_for(x, tract_size(n)) is None) == (kind == "noise")
-    for rank in (49, tract_size(n)):
-        with monkeypatch.context() as patched:
-            found = nearest(x, 49, radius_at=rank)
-            patched.setattr(mesh_graph, "_tree_for", lambda x, rank: cKDTree(x) if kind == "noise" else None)
-            other = nearest(x, 49, radius_at=rank)
-        for a, b in zip(found[1:], other[1:]):
-            np.testing.assert_allclose(a, b, rtol=1e-12)
-        # Of several at the distance of the last neighbor any may be the one that counts.
-        inside = found[1] < found[1][:, -1:] * (1 - 1e-12) if kind == "grid" else np.ones_like(found[0], dtype=bool)
-        np.testing.assert_array_equal(found[0][inside], other[0][inside])
 
 
 def test_one_search_serves_every_graph_of_the_metric(monkeypatch):

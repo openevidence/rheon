@@ -34,7 +34,7 @@ def test_stationary_zero_insertion_matches_dense_when_krylov_crosses_zero():
     H, s = _random_walk_sym(n, k=4, seed=7)
     # Ask for 40 modes (< n/2 = 48) -> Krylov runs and crosses eigenvalue 0 on stationary^perp!
     e_ref, u_ref = _dense(H, s)
-    solve = spectrum(H, s, device="cpu", connected=True)
+    solve = spectrum(H, s, connected=True)
     e_k, u_k = solve(40)
     assert e_k[-1] <= 0.0
     assert np.any(np.abs(e_k) < 1e-12)
@@ -44,14 +44,15 @@ def test_stationary_zero_insertion_matches_dense_when_krylov_crosses_zero():
 def test_large_n_never_calls_dense_when_krylov_returns_none(monkeypatch):
     n = 600
     H, s = _random_walk_sym(n, k=6, seed=11)
-    # Force _Krylov.leading to return None and verify _dense is NEVER called (routes to _sparse_eigsh)!
+    # Force _Krylov.leading to return None and verify that _dense is not called for a graph that counts as large (routes to _sparse_eigsh)!
+    monkeypatch.setattr(SP, "LARGE", 512)
     monkeypatch.setattr(SP._Krylov, "leading", lambda self, count: None)
 
     def _forbid_dense(*args, **kwargs):
         raise AssertionError("_dense must never be called for n > 512 when sparse ARPACK succeeds")
 
     monkeypatch.setattr(SP, "_dense", _forbid_dense)
-    solve = spectrum(H, s, device="cpu", connected=True)
+    solve = spectrum(H, s, connected=True)
     e_sp, u_sp = solve(8)
     assert len(e_sp) >= 8
     # Verify exact eigenpair residuals directly
@@ -63,18 +64,5 @@ def test_large_n_never_calls_dense_when_krylov_returns_none(monkeypatch):
     perm = rng.permutation(n)
     Hp = H[perm][:, perm].tocsr()
     sp_p = s[perm]
-    e_p, _ = spectrum(Hp, sp_p, device="cpu", connected=True)(8)
+    e_p, _ = spectrum(Hp, sp_p, connected=True)(8)
     np.testing.assert_allclose(e_sp[:8], e_p[:8], atol=1e-11, rtol=1e-11)
-
-
-def test_positive_power_chebyshev_tail_bound_is_exact():
-    from rheon.walk import _positive_power_chebyshev
-
-    p = np.r_[np.linspace(2.0, 40.0, 49), np.linspace(1.5, 12.0, 25)]
-    x = np.linspace(-1.0, 1.0, 4001)
-    ref = np.maximum(0.0, x[:, None]) ** p
-    for deg in (4, 12, 32, 64):
-        C, tail = _positive_power_chebyshev(p, deg)
-        approx = np.polynomial.chebyshev.chebvander(x, deg) @ C
-        err = np.abs(approx - ref).max(axis=0)
-        assert np.all(err <= tail + 1e-12)

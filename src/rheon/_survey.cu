@@ -8,11 +8,10 @@ extern "C" __global__ void moments(
 ) {
     int at = start + blockIdx.x, i = order ? order[at] : (at % 64) * groups + at / 64;
     if (i >= m) return;
-    int c = threadIdx.x;
     near += blockIdx.x * width;
     cost += blockIdx.x * width;
-    __shared__ double square[128];
-    if (c < d) {
+    __shared__ double square[1024];
+    for (int c = threadIdx.x; c < d; c += blockDim.x) {
         double origin = train ? 0. : x[near[0] * d + c];
         double center = 0.;
         #pragma unroll 4
@@ -31,7 +30,7 @@ extern "C" __global__ void moments(
         }
     }
     __syncthreads();
-    if (c == 0) {
+    if (threadIdx.x == 0) {
         double sum = 0.;
         for (int j = 0; j < d; ++j) sum += square[j];
         out[4 * i] = cost[k - 2];
@@ -91,9 +90,12 @@ extern "C" __global__ void changes(
             updated = min(1., max(0., updated));
             // If a different reduction order could put this score on
             // the other side of the query, defer it to direct insertion.
+            // The score of the query itself is known to a quarter of the
+            // guard. So a copy of a cell, whose score is that of the
+            // cell but for rounding, lies below the bound for sure.
             double absolute = variance[i] + fabs(gain) + 2. * magnitude + length + loss;
             double width = scale > 0. ? rounding * absolute / scale : 0.;
-            if (fabs(updated - bound) <= guard + width) atomicOr(uncertain + t, 1u);
+            if (fabs(updated - bound) <= guard / 2. + width) atomicOr(uncertain + t, 1u);
             step += (updated <= bound) - (score[i] <= bound);
         }
     }

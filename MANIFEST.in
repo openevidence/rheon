@@ -1,0 +1,4 @@
+include LICENSE README.md CHANGELOG.md CITATION.cff pyproject.toml
+recursive-include src/rheon *.py *.cu
+recursive-include tests *.py
+recursive-include docs/figures *.png

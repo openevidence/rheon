@@ -85,10 +85,7 @@ def test_exchangeable_roles():
         assert abs(np.mean(v) - .5) < .04
 
 
-def test_cupy_pvalues_exact_matches_host_on_training_copies_ties_and_high_dim():
-    cp = pytest.importorskip("cupy")
-    if not cp.is_available():
-        pytest.skip("CUDA unavailable")
+def test_cupy_pvalues_exact_matches_host_on_training_copies_ties_and_high_dim(cp):
     # 1. Exact training copies (100% repeat trigger), fresh queries, tied duplicates, and non-zero residuals
     rng = np.random.default_rng(2026)
     x = rng.normal(size=(420, 20))

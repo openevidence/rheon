@@ -7,13 +7,14 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
 from scipy.special import softmax
+from scipy.stats import t as student_t
 
-from .device import DeviceCSR, action, cuda_array, to_cuda_csr
+from .device import action, share
 from .geometry import EPS, blocks, midrank
-from .graph import Neighborhood, StagedTransfer, Transfer
+from .graph import Neighborhood, StagedTransfer, Transfer, mesh, tract_size
 from .kinetic import Harmonics
 from .solve import positive_factor
-from ._transit import Resident
+from .tables import cross, even, host, products, scaled, sums, take
 
 
 def unit_interval(x):
@@ -21,52 +22,6 @@ def unit_interval(x):
     y = x - np.min(x)
     high = np.max(y)
     return y / high if high > 0 else np.zeros_like(y)
-
-
-def _gpu_batched_cg(mat_csr, rhs_mat: np.ndarray, tol: float = EPS, max_iter: int = 2000) -> tuple[np.ndarray, np.ndarray]:
-    """Exact float64 batched Conjugate Gradient on CUDA for SPD M-matrix systems (I - alpha H) U = B."""
-    if cuda_array("cuda") is not None:
-        from ._positive import solve
-
-        matrix = mat_csr if isinstance(mat_csr, DeviceCSR) else to_cuda_csr(mat_csr)
-        return solve(matrix, rhs_mat, tol, max_iter)
-    import torch
-
-    n, m = rhs_mat.shape
-    mat = mat_csr.tocsr()
-    with torch.no_grad():
-        A_gpu = torch.sparse_csr_tensor(
-            torch.as_tensor(mat.indptr, dtype=torch.int64, device="cuda"),
-            torch.as_tensor(mat.indices, dtype=torch.int64, device="cuda"),
-            torch.as_tensor(mat.data, dtype=torch.float64, device="cuda"),
-            size=mat.shape, dtype=torch.float64, device="cuda",
-        )
-        B = torch.as_tensor(rhs_mat, dtype=torch.float64, device="cuda")
-        X = torch.zeros_like(B)
-        R = B.clone()
-        P = R.clone()
-        rz_old = (R * R).sum(dim=0)
-        b_norm2 = torch.clamp(rz_old, min=1e-300)
-        tol2 = (tol * tol) * b_norm2
-        active = rz_old > tol2
-        for _ in range(max_iter):
-            if not bool(active.any()):
-                break
-            AP = torch.sparse.mm(A_gpu, P)
-            pAp = (P * AP).sum(dim=0)
-            valid = active & (pAp > 1e-300)
-            if not bool(valid.any()):
-                break
-            alpha = torch.where(valid, rz_old / torch.clamp(pAp, min=1e-300), torch.zeros_like(rz_old))
-            X = X + P * alpha[None, :]
-            R = R - AP * alpha[None, :]
-            rz_new = (R * R).sum(dim=0)
-            active = valid & (rz_new > tol2)
-            beta = torch.where(active, rz_new / torch.clamp(rz_old, min=1e-300), torch.zeros_like(rz_old))
-            P = R + P * beta[None, :]
-            rz_old = rz_new
-        ok = (~active).cpu().numpy()
-        return X.cpu().numpy(), ok
 
 
 def _log_resolvent(p, index, decay):
@@ -93,33 +48,26 @@ def _log_resolvent(p, index, decay):
 
 
 class _Waves:
-    """Waves on a graph for `_settled`, with NumPy or PyTorch: the last two, their sum, and its log where it is settled. `product` multiplies by 1 - a H."""
+    """Waves on a graph for `_settled`: the last two, their sum, and its log where it is settled. A walker dies with probability 1 - `alive` at every step."""
 
-    def __init__(self, product, start, xp):
-        self.product, self.xp = product, xp
-        self.now, self.last, self.total, self.found = start, xp.zeros_like(start), start, xp.full_like(start, np.nan)
+    def __init__(self, walk, start, alive):
+        self.walk, self.alive, self.now, self.last, self.first = walk, alive, start, walk.cp.empty_like(start), True
+        self.total, self.found = start.copy(), even(start, np.nan)
 
     def go(self, twice, q):
-        new = twice * (self.now - self.product(self.now)) - self.last
-        self.now, self.last, self.total = new, self.now, self.total / q + new
+        self.walk.step(self.now, self.last, scale=twice * self.alive, first=self.first, total=self.total, fade=q)
+        self.now, self.last, self.first = self.last, self.now, False
 
-    def settle(self, enough, offset, everywhere):
-        """Is any cell left whose sum is not large enough yet? If the waves have been everywhere, not one that none has reached."""
-        live = self.found != self.found
-        done = live & (self.total > enough)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            self.found = self.xp.where(done, self.xp.log(self.total) + offset, self.found)
-        live = live & ~done
-        self.total = self.total * live
-        return bool((live & (self.total != 0) if everywhere else live).any())
+    def settle(self, *when):
+        return self.walk.settle(self.total, self.found, *when)
 
 
 def _settled(waves, gap):
     """Log of the solutions u of (1 - a H) u = start, also where they are too small for a double. The eigenvalues of H are in [-1, 1] and a = 1 - gap.
 
     With q + 1/q = 2/a they are (1 + 2 sum_k q^k T_k(H)) start / sqrt(1 - a^2). These waves T_k(H) start travel through the graph, and nowhere is one larger
-    than the start is long, here at most one. So all that come after the k-th add less than q^(k+1) / (1 - q), and a cell is settled once it has 1/EPS times as
-    much. A wave comes to a cell when q^k is about as small as the value there: nothing cancels. (The steps of conjugate gradients fit most of the spectrum.
+    than the start is long, here at most one. So all that come after the k-th add less than q^(k+1) / (1 - q), and a cell is settled once that is less than the
+    rounding of k sums. A wave comes to a cell when q^k is about as small as the value there: nothing cancels. (The steps of conjugate gradients fit most of the spectrum.
     What lies apart from it, as a pair of cells with hardly a link to all others, first grows by orders of magnitude and is then lost to rounding.) The sum is
     kept in units of q^k.
     """
@@ -132,52 +80,57 @@ def _settled(waves, gap):
         for _ in range(16):
             waves.go(2 / a, q)
         steps += 16
-        left = waves.settle(q / (1 - q) / EPS, steps * np.log(q) + np.log(2 / root), steps > len(waves.now))
+        left = waves.settle(q / (1 - q) / (steps * EPS), steps * np.log(q) + np.log(2 / root), steps > len(waves.now))
     return waves.found
 
 
-def _scaled_green(matrix, index, gap):
-    """Log of columns of the positive inverse of a matrix with all eigenvalues between gap and 2 - gap, where the matrix is; one column for a single index. What
-    cannot be reached is nan."""
-    poles = np.atleast_1d(np.asarray(index, dtype=np.int64))
-    n = matrix.shape[0]
-    out = np.empty((n, len(poles)))
-    for sl in blocks(len(poles), n):
-        start = np.zeros((n, sl.stop - sl.start))
-        start[poles[sl], np.arange(start.shape[1])] = 1.0
-        if gap >= 1.0:
-            out[:, sl] = np.where(start > 0, np.log(np.maximum(start, np.finfo(float).tiny)), np.nan)
-        else:
-            out[:, sl] = _log_solve(matrix, start, gap)
-    return out if np.ndim(index) else out[:, 0]
+def helmholtz_log_green(graph, r: np.ndarray, start_vec: np.ndarray, alpha_max: float) -> np.ndarray:
+    """Log solution of (I - alpha_max * diag(r) H diag(r)) u = start_vec on CPU or Resident GPU (CuPy & PyTorch)."""
+    from . import _resident, _walks
+    from .device import upload, workspace
+
+    gap_ct = float(1.0 - alpha_max)
+    if gap_ct >= 1.0:
+        return np.log(start_vec, out=np.full(len(start_vec), np.nan), where=start_vec > 0)
+    if isinstance(graph, _resident.Resident):
+        cp, walk, n = graph.cp, graph.far, graph.n
+        with workspace(cp):
+            col_ct = cp.empty_like(walk.col)
+            w_ct = cp.empty_like(walk.weight)
+            _walks.by_rows(
+                "rearrange", n, upload(cp, graph.indptr, np.int32), graph.col, graph.data,
+                upload(cp, r / np.sqrt(graph.degree)), walk.order, walk.place, walk.ptr, col_ct, w_ct, np.int32(n),
+            )
+            class _ScaledStored(_walks.Graph):
+                def __init__(self):
+                    self.cp, self.n, self.parts = cp, n, 1
+                    self.ptr, self.col, self.weight = walk.ptr, col_ct, w_ct
+                def settle(self, total, found, enough, offset, everywhere):
+                    return walk.settle(total, found, enough, offset, everywhere)
+            start_ord = np.ascontiguousarray(np.column_stack([start_vec[walk.order.get()], start_vec[walk.order.get()]]))
+            logs = _settled(_Waves(_ScaledStored(), _walks.placed(cp, upload(cp, start_ord)), alpha_max), gap_ct)
+            return logs[:, 0].get()[walk.rows]
+    walk_ct = _walks.Here(graph.weight, None, by=r / np.sqrt(graph.degree))
+    return _scaled_green(walk_ct, start_vec[:, None], gap_ct)[:, 0]
 
 
-def _log_solve(matrix, start, gap):
-    """The same for any start without negative values whose columns are no longer than one."""
-    if isinstance(matrix, DeviceCSR):
-        from ._cosine import _workspace
-        from ._positive import Waves
-
-        with _workspace(matrix.cp):
-            return _settled(Waves(matrix, start), gap).get()
-    if type(matrix).__module__ == "torch":
-        import torch
-
-        with torch.no_grad():
-            return _settled(_Waves(partial(torch.sparse.mm, matrix), torch.as_tensor(start, device="cuda"), torch), gap).cpu().numpy()
-    return _settled(_Waves(matrix.__matmul__, start, np), gap)
+def _scaled_green(walk, start, gap):
+    """Log of the solutions u of (1 - (1 - gap) H) u = start for the symmetric form H of a walk on the host. No column of `start` has a negative value or is
+    longer than one. What cannot be reached is nan."""
+    if gap >= 1.0:
+        return np.log(start, out=np.full(start.shape, np.nan), where=start > 0)
+    parts = blocks(start.shape[1], len(start))
+    return np.concatenate([_settled(_Waves(walk, start[:, sl][walk.order], 1 - gap), gap) for sl in parts], axis=1)[walk.place]
 
 
-def _log_error(p, index, decay, z, *, p_op=None):
-    """Largest log-relative mismatch of the killed walk equation."""
+def _log_error(p, index, decay, z, product):
+    """Largest log-relative mismatch of the killed walk equation. `product` multiplies by p."""
     height = z.max()
     if z.min() - height >= np.log(np.finfo(float).tiny):
         u = np.exp(z - height)
-        expected = np.exp(-decay) * ((p_op if p_op is not None else p) @ u)
+        expected = np.exp(-decay) * (product @ u)
         expected[index] += np.exp(-height)
         return float(np.max(abs(np.log(expected / u))))
-    if p is None:
-        p = p_op.csr.host()
     value = np.log(p.data) - decay + z[p.indices]
     expected = np.logaddexp.reduceat(value, p.indptr[:-1])
     expected[index] = np.logaddexp(0.0, expected[index])
@@ -185,148 +138,110 @@ def _log_error(p, index, decay, z, *, p_op=None):
 
 
 class Arrival:
-    """A killed random walk that reaches a specified observation."""
+    """A killed random walk that reaches a place: a cell, or an array of cells of which any will do. The `start` will be asked for, and if it is a single cell it
+    is looked for together with others."""
 
-    def __init__(self, graph: Transfer, local: Neighborhood, *, device: str = "cpu"):
+    def __init__(self, graph: Transfer, local: Neighborhood, start=None, *, device: str = "cpu"):
         self.graph = graph
         self.local = local
         self.device = device
         self.n = len(graph.degree)
+        self.start, self.known = [] if start is None or len(start) > 1 else [int(start[0])], None
         self.decay = 1.0 / graph.life
         self.alpha = np.exp(-self.decay)
         self.scale = np.sqrt(graph.degree)
         self.log_scale = np.log(self.scale)
         # A single memory-accounted sparse elimination serves every arrival query.
-        self._a_gpu = None
-        self._p_op = None
-        if isinstance(graph, StagedTransfer) and device == "cuda" and self.n > 4096:
-            from ._positive import shifted
-
-            if isinstance(graph, Resident):
-                from ._motion import Tracts
-
-                self._a_gpu = graph.shift(self.alpha)
-                if self._a_gpu is not None and isinstance(local, Tracts):
-                    local.retain()
-            else:
-                self._a_gpu = shifted(graph.weight, graph.degree, np.ones(self.n), self.alpha, device)
-        self.factor = positive_factor(self.matrix) if self._a_gpu is None else None
+        self.factor = positive_factor((sparse.eye(self.n, format="csr") - self.alpha * graph.symmetric).tocsr())
 
     @cached_property
-    def matrix(self):
-        if isinstance(self._a_gpu, DeviceCSR):
-            return self._a_gpu.host()
-        return (sparse.eye(self.n, format="csr") - self.alpha * self.graph.symmetric).tocsr()
-
-    def _shifted(self):
-        """The matrix of the killed walk where it is multiplied."""
-        if self.device == "cuda" and self.n > 4096:
-            if self._a_gpu is None:
-                self._a_gpu = to_cuda_csr(self.matrix)
-            return self._a_gpu
-        return action(self.matrix, "cpu")
-
     def _transition(self):
-        if self._p_op is None:
-            if isinstance(self.graph, Resident) and isinstance(self._a_gpu, DeviceCSR):
-                p = self.graph.transfer()
-                if p is not None:
-                    self._p_op = action(p, self.device)
-            elif isinstance(self.graph, StagedTransfer) and isinstance(self._a_gpu, DeviceCSR):
-                from ._cosine import _workspace
-                from .device import device_product
+        return action(self.graph.p)
 
-                w, cp = self.graph.weight, self._a_gpu.cp
-                if device_product(w.data.nbytes + w.indices.nbytes):
-                    try:
-                        with _workspace(cp):
-                            transition = DeviceCSR(cp, w)._normalize(1.0 / self.graph.degree)
-                            self._p_op = action(transition, self.device)
-                    except cp.cuda.memory.OutOfMemoryError:
-                        pass
-            if self._p_op is None:
-                self._p_op = action(self.graph.p, self.device)
-        return self._p_op
+    def _resolved(self, z, place):
+        return np.all(np.isfinite(z)) and _log_error(self.graph.p, place, self.decay, z, self._transition) <= np.sqrt(EPS)
 
-    def _resolved(self, z, index):
-        op = self._transition()
-        p = None if isinstance(op.matrix, DeviceCSR) else self.graph.p
-        return np.all(np.isfinite(z)) and _log_error(p, index, self.decay, z, p_op=op) <= np.sqrt(EPS)
+    def _begin(self, places):
+        """Where walks to these places begin in the symmetric form, as a list of cells and one of values for each, and what all values were divided by."""
+        cells = [np.atleast_1d(np.asarray(place, dtype=np.int64)) for place in places]
+        size = [self.scale[c[0]] if len(c) == 1 else np.linalg.norm(self.scale[c]) for c in cells]
+        return cells, [self.scale[c] / s for c, s in zip(cells, size)], np.array(size)
 
-    def log_green(self, index: int) -> np.ndarray:
-        return self.log_green_batch([index])[:, 0]
+    def log_green(self, place) -> np.ndarray:
+        return self.log_green_batch([place])[:, 0]
 
-    def log_green_batch(self, indices: np.ndarray) -> np.ndarray:
-        """Log Green's functions of several poles: by the factor if there is one, otherwise as sums of waves. So is what is too small for the factor. What
-        fails the equation of the killed walk even then is summed path by path on the logarithmic scale."""
-        poles = np.asarray(indices, dtype=np.int64)
-        shift = self.log_scale[poles] - self.log_scale[:, None]
+    def log_green_batch(self, places) -> np.ndarray:
+        """Log of the visits that a walker from every cell pays to each of these places: by the factor if there is one, otherwise as sums of waves. So is what is
+        too small for the factor. What fails the equation of the killed walk even then is summed path by path on the logarithmic scale."""
+        cells, values, size = self._begin(places)
+        start, shift = np.zeros((self.n, len(cells))), np.log(size) - self.log_scale[:, None]
+        for j, (c, v) in enumerate(zip(cells, values)):
+            start[c, j] = v
         if self.factor is None:
-            out = _scaled_green(self._shifted(), poles, 1.0 - self.alpha) + shift
+            out = _scaled_green(self.graph.far, start, 1.0 - self.alpha) + shift
         else:
-            start = np.zeros((self.n, len(poles)))
-            start[poles, np.arange(len(poles))] = 1.0
             u = self.factor.solve(start)
             u[:, ~np.all(u > 0, axis=0)] = np.nan
             out = np.log(u) + shift
-        failed = [j for j, index in enumerate(poles) if not self._resolved(out[:, j], index)]
+        failed = [j for j, c in enumerate(cells) if not self._resolved(out[:, j], c)]
         if failed and self.factor is not None:
-            out[:, failed] = _scaled_green(self._shifted(), poles[failed], 1.0 - self.alpha) + shift[:, failed]
-            failed = [j for j in failed if not self._resolved(out[:, j], poles[j])]
+            out[:, failed] = _scaled_green(self.graph.far, start[:, failed], 1.0 - self.alpha) + shift[:, failed]
+            failed = [j for j in failed if not self._resolved(out[:, j], cells[j])]
         for j in failed:
-            out[:, j] = _log_resolvent(self.graph.p, poles[j], self.decay)
+            out[:, j] = _log_resolvent(self.graph.p, cells[j], self.decay)
         return out
 
     def _arriving(self, z: np.ndarray, index: int) -> np.ndarray:
         """Log chance to be there after the next step. At the pole itself this is the average over its neighbors, not the pole."""
-        if isinstance(self.graph, Resident):
-            columns, values = self.graph.row(index)
-        else:
-            staged = isinstance(self.graph, StagedTransfer)
-            p = self.graph.weight if staged else self.graph.p
-            row = slice(p.indptr[index], p.indptr[index + 1])
-            columns, values = p.indices[row], p.data[row]
-            if staged:
-                values = values * (1.0 / self.graph.degree[index])
+        staged = isinstance(self.graph, StagedTransfer)
+        p = self.graph.weight if staged else self.graph.p
+        row = slice(p.indptr[index], p.indptr[index + 1])
+        columns, values = p.indices[row], p.data[row]
+        if staged:
+            values = values * (1.0 / self.graph.degree[index])
         source = z + self.decay
         source[index] = np.logaddexp.reduce(z[columns] + np.log(values))
         return source
 
-    def depth(self, indices) -> np.ndarray:
-        """How far every cell is from each of the given ones: the fall of the log chance of arriving there, from its highest value on."""
-        z = self.log_green_batch(indices)
-        for j, index in enumerate(indices):
-            source = self._arriving(z[:, j], int(index))
+    def depth(self, places) -> np.ndarray:
+        """How far every cell is from each of these places: the fall of the log chance of arriving there, from its highest value on."""
+        z = self.log_green_batch(places)
+        for j, place in enumerate(places):
+            source = self._arriving(z[:, j], int(np.ravel(place)[0])) if np.size(place) == 1 else z[:, j]
             z[:, j] = source.max() - source
         return z
 
-    def _work(self, source: np.ndarray) -> np.ndarray:
-        """The mean depth of every cell's neighbors: the fall of the log chance of arriving, from its highest value on."""
-        return self._transition() @ (np.max(source) - source)
+    def mean_depth(self, places) -> np.ndarray:
+        """The same, averaged over tracts."""
+        return self.local.average(self.depth(places))
 
-    def chart(self, z: np.ndarray, index: int):
-        """The walk from one cell: ranks of arrival and depth, both averaged over neighborhoods."""
-        work = self._work(self._arriving(z, index))
-        return self.local.average(np.column_stack((midrank(work, device=self.device) / (self.n + 1), work))).T
+    def charts(self, places):
+        """The walks to each of these places: the ranks of arrival, and how much deeper than there each walk is at every other one. What counts is the mean depth
+        of every cell's neighbors, and both are averaged over tracts."""
+        m, walks = len(places), [*places, *self.start]
+        if not walks:
+            return np.empty((self.n, 0)), np.empty((0, 0))
+        work = self._transition @ self.depth(walks)
+        rank = np.stack(share(partial(midrank, device=self.device), work.T), axis=1)
+        if self.start:
+            self.known = rank[:, m]
+        both = self.local.average(np.concatenate((rank[:, :m] / (self.n + 1), work[:, :m]), axis=1))
+        way = np.array([both[place, m:].reshape(-1, m).mean(axis=0) for place in places]).reshape(m, m).T
+        return both[:, :m], way - np.diag(way)[:, None]
 
     def ranks(self, indices) -> np.ndarray:
-        """Ranks of arrival at the nearest of the given cells, not averaged over neighborhoods."""
+        """Ranks of arrival at the nearest of the given cells, not averaged over tracts."""
         start = np.asarray(indices, dtype=np.int64)
-        if len(start) == 1:
-            index = int(start[0])
-            return midrank(self._work(self._arriving(self.log_green(index), index)), device=self.device)
-        # The chance to reach the set at all: every member is a source of the same weight.
-        rhs = np.zeros(self.n, dtype=np.float64)
-        rhs[start] = self.scale[start]
-        if self.factor is None:
-            length = np.sqrt(rhs @ rhs)
-            z = _log_solve(self._shifted(), rhs[:, None] / length, 1.0 - self.alpha)[:, 0] + np.log(length) - self.log_scale
-        else:
-            u = self.factor.solve(rhs)
-            z = np.log(u) - self.log_scale if np.all(u > 0) else np.full(self.n, np.nan)
-        if not self._resolved(z, start):
-            z = _log_resolvent(self.graph.p, start, self.decay)
-        return midrank(self._work(z), device=self.device)
+        if self.known is not None and list(start) == self.start:
+            return self.known
+        return midrank(self._transition @ self.depth([start])[:, 0], device=self.device)
+
+
+def passages(graph: Transfer, local, start=None, *, device: str = "cpu"):
+    """The walk to every cell, where the graph is. The `start` will be asked for."""
+    from ._resident import Passages, Resident
+
+    return Passages(graph, local, start) if isinstance(graph, Resident) else Arrival(graph, local, start, device=device)
 
 
 class Axes:
@@ -339,37 +254,155 @@ class Axes:
     """
 
     def __init__(self, arrival: Arrival, modes: Harmonics):
-        poles = self.poles = modes.poles
-        self.charts, way = np.empty((arrival.n, len(poles))), np.empty((len(poles), len(poles)))
-        z = arrival.log_green_batch(poles)
-        for j, pole in enumerate(poles):
-            self.charts[:, j], depth = arrival.chart(z[:, j], int(pole))
-            way[j] = depth[poles] - depth[pole]
+        self.places = modes.places
+        self.poles, (self.charts, way) = modes.poles, arrival.charts(self.places)
         way = (way + way.T) / 2
         crowd = np.log(np.exp(-np.maximum(way, 0.0)).sum(axis=1))
         way -= crowd + crowd[:, None]
+        self.span = np.maximum(way, 0.0)
+        np.fill_diagonal(self.span, 0.0)
         np.fill_diagonal(way, -np.inf)
-        self.count = 2 * softmax(way) if len(poles) > 1 else np.zeros_like(way)
+        self.count = 2 * softmax(way) if len(way) > 1 else np.zeros_like(way)
 
     def beside(self, root) -> np.ndarray:
         """How far every cell is from these on the axes. One that has them in its middle tells nothing."""
-        place = self.charts[root].mean(axis=0)
-        return self.charts @ np.sum(self.count * (place - place[:, None]), axis=1) / 2
+        place = host(take(self.charts, np.asarray(root))).mean(axis=0)
+        return host(products(self.charts, np.sum(self.count * (place - place[:, None]), axis=1)[:, None]))[:, 0] / 2
 
     def main(self, *, need_sign: bool = True) -> np.ndarray:
         """Without a root: the order on which most of all axes agree. There is none if another agrees as well, to within one rank. It starts on the side that
         reaches farther out, and in a figure with a mirror there is no such side unless an external prior orients it."""
         y = np.zeros(len(self.charts))
-        if len(self.poles) < 2:
+        if len(self.count) < 2:
             return y
         values, turn = np.linalg.eigh(np.diag(self.count.sum(axis=1)) - self.count)
-        part = (self.charts - self.charts.mean(axis=0)) @ (turn * np.sqrt(np.maximum(values, 0.0)))
-        values, turn = np.linalg.eigh(part.T @ part)
+        part = products(scaled(self.charts, less=sums(self.charts) / len(y)), turn * np.sqrt(np.maximum(values, 0.0)))
+        values, turn = np.linalg.eigh(cross(part, part))
         if values[-1] - values[-2] > values[-1] / len(y):
-            y = part @ turn[:, -1]
+            y = host(products(part, turn[:, -1:]))[:, 0]
             farther = y[self.poles].max() + y[self.poles].min()
             if abs(farther) > np.sqrt(EPS) * np.ptp(y):
                 y *= -np.sign(farther)
             elif need_sign:
                 y = np.zeros_like(y)
         return y
+
+    def stem(self, potency: np.ndarray) -> tuple[int, float] | None:
+        """Among three or more slow-axis boundary places and the arrival medoid, the unique place where potency is highest and falls radially across Voronoi blocks."""
+        self.multilimb_ = False
+        n = len(self.charts)
+        if len(self.span) < 3 or n < 16:
+            return None
+        values, turn = np.linalg.eigh(np.diag(self.span.sum(axis=1)) - self.span)
+        charts = host(self.charts)
+        part = products(scaled(self.charts, less=sums(self.charts) / n), turn * np.sqrt(np.maximum(values, 0.0)))
+        eig, vec = np.linalg.eigh(cross(part, part))
+        eig_pos = np.maximum(eig, 0.0)
+        d_eff = float(eig_pos.sum() ** 2 / max(float(eig_pos @ eig_pos), EPS)) if eig_pos.any() else 0.0
+        keep = np.flatnonzero(eig > float(eig.mean()))
+        if len(keep) < 2 or d_eff < 1.5:
+            return None
+        modes = host(products(part, vec[:, keep[::-1]]))
+        k_tr = min(tract_size(n), max(8, n // 4))
+        candidates = []
+        for col in range(modes.shape[1]):
+            u = modes[:, col]
+            for cell in (int(np.argmin(u)), int(np.argmax(u))):
+                near = int(np.argmin(charts[cell]))
+                tract = np.argsort(charts[:, near])[:k_tr]
+                if not any(np.isin(tract, prev).any() for _, prev in candidates):
+                    candidates.append((near, tract))
+        if len(candidates) < 3:
+            return None
+        self.multilimb_ = True
+        medoid = int(np.argmin(charts.mean(axis=0)))
+        medoid_tract = np.argsort(charts[:, medoid])[:k_tr]
+        if not any(np.isin(medoid_tract, prev).any() for _, prev in candidates):
+            candidates.append((medoid, medoid_tract))
+        means = np.full(len(candidates), np.nan)
+        for j, (_, tract) in enumerate(candidates):
+            v = potency[tract]
+            v = v[np.isfinite(v)]
+            if len(v) >= 4:
+                means[j] = float(np.mean(v))
+        fin = [j for j in range(len(candidates)) if np.isfinite(means[j])]
+        if len(fin) < 3:
+            return None
+        best = max(fin, key=lambda j: means[j])
+        ok = np.isfinite(potency)
+        if int(ok.sum()) < 12:
+            return None
+        # Data-driven spatial-block regression on the Voronoi partition of `self.charts`:
+        # captures spatial autocorrelation directly from block means with zero tuned inflation constants.
+        pl_lbl = np.argmin(charts[ok], axis=1)
+        valid_pl = [pl for pl in range(charts.shape[1]) if int(np.sum(pl_lbl == pl)) >= 4]
+        n_blk = len(valid_pl)
+        if n_blk < 4:
+            return None
+        pot_ok = potency[ok]
+        ch_ok = charts[ok, candidates[best][0]]
+        bp = np.array([float(np.mean(pot_ok[pl_lbl == pl])) for pl in valid_pl])
+        bd = np.array([float(np.mean(ch_ok[pl_lbl == pl])) for pl in valid_pl])
+        bc, dc = bp - float(np.mean(bp)), bd - float(np.mean(bd))
+        denom = float(np.sqrt(max(float(bc @ bc) * float(dc @ dc), 0.0)))
+        if denom <= 0.0:
+            return None
+        r_blk = float(-(bc @ dc) / denom)
+        if r_blk <= 0.0:
+            return None
+        df_blk = float(n_blk - 2)
+        t_rad = r_blk * float(np.sqrt(df_blk / max(1.0 - r_blk * r_blk, EPS)))
+        p_rad = float(2.0 * student_t.sf(t_rad, df=df_blk) * len(fin))
+        beta = float((bc @ dc) / max(float(dc @ dc), EPS))
+        res_blk = bc - beta * dc
+        blk_var = float((res_blk @ res_blk) / df_blk)
+        # Intersection-union uniqueness test: `best` must exceed EVERY rival candidate `j != best`.
+        pairs = len(fin) * (len(fin) - 1) / 2.0
+        pvalue = p_rad
+        for j in fin:
+            if j == best:
+                continue
+            cb = np.setdiff1d(candidates[best][1], candidates[j][1])
+            cj = np.setdiff1d(candidates[j][1], candidates[best][1])
+            vb = potency[cb]; vb = vb[np.isfinite(vb)]
+            vj = potency[cj]; vj = vj[np.isfinite(vj)]
+            if len(vb) < 4 or len(vj) < 4:
+                return None
+            diff = float(np.mean(vb) - np.mean(vj))
+            if diff <= 0.0:
+                return None
+            se2_iid = float(np.var(vb, ddof=1) / len(vb) + np.var(vj, ddof=1) / len(vj))
+            se2 = max(se2_iid, 2.0 * blk_var)
+            if se2 <= 0.0:
+                return None
+            p_j = float(2.0 * student_t.sf(diff / np.sqrt(se2), df=df_blk) * pairs)
+            pvalue = max(pvalue, p_j)
+        # Family-wise budget across all n / tract_size(n) tracts of the component.
+        if (n / tract_size(n)) * pvalue < 1.0:
+            return candidates[best][0], pvalue
+        return None
+
+    def main_block_significant(self, axis: np.ndarray, potency: np.ndarray) -> bool:
+        """Exact Voronoi-block correlation check of `potency` along `axis` (guards multi-limb 1D fallback against spatial autocorrelation and symmetric ties)."""
+        charts = host(self.charts)
+        n = len(charts)
+        ok = np.isfinite(potency) & np.isfinite(axis)
+        if int(ok.sum()) < 12:
+            return False
+        pl_lbl = np.argmin(charts[ok], axis=1)
+        valid_pl = [pl for pl in range(charts.shape[1]) if int(np.sum(pl_lbl == pl)) >= 4]
+        n_blk = len(valid_pl)
+        if n_blk < 4:
+            return False
+        pot_ok, ax_ok = potency[ok], axis[ok]
+        bp = np.array([float(np.mean(pot_ok[pl_lbl == pl])) for pl in valid_pl])
+        ba = np.array([float(np.mean(ax_ok[pl_lbl == pl])) for pl in valid_pl])
+        bc, ac = bp - float(np.mean(bp)), ba - float(np.mean(ba))
+        denom = float(np.sqrt(max(float(bc @ bc) * float(ac @ ac), 0.0)))
+        if denom <= 0.0:
+            return False
+        r_blk = abs(float((bc @ ac) / denom))
+        df_blk = float(n_blk - 2)
+        t_rad = r_blk * float(np.sqrt(df_blk / max(1.0 - r_blk * r_blk, EPS)))
+        p_rad = float(2.0 * student_t.sf(t_rad, df=df_blk))
+        return bool((n / tract_size(n)) * p_rad < 1.0)

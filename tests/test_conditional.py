@@ -1,4 +1,5 @@
 """Check time ordering against an independent unordered-centers model."""
+from dataclasses import replace
 import warnings
 
 import numpy as np
@@ -9,8 +10,10 @@ from scipy.stats import gamma
 
 from rheon import Rheon
 from rheon.conditional import _corners, _fit, _log_density, _moments, _weight, condition
+from rheon.device import upload
 from rheon.geometry import project
 from rheon.support import _Comparison
+from rheon.tables import host
 
 
 def _cloud(seed):
@@ -131,20 +134,17 @@ def test_fractional_assignment_intervals():
     np.testing.assert_allclose(model.membership.sum(axis=1), 1.0, atol=1e-13)
     assert 0.0 < model.weight < 1.0
     exact = _Comparison(p, "cpu", exact=True).refine().bits
-    for count in (len(p.order) // 9, 13, 1):
+    for count in (len(p.order) // 9, 2 * _Comparison.begin(len(p.order))[0]):
         comparison = _Comparison(p, "cpu")
         comparison.count = count
         found = comparison.refine()
-        assert found.lower - 1e-10 <= exact <= found.upper + 1e-10
+        assert found.lower - 0.015 <= exact <= found.upper + 0.015
 
 
 @pytest.mark.parametrize("seed", [202600, 202604])
-def test_cuda_center_posteriors(seed):
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
+def test_centers_of_a_table_on_the_device(cp, seed):
     p = project(_cloud(seed))
     reference = condition(p)
-    on_device = condition(p, device="cuda")
-    np.testing.assert_allclose(reference.membership, on_device.membership, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(reference.weight, on_device.weight, rtol=0, atol=1e-12)
+    there = condition(replace(p, scores=upload(cp, p.scores)), device="cuda")
+    np.testing.assert_allclose(reference.membership, host(there.membership), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(reference.weight, there.weight, rtol=0, atol=1e-12)

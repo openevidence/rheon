@@ -1,23 +1,15 @@
 """Reduce exact contact lists and count conformal rank changes on CUDA."""
 from __future__ import annotations
 
-from functools import lru_cache
-from importlib.resources import files
-
 import numpy as np
 
 from ._contacts import accelerated
-from .device import upload
+from .device import program, upload, workspace
 from .geometry import EPS
 
 
-@lru_cache(None)
-def _kernels():
-    import cupy as cp
-
-    source = files(__package__).joinpath("_survey.cu").read_text(encoding="utf-8")
-    module = cp.RawModule(code=source, options=("--std=c++17", "--fmad=false"))
-    return tuple(module.get_function(name) for name in ("moments", "changes"))
+def kernels():
+    return program("_survey.cu")
 
 
 def _survey(cp, x, k, query=None, table=None, residual=None, tolerance=None):
@@ -47,18 +39,13 @@ def _survey(cp, x, k, query=None, table=None, residual=None, tolerance=None):
                                         tolerance, table.error * EPS * (d + 2))))
 
     def collect(raw, new, index, cost, start, groups, active, order=None):
-        kernel, update = _kernels()
-        kernel((len(index),), (128,), (
-            raw, index, cost, out, extra[0], extra[1],
-            *map(np.int32, (m, d, k, width, start, groups, train)),
-            np.uint64(0) if order is None else order,
-        ))
+        run = kernels()
+        run("moments", (len(index),), 128, raw, index, cost, out, extra[0], extra[1], *map(np.int32, (m, d, k, width, start, groups, train)),
+            np.uint64(0) if order is None else order)
         if not train:
             tiles = active.shape[1]
-            update((len(index), (tiles + 127) // 128), (128,), (
-                raw, new, active, out, *inputs, delta, uncertain,
-                *map(np.int32, (m, d, k, start, groups, tiles)), *bounds,
-            ))
+            run("changes", (len(index), (tiles + 127) // 128), 128, raw, new, active, out, *inputs, delta, uncertain,
+                *map(np.int32, (m, d, k, start, groups, tiles)), *bounds)
 
     if not accelerated(x, y, width, width, train, consume=collect, reverse=reverse):
         return None
@@ -74,11 +61,8 @@ def moments(cp, x, k, **query):
     For a query also return the change in rank, except that split shells
     and overlapping arithmetic intervals request a direct recount.
     """
-    pool = cp.cuda.MemoryPool()
     try:
-        with cp.cuda.using_allocator(pool.malloc):
+        with workspace(cp):
             return _survey(cp, x, k, **query)
     except cp.cuda.memory.OutOfMemoryError:
         return None
-    finally:
-        pool.free_all_blocks()

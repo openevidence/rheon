@@ -1,25 +1,23 @@
-// A row of k nominations occupies ceil(k * Bits / 8) bytes. Bits is
-// ceil(log2 n); it lies between 8 and 24 in the tiled search domain.
-// Three zero padding bytes at the end admit a final four-byte read.
+// A row of k nominations holds their numbers, three bytes for each: they lie below 2^24.
 using Index = unsigned char;
+constexpr int Tile = TILE;
 constexpr unsigned All = 0xffffffffu;
 
 extern "C" __global__ void pack(
     const int *ids, const double *distance, Index *dest, double *cut, Index *split, int *next,
     int n, int k, int start, int groups, int rows, double zero, double tol, const int *order
 ) {
-    int stride = (k * Bits + 7) / 8;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * stride) return;
-    int row = i / stride, byte = i % stride, q = start + row;
+    if (i >= rows * k) return;
+    int row = i / k, j = i % k, q = start + row;
     int a = order ? order[q] : (q % Tile) * groups + q / Tile;
     if (a >= n) return;
-    int offset = row * (k + 1), j = 8 * byte / Bits, shift = 8 * byte % Bits;
-    unsigned word = unsigned(ids[offset + j]) >> shift;
-    if (shift + 8 > Bits && j+1 < k)
-        word |= unsigned(ids[offset + j+1]) << (Bits-shift);
-    dest[(long long)a * stride + byte] = Index(word);
-    if (!byte) {
+    int offset = row * (k + 1), id = ids[offset + j];
+    Index *to = dest + ((long long)a * k + j) * 3;
+    to[0] = id;
+    to[1] = id >> 8;
+    to[2] = id >> 16;
+    if (!j) {
         double p = distance[offset + k-1], r = distance[offset + k];
         if (p <= zero) p = 0.;
         if (r <= zero) r = 0.;
@@ -42,10 +40,8 @@ __device__ double separation(const double *x, int a, int b, int d, double zero) 
 }
 
 __device__ int unpack(const Index *list, int i, int j, int k) {
-    const Index *p = list + (long long)i*((k * Bits + 7) / 8) + j*Bits/8;
-    unsigned word = unsigned(p[0]) | (unsigned(p[1]) << 8) |
-                    (unsigned(p[2]) << 16) | (unsigned(p[3]) << 24);
-    return (word >> (j*Bits % 8)) & ((1u << Bits)-1);
+    const Index *p = list + ((long long)i * k + j) * 3;
+    return p[0] | p[1] << 8 | p[2] << 16;
 }
 
 // Parent pointers only decrease. Components meet at the least site ID.
@@ -176,15 +172,18 @@ extern "C" __global__ void order(const int *ptr, int *col) {
 extern "C" __global__ void weights(
     const int *ptr, const int *col, const double *x, const double *cut,
     const double *radius, const int *p, const int *j, const double *values,
-    double *weight, double *degree, int n, int d, double zero, const int *site
+    double *weight, double *degree, int n, int d, double zero
 ) {
     Shells shells = {p, j, values};
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, t = threadIdx.x & 31;
-    if (row >= n) return;
-    int i = site ? site[row] : row;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32, t = threadIdx.x & 31;
+    if (i >= n) return;
     double sum = 0.;
-    for (int f = ptr[row]+t; f < ptr[row+1]; f += 32) {
+    for (int f = ptr[i]+t; f < ptr[i+1]; f += 32) {
         int b = col[f];
+        if (b >= n) {                   // a place that is left at the end of a row
+            weight[f] = 0.;
+            continue;
+        }
         double z = separation(x, i, b, d, zero);
         double variance = (radius[i]*radius[i] + radius[b]*radius[b]) * .5;
         double base = z == 0. ? 1. : exp(-z/variance);
@@ -199,27 +198,13 @@ extern "C" __global__ void weights(
 }
 
 extern "C" __global__ void scale(
-    const int *ptr, const int *col, double *w, const double *inv, int n, const int *site
+    const int *ptr, int *col, double *w, const double *inv, int n
 ) {
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, t = threadIdx.x & 31;
-    if (row < n) {
-        int i = site ? site[row] : row;
-        for (int f = ptr[row]+t; f < ptr[row+1]; f += 32) w[f] *= inv[col[f]]*inv[i];
-    }
-}
-
-// Every unsigned word lies within 2^shift of the common base. Borrow
-// the remaining high bits for the part of the site ID above bit 15.
-extern "C" __global__ void encode_rows(
-    const int *col, unsigned short *short_id, unsigned long long *value,
-    unsigned long long base, int shift, int nnz
-) {
-    int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p < nnz) {
-        unsigned long long id = col[p];
-        short_id[p] = static_cast<unsigned short>(id);
-        value[p] = (value[p]-base) | ((id >> 16) << shift);
-    }
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32, t = threadIdx.x & 31;
+    if (i < n)
+        for (int f = ptr[i]+t; f < ptr[i+1]; f += 32)
+            if (col[f] >= n) col[f] = i;
+            else w[f] *= inv[col[f]]*inv[i];
 }
 
 // Density order uses only the radius at one rank, not an edge table.
@@ -346,10 +331,9 @@ extern "C" __global__ void outgoing(
     }
 }
 
-// Return the argument of the original host exponential, in row order.
 extern "C" __global__ void affinities(
     const int *ptr, const int *col, const double *x, const double *radius,
-    double *exponents, int n, int d, double zero
+    double *w, int n, int d, double zero
 ) {
     int a = (blockIdx.x * blockDim.x + threadIdx.x) / 32, t = threadIdx.x & 31;
     if (a >= n) return;
@@ -357,7 +341,7 @@ extern "C" __global__ void affinities(
         int b = col[s];
         double z = separation(x, a, b, d, zero);
         double scale = (radius[a]*radius[a] + radius[b]*radius[b]) * .5;
-        exponents[s] = z == 0. ? 0. : -z/scale;
+        w[s] = z == 0. ? 1. : exp(-z/scale);
     }
 }
 

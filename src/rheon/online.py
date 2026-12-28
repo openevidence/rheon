@@ -101,6 +101,8 @@ class Calibration:
             raise ValueError("Conformal calibration needs at least four reference observations")
         m = min(max(2, int(np.ceil(np.log2(total + 1)))), total - 1)
         scale2 = float(np.max(squared_norm(x))) if n_sites and d else 0.0
+        if not np.isfinite(scale2):
+            scale2 = 0.0
         error = 8.0 * EPS * (d + 2) * max(scale2, 1.0)
         if n_sites == 1 or d == 0:
             dm = np.zeros(n_sites, dtype=np.float64)
@@ -152,8 +154,9 @@ class Calibration:
         else:
             k_site = min(m, n_sites)
             idx, dist2 = nearest(self.x, k_site, query=queries, device=device)
-            d2_q = dist2 + residual2[:, None]
-            dist = np.where(d2_q <= self.error, 0.0, np.sqrt(np.maximum(d2_q, 0.0)))
+            with np.errstate(over="ignore", invalid="ignore"):
+                d2_q = dist2 + residual2[:, None]
+                dist = np.where(np.isfinite(d2_q) & (d2_q <= self.error), 0.0, np.sqrt(np.maximum(d2_q, 0.0)))
             if np.all(self.visits == 1):
                 dq = dist.mean(axis=1)
                 loc_q = np.median(self.dm[idx], axis=1)
@@ -213,16 +216,32 @@ def interpolation(metric, queries):
     k = tract_size(n)
     gamma = EPS * max(n, d)
     for sl in blocks(len(queries), n):
-        cost = cdist(queries[sl], metric, "sqeuclidean")
+        with np.errstate(over="ignore", invalid="ignore"):
+            cost = cdist(queries[sl], metric, "sqeuclidean")
         for offset, dist in enumerate(cost):
-            exact = np.flatnonzero(dist <= 4 * gamma**2 * radius2)
+            if not np.all(np.isfinite(dist)):
+                q_row = queries[sl.start + offset]
+                mag = max(float(np.max(np.abs(q_row))) if q_row.size else 0.0, float(np.max(np.abs(metric))) if metric.size else 0.0)
+                if mag > 0.0 and np.isfinite(mag):
+                    _, exp = np.frexp(mag)
+                    sc = float(np.ldexp(1.0, -int(exp)))
+                    m_sc = metric * sc
+                    q_sc = q_row * sc
+                    dist = cdist(q_sc[None, :], m_sc, "sqeuclidean")[0]
+                    r2_sc = float(np.max(squared_norm(m_sc))) if len(m_sc) else 0.0
+                    copy_sc = 4 * gamma**2 * r2_sc
+                    err_sc = 8 * EPS * (d + 2) * max(r2_sc, float(np.max(dist)))
+                else:
+                    copy_sc, err_sc = 4 * gamma**2 * radius2, 8 * EPS * (d + 2) * radius2
+            else:
+                copy_sc, err_sc = 4 * gamma**2 * radius2, 8 * EPS * (d + 2) * radius2
+            exact = np.flatnonzero(dist <= copy_sc)
             if len(exact):
                 if np.all(metric[exact] == metric[exact[0]]):
                     exact = exact[:1]
                 yield sl.start + offset, exact, np.full(len(exact), 1 / len(exact))
                 continue
-            error = 8 * EPS * (d + 2) * radius2
-            ix, w, _ = _fractional_shell(dist, k, error)
+            ix, w, _ = _fractional_shell(dist, k, err_sc)
             w /= dist[ix]
             yield sl.start + offset, ix, w / w.sum()
 
@@ -237,9 +256,11 @@ def shares(metric, queries, *, device="cpu"):
         index, distance = nearest(metric, min(k + 1, n), query=queries[sl], device=device)
         same = distance <= copy
         unclear = np.count_nonzero(same, axis=1) > 1
-        for j in (1, k):
-            if j < distance.shape[1]:
-                unclear |= distance[:, j] - distance[:, j - 1] <= error
+        with np.errstate(invalid="ignore"):
+            unclear |= ~np.all(np.isfinite(distance[:, :min(k + 1, distance.shape[1])]), axis=1)
+            for j in (1, k):
+                if j < distance.shape[1]:
+                    unclear |= (distance[:, j] - distance[:, j - 1]) <= error
         index, distance, same = index[:, :k], distance[:, :k], same[:, :k]
         with np.errstate(divide="ignore", invalid="ignore"):
             weight = np.where(same.any(axis=1)[:, None], same, 1 / distance)

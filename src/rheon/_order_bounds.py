@@ -5,16 +5,15 @@ zero. Otherwise compute the original fit, including both starting points.
 """
 from __future__ import annotations
 
-from functools import lru_cache
-from importlib.resources import files
 import math
 
 import numpy as np
 from scipy.spatial.distance import pdist
 
 from .conditional import _scale, condition
-from .device import cores, cuda_array, share, upload
-from .geometry import EPS, rows_per_block, squared_norm
+from .device import cores, cuda_array, program, share, upload, workspace
+from .geometry import EPS, rows_per_block
+from .tables import host, norms, sums, take
 
 
 def _block_cost(x, k):
@@ -42,13 +41,8 @@ def _block_cost(x, k):
     return (b - k) / 2 * (pivot - math.sqrt(np.einsum("i,i->", below, below) / q))
 
 
-@lru_cache(None)
-def _within():
-    import cupy as cp
-
-    source = files(__package__).joinpath("_within.cu").read_text(encoding="utf-8")
-    module = cp.RawModule(code=source, options=("--std=c++17", "--fmad=false"))
-    return tuple(module.get_function(name) for name in ("within", "histogram", "select_byte", "shortfall"))
+def kernels():
+    return program("_within.cu")
 
 
 def _slabs(x, blocks):
@@ -61,14 +55,14 @@ def _slabs(x, blocks):
         for i in range(start, stop, step):
             j = min(i + step, stop)
             rows = i + np.arange(j-i)[:, None] + blocks * np.arange(b)
-            yield x[rows]
+            yield take(x, rows.ravel()).reshape(*rows.shape, d)
 
 
 def _distances(cp, rows):
     width, d = rows.shape[1:]
     pairs = width * (width - 1) // 2
     out = cp.empty((len(rows), pairs), cp.float64)
-    _within()[0]((len(rows), (pairs + 255) // 256), (256,), (upload(cp, rows), out, *map(np.int64, (pairs, width, d))))
+    kernels()("within", (len(rows), (pairs + 255) // 256), 256, upload(cp, rows), out, *map(np.int64, (pairs, width, d)))
     return out
 
 
@@ -83,11 +77,11 @@ def _shortfalls(cp, distances, rank):
     remaining = cp.empty(n, cp.int32)
     sums = cp.empty((n, pieces), cp.float64)
     counts = cp.empty((n, pieces, 256), cp.int32)
-    _, histogram, select, shortfall = _within()
+    run = kernels()
     for shift in range(56, -1, -8):
-        histogram((n, pieces), (256,), (distances, keys, counts, np.int32(length), np.int32(shift)))
-        select((n,), (256,), (keys, remaining, counts, np.int32(pieces), np.int32(rank), np.int32(shift)))
-    shortfall((n, pieces), (256,), (distances, keys, sums, np.int32(length)))
+        run("histogram", (n, pieces), 256, distances, keys, counts, np.int32(length), np.int32(shift))
+        run("select_byte", (n,), 256, keys, remaining, counts, np.int32(pieces), np.int32(rank), np.int32(shift))
+    run("shortfall", (n, pieces), 256, distances, keys, sums, np.int32(length))
     return keys.get().view(np.float64), sums.get().sum(axis=1)
 
 
@@ -98,14 +92,10 @@ def _row_costs(cp, distances, b, k):
 
 
 def _costs(cp, x, blocks, k):
-    pool = cp.cuda.MemoryPool()
-    try:
-        with cp.cuda.using_allocator(pool.malloc):
-            for rows in _slabs(x, blocks):
-                yield from _row_costs(cp, _distances(cp, rows), rows.shape[1], k)
-                del rows
-    finally:
-        pool.free_all_blocks()
+    with workspace(cp):
+        for rows in _slabs(x, blocks):
+            yield from _row_costs(cp, _distances(cp, rows), rows.shape[1], k)
+            del rows
 
 
 def _trace(x, k, *, device="cpu"):
@@ -126,6 +116,7 @@ def _trace(x, k, *, device="cpu"):
                 return math.fsum(_costs(cp, x, blocks, k)) / n
             except cp.cuda.memory.OutOfMemoryError:
                 pass
+    x = host(x)
 
     def cost(j):
         return _block_cost(x[j::blocks], k)
@@ -159,7 +150,7 @@ def _density_ceiling(gap, d, length, longest):
 def _ceiling(x, k, features, *, device="cpu"):
     """Upper log density when all axes contribute to the shape statistic."""
     n, d = x.shape
-    peak = squared_norm(x).max()
+    peak = norms(x).max()
     # Allow for rounding in the distances, moments and scatter reductions.
     scale = (n * (d + k) + d * d) * EPS
     if scale >= 1:
@@ -172,7 +163,7 @@ def _ceiling(x, k, features, *, device="cpu"):
     # scatter down to this lower trace (same AM/GM), apply Hadamard, and
     # maximize the product by filling all diagonals up to a common level
     # or their own upper bounds, whichever comes first.
-    v = np.sort(squared_norm(x.T) / n) + error
+    v = np.sort(sums(x, x) / n) + error
     tail = np.r_[0., np.cumsum(v[:-1])]
     height = np.max((trace - tail) / np.arange(d, 0, -1))
     gap = math.log(trace / d) - np.log(np.minimum(v, height)).mean()

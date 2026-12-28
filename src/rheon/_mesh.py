@@ -8,64 +8,34 @@ sorted symmetric graph only while working on that view.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import lru_cache
-from importlib.resources import files
 
 import numpy as np
 
 from . import _contacts
-from .device import _Rows, upload
-from .geometry import EPS, blocks, squared_norm
+from .device import program, upload, workspace
+from .geometry import EPS, blocks
 from .graph import _kernel, mesh, tract_size
+from .tables import argsort, counting, filled, host, inverse, norms, numbered, take
 
 
-@lru_cache(None)
-def _module(bits):
-    import cupy as cp
-
-    header = f"constexpr int Bits = {bits}, Tile = {_contacts._TILE};\n"
-    program = files(__package__).joinpath("_mesh.cu").read_text(encoding="utf-8")
-    return cp.RawModule(code=header + program, options=("--fmad=false", "--std=c++17"))
+def kernels():
+    return program("_mesh.cu", TILE=_contacts._TILE)
 
 
-class _Operator(_Rows):
-    def __init__(self, cp, ptr, col, data, degree, connected):
-        self.cp, self.shape, self.large = cp, (len(degree),) * 2, False
-        self.ptr, self.col, self.data = ptr, col, data
-        self.stationary = np.sqrt(degree / degree.sum())
-        self.connected = connected
-
-    def _compact(self, module):
-        """In-place, lossless coding of the weights with a half-word site index."""
-        cp = self.cp
-        words = self.data.view(cp.uint64)
-        # At least one bit leaves a valid shift even for a matrix with
-        # fewer than 65536 rows. In that case the high ID part is zero.
-        borrow = max(1, (self.shape[0]-1).bit_length()-16)
-        low, high = words.min(), words.max()
-        base = np.uint64(low.get())
-        shift = 64-borrow
-        if int(high.get())-int(base) >= 1 << shift:
-            return
-        ids = cp.empty(len(words), cp.uint16)
-        module.get_function('encode_rows')(((len(words)+127)//128,), (128,), (
-            self.col, ids, words, base, np.int32(shift), np.int32(len(words))))
-        self.col, self.data, self.base, self.borrowed = ids, words, base, borrow
+def _threads(count):
+    return (count + 127) // 128,
 
 
 def _shells(x, k, split, cut, zero, tol, mass=None):
     """The same all-site comparison as graph.neighborhood for ambiguous rows."""
-    n, d = x.shape
+    n = len(x)
     size = np.zeros(n, dtype=np.int64)
     ids, weights = [], []
     radius = np.sqrt(cut)
     total = (n - len(split))*k
     for i in split:
-        distance = np.empty(n)
-        for sl in blocks(n, d):
-            distance[sl] = squared_norm(x[sl] - x[i])
+        distance = norms(x, center=host(take(x, np.array([i])))[0])
         distance[distance <= zero] = 0.
         distance[i] = np.inf
         interior = distance < cut[i] - tol
@@ -103,8 +73,7 @@ class Packed:
 
     cp: object
     k: int
-    bits: int
-    packed: np.ndarray
+    packed: object              # three bytes for every number, on the device
     following: np.ndarray | None
     far: np.ndarray | None
     cut: np.ndarray
@@ -116,84 +85,48 @@ class Packed:
     def of(cls, cp, x, mapped_error=0., *, keep_guard=True):
         n, d = x.shape
         k, s = mesh(n), tract_size(n)
-        bits = (n-1).bit_length()
-        stride = (bits*k + 7)//8
-        if (x.dtype != np.float64 or not 8 <= bits <= 24 or k+1 >= n or
-                2*n*k + 32 >= 1 << 31):
+        if x.dtype != np.float64 or not 128 < n <= 1 << 24 or k+1 >= n or 2*n*k + 32 >= 1 << 31:
             return None
-        largest = np.max(squared_norm(x))
+        largest = np.max(norms(x))
         err = max(n, d)*EPS*np.sqrt(largest) + mapped_error
         zero = (2*err)**2
         gamma = (d+2)*EPS / (1 - (d+2)*EPS)
         tol = 8 * largest * gamma
         packed = cut = split = following = None
-        pool = cp.cuda.MemoryPool()
 
         def collect(raw, query, index, distance, start, groups, reverse, order=None):
             nonlocal packed, cut, split, following
             if packed is None:
-                packed = cp.zeros(n*stride + 3, cp.uint8)
+                packed = cp.empty(3*n*k, cp.uint8)
                 cut, split = cp.empty(n, cp.float64), cp.empty(n, cp.uint8)
                 following = cp.empty(n, cp.int32) if keep_guard else np.uint64(0)
             rows = len(index)
-            _module(bits).get_function("pack")(((rows*stride + 127)//128,), (128,), (
-                index, distance, packed, cut, split, following,
-                *map(np.int32, (n, k, start, groups, rows)), np.float64(zero), np.float64(tol),
-                np.uint64(0) if order is None else order,
-            ))
+            kernels()("pack", _threads(rows*k), 128, index, distance, packed, cut, split, following,
+                      *map(np.int32, (n, k, start, groups, rows)), np.float64(zero), np.float64(tol), np.uint64(0) if order is None else order)
 
         far = np.empty(n) if k < s else None
-        try:
-            if not _contacts.accelerated(x, x, k+1, max(k+1, s), True, consume=collect, pool=pool, outer=far):
-                return None
-            archive, radius2, tied = packed.get(), cut.get(), np.flatnonzero(split.get())
-            next_id = following.get() if keep_guard else None
-        except cp.cuda.memory.OutOfMemoryError:
+        if not _contacts.accelerated(x, x, k+1, max(k+1, s), True, consume=collect, outer=far):
             return None
-        finally:
-            packed = cut = split = following = None
-            pool.free_all_blocks()
-        return cls(cp, k, bits, archive, next_id, far, radius2, tied, zero, tol)
+        return cls(cp, k, packed, following.get() if keep_guard else None, far, cut.get(), np.flatnonzero(split.get()), zero, tol)
 
     @property
     def width(self):
         return self.k + int(self.following is not None)
 
-    def hold(self):
-        """Store the main nominations on their reader's device between stages."""
-        from ._cosine import _workspace
-
-        cp = self.cp
-        try:
-            with _workspace(cp):
-                self.packed = upload(cp, self.packed, np.uint8)
-        except cp.cuda.memory.OutOfMemoryError:
-            pass
-
-    def recover(self):
-        """Return the bytes before using device memory to grow the basis."""
-        if isinstance(self.packed, self.cp.ndarray):
-            self.packed = self.packed.get()
-
     def ids(self, count):
-        """Decode in row order without a device or a full table of bits."""
+        """The same numbers on the host."""
         if not 0 < count <= self.width:
             raise ValueError("Invalid rank count")
-        n = len(self.cut)
-        self.recover()
+        n, near = len(self.cut), min(self.k, count)
         out = np.empty((n, count), np.int32)
-        stride = (self.k*self.bits + 7)//8
-        for j in range(min(self.k, count)):
-            start, shift = divmod(j*self.bits, 8)
-            word = np.ndarray((n,), '<u4', self.packed, start, (stride,))
-            out[:, j] = (word >> shift) & ((1 << self.bits) - 1)
+        out[:, :near] = host(self.packed).reshape(n, self.k, 3)[:, :near] @ np.array([1, 1 << 8, 1 << 16], np.int32)
         if count > self.k:
             out[:, self.k] = self.following
         return out
 
     def _host(self, x, count):
-        index, d = self.ids(count), x.shape[1]
-        values = np.zeros(index.shape)
+        index, x = self.ids(count), host(x)
+        values, d = np.zeros(index.shape), x.shape[1]
         for sl in blocks(len(x), count, item_bytes=16):
             for j in range(d):
                 diff = x[sl, j:j+1] - x[index[sl], j]
@@ -207,24 +140,19 @@ class Packed:
         source = upload(cp, x)
         rows, d = x.shape
         index, values = np.empty((rows, count), np.int32), np.empty((rows, count))
-        take = _module(self.bits).get_function('prefix')
         for sl in blocks(rows, count, item_bytes=12):
             size = sl.stop-sl.start
             ids, cost = cp.empty((size, count), cp.int32), cp.empty((size, count), cp.float64)
-            take(((size*count + 127)//128,), (128,), (
-                packed, guard, source, ids, cost, *map(np.int32, (d, self.k, count, sl.start, size))))
-            ids.get(out=index[sl])
-            cost.get(out=values[sl])
+            kernels()("prefix", _threads(size*count), 128, packed, guard, source, ids, cost, *map(np.int32, (d, self.k, count, sl.start, size)))
+            index[sl], values[sl] = ids.get(), cost.get()
             del ids, cost
         return index, values
 
     def prefix(self, x, count):
         if not 0 < count <= self.width or len(x) != len(self.cut):
             raise ValueError("Incompatible contact table")
-        from ._cosine import _workspace
-
         try:
-            with _workspace(self.cp):
+            with workspace(self.cp):
                 return self._read(x, count)
         except self.cp.cuda.memory.OutOfMemoryError:
             pass
@@ -235,14 +163,11 @@ class Packed:
         cp, n = self.cp, len(self.cut)
         if np.shape(eligible) != (n,):
             raise ValueError("Invalid site mask")
-        from ._cosine import _workspace
-
         try:
-            with _workspace(cp):
-                parent = upload(cp, np.arange(n, dtype=np.int32), np.int32)
-                _module(self.bits).get_function('connect_sites')(((n*self.k+127)//128,), (128,), (
-                    upload(cp, self.packed, np.uint8), upload(cp, eligible, np.uint8), parent,
-                    np.int32(n), np.int32(self.k)))
+            with workspace(cp):
+                parent = counting(n)
+                kernels()("connect_sites", _threads(n*self.k), 128, upload(cp, self.packed, np.uint8), upload(cp, eligible, np.uint8), parent,
+                                   np.int32(n), np.int32(self.k))
                 labels = parent.get()
                 del parent
         except cp.cuda.memory.OutOfMemoryError:
@@ -259,13 +184,11 @@ def forest(table, x, k):
     pairs at once, then sort the selected keys to recover the same
     ordering as visiting every pair in turn.
     """
-    from ._cosine import _workspace
-
     cp = table.cp
     if not 0 < k <= table.k or len(x) != len(table.cut):
         raise ValueError("Incompatible density graph")
     try:
-        with _workspace(cp):
+        with workspace(cp):
             return _forest(cp, table, x, k)
     except cp.cuda.memory.OutOfMemoryError:
         return None
@@ -276,34 +199,29 @@ def _forest(cp, table, x, k):
     from scipy.sparse.csgraph import connected_components
 
     n, d = x.shape
-    module = _module(table.bits)
-    grid, block = ((n*k+127)//128,), (128,)
-    shape = tuple(map(np.int32, (n, table.k, k)))
+    run, grid, shape = kernels(), _threads(n*k), tuple(map(np.int32, (n, table.k, k)))
     near = upload(cp, table.packed, np.uint8)
     squared = cp.empty(n, cp.float64)
-    module.get_function('level')(((n+127)//128,), block, (
-        near, upload(cp, x), squared, shape[0], np.int32(d), *shape[1:], np.float64(table.zero)))
-    order = np.argsort(np.sqrt(squared.get()), kind='stable')
-    rank = np.empty(n, dtype=np.int64)
-    rank[order] = np.arange(n)
+    run("level", _threads(n), 128, near, upload(cp, x), squared, shape[0], np.int32(d), *shape[1:], np.float64(table.zero))
+    order = argsort(np.sqrt(squared.get()), device="cuda")
+    rank = inverse(order)
     index = upload(cp, rank, np.int32)
     best = index.copy()
-    module.get_function('ascent')(grid, block, (near, index, best, *shape))
+    run("ascent", grid, 128, near, index, best, *shape)
     basin = order[best.get()]
     while True:
         step = basin[basin]
         if np.array_equal(step, basin):
             break
         basin = step
-    roots, component = np.unique(basin, return_inverse=True)
+    roots, component, _ = numbered(basin)
     count, selected = len(roots), []
     # Components are numbered by their least peak before and after
     # contraction. Each edge reduces the component count by one.
     sentinel = np.uint64(n*n)
     while count > 1:
-        keys = cp.full(count, sentinel, cp.uint64)
-        module.get_function('links')(grid, block, (
-            near, index, upload(cp, component, np.int32), keys, *shape))
+        keys = filled(count, sentinel, np.uint64)
+        run("links", grid, 128, near, index, upload(cp, component, np.int32), keys, *shape)
         chosen = np.unique(keys.get())
         chosen = chosen[chosen < sentinel].astype(np.int64)
         if not len(chosen):
@@ -329,7 +247,6 @@ class Nominations:
     cp: object
     x: np.ndarray
     k: int
-    bits: int
     packed: np.ndarray
     cut: np.ndarray
     zero: float
@@ -343,7 +260,7 @@ class Nominations:
 
     @classmethod
     def from_table(cls, table, x, mass=None):
-        cp, k, bits, archive = table.cp, table.k, table.bits, table.packed
+        cp, k, archive = table.cp, table.k, table.packed
         far, radius2, tied, zero, tol = table.far, table.cut, table.tied, table.zero, table.tol
         step = 1.
         if far is not None and np.any(radius2):
@@ -352,94 +269,35 @@ class Nominations:
         table = _shells(x, k, tied, radius2, zero, tol, mass)
         if table is None:
             return None
-        return cls(cp, x, k, bits, archive, radius2, zero, step, table)
+        return cls(cp, x, k, archive, radius2, zero, step, table)
 
-    def _operator(self, pool, spatial):
-        cp, k = self.cp, self.k
-        n, d = self.x.shape
-        module = _module(self.bits)
-        grid, block = ((n+3)//4,), (128,)  # one warp per row
-        x, cut = upload(cp, self.x), upload(cp, self.cut)
-        packed = upload(cp, self.packed, np.uint8)
-        table = tuple(upload(cp, t, t.dtype) for t in self.shells)
-        parent = upload(cp, np.arange(n, dtype=np.int32), np.int32)
-        cursor = cp.zeros(n, cp.int32)
-        shape = np.int32(n), np.int32(d), np.int32(k), np.float64(self.zero)
-        edges = module.get_function("neighbors")
-        edges(grid, block, (packed, x, cut, *table, parent, cursor, cursor, cursor, *shape, np.int32(1)))
-        # Roots only decrease; the graph is connected iff zero is the sole root.
-        connected = not np.any(parent.get()[1:] == np.arange(1, n))
-        width = np.diff(self.shells[0])
-        width[width == 0] = k
-        lengths = cursor.get() + width
-        ptr = np.zeros(n+1, dtype=np.int32)
-        if spatial:
-            # Consecutive warps see nearby rows of their input when the
-            # leading coordinate is informative. Reorder the *storage*,
-            # not the sites or the within-row floating point sequence.
-            order = np.argsort(self.x[:, 0], kind='stable')
-            site = upload(cp, order, np.int32)
-            np.cumsum(lengths[order], out=ptr[1:])
-            start = np.empty(n, dtype=np.int32)
-            start[order] = ptr[:-1]
-        else:
-            site = np.uint64(0)
-            np.cumsum(lengths, out=ptr[1:])
-            start = ptr[:-1]
-        p = upload(cp, ptr, np.int32)
-        cursor = upload(cp, start + width, np.int32)
-        col = cp.empty(int(ptr[-1]), cp.int32)
-        begin = upload(cp, start, np.int32) if spatial else p
-        edges(grid, block, (packed, x, cut, *table, parent, begin, cursor, col, *shape, np.int32(0)))
-        if not np.array_equal(cursor.get(), start + lengths):
-            raise ArithmeticError("Incomplete reversible adjacency")
-        del parent, cursor, packed, begin
-        pool.free_all_blocks()
-        # At most twice the average number of nominations, rounded up
-        # to a block of full warps. Longer rows use in-place heapsort.
-        threads = min(1024, 1 << max(5, (2*k-1).bit_length()))
-        module.get_function("order")((n,), (threads,), (p, col))
-        w, degree = cp.empty(len(col), cp.float64), cp.empty(n, cp.float64)
-        module.get_function("weights")(grid, block, (
-            p, col, x, cut, upload(cp, np.sqrt(self.cut)), *table, w, degree,
-            np.int32(n), np.int32(d), np.float64(self.zero), site,
-        ))
-        mass = degree.get()
+    def edges(self):
+        """The symmetric affinities by rows on the device: where a row begins, its columns, and what they weigh once each is divided by the roots of the sums of
+        both rows. These sums, and for every cell a link toward the first one of its part of the graph, are on the host. Every row begins at a multiple of four,
+        and in what is left of the one before it the cell itself has no weight."""
+        cp, k, (n, d) = self.cp, self.k, self.x.shape
+        run, grid = kernels(), ((n + 3) // 4,)         # one warp for every row
+        x, cut, packed = upload(cp, self.x), upload(cp, self.cut), upload(cp, self.packed, np.uint8)
+        shells = tuple(upload(cp, t, t.dtype) for t in self.shells)
+        parent, incoming = counting(n), cp.zeros(n, cp.int32)
+        shape = *map(np.int32, (n, d, k)), np.float64(self.zero)
+        run("neighbors", grid, 128, packed, x, cut, *shells, parent, incoming, incoming, incoming, *shape, np.int32(1))
+        own = np.diff(self.shells[0])
+        own[own == 0] = k
+        ptr = np.zeros(n + 1, dtype=np.int32)
+        np.cumsum((own + incoming.get() + 3) // 4 * 4, out=ptr[1:])
+        start, cursor = upload(cp, ptr, np.int32), upload(cp, ptr[:-1] + own, np.int32)
+        col = filled(int(ptr[-1]), np.iinfo(np.int32).max, np.int32)
+        run("neighbors", grid, 128, packed, x, cut, *shells, parent, start, cursor, col, *shape, np.int32(0))
+        # Twice the average number of nominations, rounded up to whole warps. Longer rows are sorted by one lane.
+        run("order", (n,), min(1024, 1 << max(5, (2 * k - 1).bit_length())), start, col)
+        weight, mass = cp.empty(len(col), cp.float64), cp.empty(n, cp.float64)
+        run("weights", grid, 128, start, col, x, cut, upload(cp, np.sqrt(self.cut)), *shells, weight, mass, *shape[:2], shape[3])
+        mass = mass.get()
         if not np.all(mass > 0):
             raise ValueError("Zero degree in transfer operator")
-        module.get_function("scale")(grid, block, (
-            p, col, w, upload(cp, 1./np.sqrt(mass)), np.int32(n), site))
-        op = _Operator(cp, p, col, w, mass, connected)
-        op.site = site
-        if spatial:
-            del x, cut, table
-            pool.free_all_blocks()
-            op._compact(module)
-        return op
-
-    @contextmanager
-    def expand(self, *, spatial=False):
-        """Use this view's graph, then release its memory even on a failed solve."""
-        from ._cosine import _release_unused
-
-        # A basis exchanged through the host just lost its last reader.
-        # Release its cached columns before constructing the next graph.
-        _release_unused()
-        cp = self.cp
-        pool = cp.cuda.MemoryPool()
-        try:
-            with cp.cuda.using_allocator(pool.malloc):
-                operator = self._operator(pool, spatial)
-            # The operator is self-contained. Only a caller intending
-            # to expand the nominations again needs to retain them.
-            del self
-            pool.free_all_blocks()
-            try:
-                yield operator
-            finally:
-                operator.ptr = operator.col = operator.data = operator.site = operator.base = None
-        finally:
-            pool.free_all_blocks()
+        run("scale", grid, 128, start, col, weight, upload(cp, 1 / np.sqrt(mass)), shape[0])
+        return start, col, weight, mass, parent.get()
 
 
 def terminal_forest(cp, depth, matrix):
@@ -456,10 +314,8 @@ def terminal_forest(cp, depth, matrix):
             depth.dtype != np.int64 or depth.min() < 0 or int(depth.max()) >= 1 << 53 or
             (int(depth.max())+1)*n*n > np.iinfo(np.uint64).max):
         return None
-    from ._cosine import _workspace
-
     try:
-        with _workspace(cp):
+        with workspace(cp):
             keys = _terminal_keys(cp, depth, matrix)
     except cp.cuda.memory.OutOfMemoryError:
         return None
@@ -471,20 +327,15 @@ def terminal_forest(cp, depth, matrix):
 
 def _terminal_keys(cp, depth, matrix):
     n = len(depth)
-    run = _module(max(8, (n-1).bit_length())).get_function
-    cuts, join, jump = (run(name) for name in ('terminal_cuts', 'terminal_join', 'double_path'))
+    run, grid = kernels(), _threads(n)
     ptr, col = (upload(cp, a, np.int32) for a in (matrix.indptr, matrix.indices))
-    order = upload(cp, depth, np.int64)
-    label = upload(cp, np.arange(n, dtype=np.int32), np.int32)
-    parent = cp.empty_like(label)
-    tree, best = cp.empty(n, cp.uint64), cp.empty(n, cp.uint64)
-    changed, count = cp.empty(1, cp.int32), cp.zeros(1, cp.int32)
-    warp, grid, block = ((n+3)//4,), ((n+127)//128,), (128,)
-    previous = 0
+    order, label = upload(cp, depth, np.int64), counting(n)
+    parent, tree, count = cp.empty_like(label), cp.empty(n, cp.uint64), cp.zeros(1, cp.int32)
+    changed, previous = cp.zeros(1, cp.int32), 0
     while previous < n-1:
-        best.fill(np.iinfo(np.uint64).max)
-        cuts(warp, block, (ptr, col, order, label, best, np.int32(n)))
-        join(grid, block, (best, label, parent, tree, count, np.int32(n)))
+        best = filled(n, np.iinfo(np.uint64).max, np.uint64)
+        run("terminal_cuts", ((n+3)//4,), 128, ptr, col, order, label, best, np.int32(n))
+        run("terminal_join", grid, 128, best, label, parent, tree, count, np.int32(n))
         total = int(count.get()[0])
         if not previous <= total < n:
             raise ArithmeticError('Invalid number of edges in a forest')
@@ -494,7 +345,7 @@ def _terminal_keys(cp, depth, matrix):
         # At most n-1 links to a root. Each jump doubles the distance.
         for _ in range((n-1).bit_length()):
             changed.fill(0)
-            jump(grid, block, (parent, label, changed, np.int32(n)))
+            run("double_path", grid, 128, parent, label, changed, np.int32(n))
             parent, label = label, parent
             if not int(changed.get()[0]):
                 break

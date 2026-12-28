@@ -6,9 +6,11 @@ from scipy import sparse
 from scipy.linalg import polar, schur
 from scipy.sparse.csgraph import connected_components
 
+from .tables import argsort
 
-def _refine(labels, coordinate, radius):
-    order = np.lexsort((coordinate, labels))
+
+def _refine(labels, coordinate, radius, device="cpu"):
+    order = argsort(coordinate, labels, device=device)
     start = (np.diff(labels[order]) != 0) | (np.diff(coordinate[order]) > 2 * radius)
     new = np.empty_like(labels)
     new[order] = np.cumsum(np.r_[False, start])

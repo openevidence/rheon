@@ -6,13 +6,6 @@ from rheon import support
 from rheon.geometry import EPS, project
 
 
-def array_device():
-    cp = pytest.importorskip('cupy')
-    if not cp.is_available():
-        pytest.skip('no CUDA device')
-    return cp
-
-
 def test_unresolved_chart_requires_original_basis():
     from rheon._cosine import _maps
 
@@ -32,8 +25,7 @@ def test_unresolved_chart_requires_original_basis():
 
 
 @pytest.mark.parametrize('ties', [False, True])
-def test_column_pairs_and_empty_charts(ties):
-    cp = array_device()
+def test_column_pairs_and_empty_charts(cp, ties):
     from rheon._cosine import factor
 
     n, d = 2048, 12
@@ -62,19 +54,18 @@ def test_column_pairs_and_empty_charts(ties):
 
 
 @pytest.mark.parametrize('with_centers', [False, True])
-def test_paired_walk_uses_every_column(with_centers, monkeypatch):
-    cp = array_device()
+def test_paired_walk_uses_every_column(cp, with_centers, monkeypatch):
     from rheon.conditional import condition
     rng = np.random.default_rng(42)
     n = 513
     x = rng.normal(size=(n, 13))
     x += rng.normal(size=(n, 1)) * np.arange(13)**.25
     p = project(x)
-    first = support._Comparison(p, 'cuda')
-    assert first.prepared[1].table is None
-    monkeypatch.setattr(support, 'rows_per_block', lambda width: 1)
     second = support._Comparison(p, 'cuda')
     assert second.prepared[1].table is not None
+    monkeypatch.setattr(support, 'factor', lambda *args: None)
+    first = support._Comparison(p, 'cuda')
+    assert first.prepared[1].table is None
     centers = condition(p, device='cuda') if with_centers else None
     assert (centers is not None) == with_centers
     first.centers = second.centers = centers
@@ -85,7 +76,5 @@ def test_paired_walk_uses_every_column(with_centers, monkeypatch):
         np.testing.assert_allclose([a.bits, a.lower, a.upper, a.nuisance_share],
                                    [b.bits, b.lower, b.upper, b.nuisance_share],
                                    atol=n*EPS, rtol=n*EPS)
-        for (i, p1, q1), (j, p2, q2) in zip(first.carried, second.carried):
-            assert i == j
+        for p1, p2 in zip(first.carried, second.carried):
             np.testing.assert_allclose(p1, p2, atol=n*EPS, rtol=n*EPS)
-            np.testing.assert_allclose(q1, q2, atol=n*EPS, rtol=n*EPS)

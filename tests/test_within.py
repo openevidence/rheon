@@ -5,13 +5,11 @@ import numpy as np
 import pytest
 from scipy.spatial.distance import pdist
 from rheon import _order_bounds as bounds
+from rheon.device import upload
 
 
 @pytest.mark.parametrize('n, d, k, scale', [(105, 3, 2, -150), (2049, 43, 6, 0), (9500, 4, 19, 120)])
-def test_block_costs(n, d, k, scale, monkeypatch):
-    cp = pytest.importorskip('cupy')
-    if not cp.is_available():
-        pytest.skip('no CUDA device')
+def test_block_costs(cp, n, d, k, scale, monkeypatch):
     rng = np.random.default_rng(918)
     x = np.ldexp(rng.standard_normal((n, d)), scale)
     x[::7] = x[0]
@@ -39,10 +37,7 @@ def test_block_costs(n, d, k, scale, monkeypatch):
         np.testing.assert_allclose(bounds._trace(x, k, device='cuda'), host, rtol=n*np.finfo(float).eps, atol=0)
 
 
-def test_byte_selection_at_ties_and_exponent_changes():
-    cp = pytest.importorskip('cupy')
-    if not cp.is_available():
-        pytest.skip('no CUDA device')
+def test_byte_selection_at_ties_and_exponent_changes(cp):
     rng = np.random.default_rng(264)
     values = rng.uniform(size=(5, 46321))
     values[0] = 0.
@@ -52,7 +47,7 @@ def test_byte_selection_at_ties_and_exponent_changes():
     values[4, :3] = [np.nextafter(0., 1.), 0., np.finfo(float).tiny]
     for rank in [1, 2, 13, 21000, values.shape[1]]:
         exact = np.partition(values, rank-1, axis=1)[:, rank-1]
-        pivot, short = bounds._shortfalls(cp, cp.asarray(values), rank)
+        pivot, short = bounds._shortfalls(cp, upload(cp, values), rank)
         np.testing.assert_array_equal(pivot, exact)
         squared = (np.maximum(exact[:, None] - values, 0.)**2).sum(axis=1)
         np.testing.assert_allclose(short, squared, rtol=values.shape[1]*np.finfo(float).eps, atol=0)

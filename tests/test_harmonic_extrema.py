@@ -40,3 +40,13 @@ def test_constant_leverage_has_no_poles():
     a[i, (i+1) % n] = a[(i+1) % n, i] = 1.
     result = _modes(a, 3, 0.)
     assert not result.poles.size
+
+
+def test_cells_that_cannot_be_told_apart_are_one_end():
+    """Every place of this path holds three cells with the same neighbors. Rounding could make any of them the largest. Its middle lies between two places."""
+    n = 40
+    a = np.kron(np.diag(np.ones(n - 1), 1) + np.diag(np.ones(n - 1), -1), np.ones((3, 3)))
+    result = _modes(a, 5, 0.)
+    ends = [set(place) for place in result.places]
+    assert {0, 1, 2} in ends and {3 * n - 3, 3 * n - 2, 3 * n - 1} in ends
+    assert len(ends) <= 8 and all(len(end) % 3 == 0 and np.ptp([cell // 3 for cell in end]) <= 1 for end in ends)

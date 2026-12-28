@@ -93,3 +93,25 @@ extern "C" __global__ void rank_rows(
     }
     out[i] = (double(start) + left + 1.) / 2.;
 }
+
+// Whether any two values that follow each other are no farther apart than this.
+extern "C" __global__ void close(const double *sorted, int *found, int n, double tol) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i + 1 < n && !(sorted[i + 1] - sorted[i] > tol)) *found = 1;
+}
+
+// Sums over PIECE cells at a time: of the ranks from their middle, of the squares of these, and of their products with a direction.
+extern "C" __global__ void correlate(const double *rank, const double *direction, double *out, int n, double middle) {
+    int piece = blockIdx.x * blockDim.x + threadIdx.x;
+    if (piece >= (n + PIECE - 1) / PIECE) return;
+    double total = 0., square = 0., product = 0.;
+    for (int i = piece * PIECE; i < min(n, (piece + 1) * PIECE); ++i) {
+        double r = rank[i] - middle;
+        total += r;
+        square += r * r;
+        product += r * direction[i];
+    }
+    out[3 * piece] = total;
+    out[3 * piece + 1] = square;
+    out[3 * piece + 2] = product;
+}

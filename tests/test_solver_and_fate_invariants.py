@@ -1,16 +1,13 @@
-"""Regression tests for large-N fates, balanced count/binary nulls, ChebyshevRest bounds, and solver guards."""
+"""Regression tests for large-N fates, balanced count/binary nulls, bounds on omitted modes, and solver guards."""
 from __future__ import annotations
 
 import numpy as np
 import pytest
-from scipy import sparse
 
 from rheon import Rheon
 from rheon.counts_null import _BinaryResidualOp, _is_poisson_compositional_null
-from rheon.device import DeviceCSR
 from rheon.geometry import project
-from rheon.spectral import _sparse_eigsh, spectrum as spectral_spectrum
-from rheon.walk import ChebyshevRest, Modes, View, _ChebyshevTraceBasis
+from rheon.walk import Modes, View
 
 
 def _make_fork(n: int, seed: int = 0) -> tuple[np.ndarray, int]:
@@ -136,7 +133,7 @@ def test_balanced_count_matrices_do_not_crash_arpack():
     assert op_z.leading_sv() >= 0.0 and np.isfinite(op_z.leading_sv())
 
 
-def test_chebyshev_rest_bounds_never_violate_dense_eigh():
+def test_bounds_on_omitted_modes_hold():
     # Prove 0/25 violations across p in [2, 40] on 1D+noise, 5D cube, and 3D sheet (n = 1100)
     rng = np.random.default_rng(11)
     t1 = rng.uniform(0.0, 1.0, 1100)
@@ -151,63 +148,16 @@ def test_chebyshev_rest_bounds_never_violate_dense_eigh():
         v = View.of(p.metric()[:, ::2], "cpu", 0.0)
         e_all = np.linalg.eigvalsh(v.operator.toarray() - np.outer(v.stationary, v.stationary))
         m = Modes(v, *v.spectrum(20))
-        # Complete Rest via support._Comparison._complete-equivalent (sampled Rest)
         from rheon.support import _Comparison
         cmp = _Comparison(p, "cpu")
         cmp.views = [v, v]
         cmp._complete([m, m], False)
-        bas = _ChebyshevTraceBasis(v, cmp.probes)
-        cr = ChebyshevRest(bas, m, 120)
-        lo, est, hi = cr.bounds(ps)
+        est, others = m.rest.at(ps)[:, 0], m.fewer.at(ps)
         e_rem = np.sort(e_all)[::-1][len(m.values):]
         e_rem = e_rem[e_rem > 0.0]
         true_tr = np.sum(e_rem[:, None] ** ps[None, :], axis=0)
-        viol = int(np.sum((true_tr < lo[:, 0] - 1e-10) | (true_tr > hi[:, 0] + 1e-10)))
-        assert viol == 0, f"{name}: {viol}/25 bounds violated dense eigh"
-        assert np.all(lo <= est + 1e-12) and np.all(est <= hi + 1e-12)
-
-
-def test_spectral_sparse_eigsh_unwraps_device_csr_cleanly(monkeypatch):
-    # Build a DeviceCSR stub over a 600x600 symmetric sparse matrix and force the _sparse_eigsh fallback path.
-    import rheon.spectral as spec_mod
-
-    n = 600
-    diags = [np.full(n, 0.5), np.full(n - 1, 0.25), np.full(n - 1, 0.25)]
-    h_csr = sparse.diags(diags, [0, -1, 1], format="csr", dtype=np.float64)
-
-    class _StubDeviceCSR(DeviceCSR):
-        def __init__(self, mat):
-            self.shape = mat.shape
-            self.data = mat.data
-            self.indices = mat.indices
-            self.indptr = mat.indptr
-            self.dtype = mat.dtype
-            self._mat = mat
-
-        def host(self):
-            return self._mat
-
-        def __matmul__(self, v):
-            return self._mat @ v
-
-    stub = _StubDeviceCSR(h_csr)
-    monkeypatch.setattr(spec_mod._Krylov, "leading", lambda self, count: None)
-    req = spectral_spectrum(stub, None, device="cpu", connected=True)
-    e2, x2 = req(4)
-    assert len(e2) >= 4 and np.all(np.isfinite(e2))
-
-
-def test_graph_stable_topk_breaks_ties_by_original_col_ids():
-    torch = pytest.importorskip("torch")
-    from rheon.graph import _stable_topk_indices
-
-    # Row with 4 tied candidates at distance 1.0 whose sorted-axis order reverses original IDs!
-    costs = torch.tensor([[0.0, 1.0, 1.0, 1.0, 1.0]], dtype=torch.float64)
-    col_ids = torch.tensor([99, 50, 10, 40, 20], dtype=torch.int64)
-    top = _stable_topk_indices(costs, 3, col_ids=col_ids)
-    chosen_orig = sorted(col_ids[top[0]].tolist())
-    # Must pick col 0 (dist 0.0 -> orig 99) plus the TWO SMALLEST original IDs among ties (10 and 20)!
-    assert chosen_orig == [10, 20, 99]
+        error = np.sqrt((others.shape[1] - 1) * others.var(axis=1))
+        assert np.all(abs(est - true_tr) <= 4 * error + 1e-3), name
 
 
 def test_finite_sample_haar_stiefel_ambiguity():
@@ -250,7 +200,6 @@ def test_joint_copy_invariance_and_antipodal_component_order():
     # Joint 2x replication of (X, counts) must give identical poisson_mp_ratio
     # via _primitive_rows, and antipodal equal-size components must be order-invariant.
     from scipy import sparse as sp_mod
-    from rheon import Rheon
     from rheon.counts_null import _is_poisson_compositional_null
     from rheon.geometry import project
     from rheon.locations import locations

@@ -7,37 +7,28 @@ host. Counts in volumes are proved, see _slices.py.
 """
 from __future__ import annotations
 
-from functools import lru_cache
-from importlib.resources import files
-
 import numpy as np
 
-from ._cosine import _workspace
-from .device import upload
-from .geometry import BLOCK_BYTES, SAME, blocks, squared_norm
+from . import _slices
+from ._near import TILE
+from .device import pieces, program, share, upload, workspace
+from .geometry import BLOCK_BYTES, SAME, squared_norm
+from .tables import filled, host, norms, on_device, take
+
+LANES = 16                      # passes that share one look at every box
+ROOM = 16 * BLOCK_BYTES         # what a batch may take on the device
+FEW = 8                         # passes that are looked at one by one unless they are large
 
 
-@lru_cache(None)
-def _module():
-    import cupy as cp
-
-    code = files(__package__).joinpath('_passes.cu').read_text(encoding='utf-8')
-    return cp.RawModule(code=code, options=('--std=c++17', '--fmad=false'))
+def kernels():
+    return program("_passes.cu", LANES=LANES, TILE=TILE)
 
 
 def _distance(x, index, point):
+    if on_device(x):
+        return norms(take(x, index), center=point)
     # Keep exactly the feature reduction used by the spatial index.
-    result = np.empty(len(index))
-    for sl in blocks(len(index), x.shape[1]):
-        result[sl] = squared_norm(x[index[sl]] - point)
-    return result
-
-
-def _within(index, dist, cut):
-    # Ballots are in increasing site order, so this is the same order
-    # as sorting by (distance, site).
-    keep = dist <= cut
-    return index[keep][np.argsort(dist[keep], kind='stable')].astype(np.int64, copy=False)
+    return np.concatenate(share(lambda sl: squared_norm(x[index[sl]] - point), pieces(len(index), x.shape[1])) or [np.empty(0)])
 
 
 class Passes:
@@ -47,25 +38,22 @@ class Passes:
     def __init__(self, cp, cells, plan, k, *, most=None):
         from .gaps import _can_dip
 
-        self.cp, self.cells, self.x, self.plan, self.k = cp, cells, cells.x, plan, k
+        self.cp, self.cells, self.x, self.plan, self.k = cp, cells, cells.table, plan, k
         rows = np.flatnonzero(_can_dip(plan.size.min(axis=1), len(self.x)))
         self.index = np.full(len(plan.size), -1)
         self.index[rows] = np.arange(len(rows))
         self.between, self.peak, self.small = plan.between[rows], plan.peak[rows, 0], plan.size[rows].min(axis=1)
         self.limits = np.column_stack((plan.edge[rows], 2 * self.small)).astype(np.int32)
-        # Two 32-bit ballots per 32 cells, or 32768 32-bit bin counts.
-        # Both the total number of sites and the scan fit signed offsets.
-        self.words = (len(self.x)+31)//32
-        self.width = max(1, BLOCK_BYTES//(4*max(32768, 2*self.words))) if most is None else most
-        # Every slice, with twice as many cells as the one before, asks for
-        # another look at all coordinates of the ball. Amortize the window
-        # kernels only if these looks span more than one host block. The
-        # compact contact format bounds the feature count and the signed
-        # device offsets.
         looks = 2 + np.maximum(0, np.frexp(self.small / k)[1] - 1)
-        self.measures = self.x.shape[1] <= 128 and int(self.limits[:, 3] @ looks) * self.x.shape[1] * self.x.itemsize > BLOCK_BYTES
+        # 32768 counts of 32 bits, and two ballots with their lengths for every 32 boxes.
+        self.width = max(1, ROOM//(4*32768 + len(self.x)//(2*TILE) + 1)) if most is None else most
+        # Every slice, with twice as many cells as the one before, asks for
+        # another look at all coordinates of the ball. The compact contact
+        # format bounds the feature count and the signed device offsets.
+        self.measures = self.x.shape[1] <= 128 and (
+            len(rows) > FEW or int(self.limits[:, 3] @ looks) * self.x.shape[1] * 8 > BLOCK_BYTES)
         self.start = self.stop = 0
-        self.label = self.data = None
+        self.label = self.place = self.data = None
 
     def _load(self, r):
         """The place of a pass in the batch at hand, or in a new one that begins with it; None if there is none."""
@@ -74,11 +62,11 @@ class Passes:
             return None
         if not self.start <= q < self.stop:
             # Half of the candidates are expected at the passes, and half at the peaks.
-            fit = np.searchsorted(np.cumsum(self.limits[q:q+self.width, 3], dtype=np.int64), BLOCK_BYTES//16, side='right')
-            m = max(1, int(fit)) if self.measures else min(self.width, len(self.limits)-q)
+            fit = np.searchsorted(np.cumsum(self.limits[q:q+self.width, 3], dtype=np.int64), ROOM//64, side='right')
+            m = max(1, min(self.width, len(self.limits)-q, int(fit)))
             while True:
                 try:
-                    with _workspace(self.cp):
+                    with workspace(self.cp):
                         self.data = self._batch(q, m)
                 except self.cp.cuda.memory.OutOfMemoryError:
                     self.data = None
@@ -88,63 +76,84 @@ class Passes:
             self.start, self.stop = q, q+m
         return None if self.data is None else q-self.start
 
+    def _near(self, points, radius, limit):
+        """The tiles whose boxes reach into the ball around every point, one ball after the other: their numbers, the ball of each, and where every ball ends.
+        None if there are more than `limit`."""
+        cp, run, (m, d) = self.cp, kernels(), points.shape
+        _, _, low, high = self.cells.tiles(cp)
+        tiles = low.shape[1]
+        w = (tiles+31)//32
+        bits, length = cp.empty((m, w), cp.uint32), cp.empty((m, w), cp.int32)
+        run('reach', ((tiles+127)//128, (m+LANES-1)//LANES), 128, low, high, points, radius, bits, length, *map(np.int32, (d, m, tiles)))
+        end = np.cumsum(length.get(), dtype=np.int64)
+        last = end[w-1::w]
+        if last[-1] > limit:
+            return None
+        ids, row = cp.empty(int(last[-1]), cp.int32), cp.empty(int(last[-1]), cp.int32)
+        run('gather', ((bits.size+127)//128,), 128, bits, upload(cp, end, np.int32), ids, row, np.int32(w), np.int32(bits.size))
+        return ids, row, last
+
     def _batch(self, start, m):
-        cp = self.cp
+        cp, run = self.cp, kernels()
         n, d = self.x.shape
-        rows, w = slice(start, start+m), self.words
-        run = _module().get_function
+        rows, limit = slice(start, start+m), ROOM//32 if m > 1 else np.inf
         source, basin = self.cells.image(cp)
+        x, order, low, high = self.cells.tiles(cp)
         if self.label is None:
-            self.label = cp.empty(n, cp.int32)
-            run('number')(((n+127)//128,), (128,), (basin, upload(cp, self.plan.number, np.int32), self.label, np.int32(n)))
-        i, j = self.between[rows].T
-        points = upload(cp, (self.x[i] + self.x[j])/2)
-        peaks = upload(cp, self.x[self.peak[rows]])
-        limits = upload(cp, self.limits[rows], np.int32)
-        hist = cp.zeros((m, 32768), cp.int32)
-        cut = cp.full(m, cp.inf, cp.float64)
-        shape = tuple(map(np.int32, (n, d, m)))
-        grid = ((n+127)//128, (m+3)//4)
-        run('bins')(grid, (128,), (source, self.label, points, limits, hist, *shape))
+            self.label, self.place = cp.empty(n, cp.int32), cp.empty(n, cp.int32)
+            run('number', ((n+127)//128,), 128, basin, upload(cp, self.plan.number, np.int32), order, self.label, self.place, np.int32(n))
+        middle, top = host(take(self.x, self.between[rows].T.ravel())).reshape(2, m, d).sum(axis=0)/2, host(take(self.x, self.peak[rows]))
+        points, peaks = upload(cp, middle), upload(cp, top)
+        limits, count = upload(cp, self.limits[rows], np.int32), upload(cp, self.limits[rows, 3], np.int32)
+        both = upload(cp, self.limits[rows][:, [0, 2]], np.int32)
+        hist, cut, tiles = cp.zeros((m, 32768), cp.int32), filled(m, np.inf), low.shape[1]
         # The spatial query expands the squared radius by 1/same.
         # Expand once more: with <=128 coordinates the two FP64 sums
         # differ by much less than sqrt(eps) in relative error, and
         # any ambiguous next rank must be included in the replay.
-        run('cut')((m,), (1024,), (hist, cut, limits, np.float64(1./SAME**2)))
-        del hist
-        take = cp.empty((2*m, w), cp.uint32)
-        length = cp.empty((2*m, w), cp.int32)
-        run('select_sites')(grid, (128,), (
-            source, self.label, points, peaks, limits, cut, take, length, *shape, np.int32(w)))
-        end = cp.cumsum(length.ravel(), dtype=cp.int32)
-        offsets = end[w-1::w].get()
-        del length
-        if self.measures and offsets[-1] > BLOCK_BYTES//8 and m > 1:
+        guard = np.float64(1./SAME**2)
+        run('spread', ((tiles+127)//128, (m+LANES-1)//LANES), 128, low, high, self.place, points, both, hist, *map(np.int32, (n, d, m, tiles)))
+        run('cut', (m,), 1024, hist, cut, count, guard)
+
+        def look(name, tile, *args):
+            run(name, ((len(tile)*TILE+127)//128,), 128, tile, *args, *map(np.int32, (n, d, len(tile))))
+        found = self._near(points, cut, limit)
+        if found is None:
             return None
-        if not self.measures and offsets[-1] >= take.size:
-            return take.get(), None, None
+        hist.fill(0)
+        look('bins', *found[:2], x, self.place, both, points, hist)
+        run('cut', (m,), 1024, hist, cut, count, guard)
+        del hist, found
+        # The cells around a pass, and those of its first piece around its peak.
+        points2, cut2 = upload(cp, np.stack((middle, top), axis=1).reshape(2*m, d)), upload(cp, np.repeat(cut.get(), 2))
+        range2 = np.tile([-1, np.iinfo(np.int32).max], (2*m, 1))
+        range2[1::2] = self.limits[rows, :2]
+        found = self._near(points2, cut2, limit)
+        if found is None:
+            return None
+        tile, row, last = found
+        bits, length = cp.empty(2*len(tile), cp.uint32), cp.empty(2*len(tile), cp.int32)
+        look('inside', tile, row, x, self.place, upload(cp, range2, np.int32), points2, cut2, bits, length)
+        end = np.cumsum(length.get(), dtype=np.int64)
+        offsets = end[2*last-1]
+        if offsets[-1] > limit:
+            return None
         out = cp.empty(int(offsets[-1]), cp.int32)
-        run('gather')(((take.size+127)//128,), (128,), (
-            take, end, out, np.int32(w), np.int32(take.size)))
-        del take, end
+        run('cells', ((len(bits)+127)//128,), 128, bits, upload(cp, end, np.int32), tile, order, out, np.int32(len(bits)))
+        del bits, length, tile, row, found
         counts = None
         if self.measures:
-            from . import _slices
-
             try:
-                counts = _slices.measure(cp, self.x, source, self.label, out, offsets, points, peaks, limits, SAME, self.small[rows], self.k)
+                counts = _slices.measure(cp, source, self.label, out, offsets, points, peaks, limits, SAME, self.small[rows], self.k)
             except (cp.cuda.memory.OutOfMemoryError, np.linalg.LinAlgError):
-                # Discard only the speculative calculation. The original
-                # ballots are complete and can still be used as is.
+                # Discard only the speculative calculation. The cells
+                # themselves are complete and can still be used as is.
                 pass
-        return out.get(), np.r_[0, offsets], counts
+        return out, np.r_[0, offsets], counts
 
     def _sites(self, row):
         sites, end, _ = self.data
-        if end is None:
-            bits = sites[row].astype('<u4', copy=False).view(np.uint8)
-            return np.flatnonzero(np.unpackbits(bits, bitorder='little'))
-        return sites[end[row]:end[row+1]]
+        return np.sort(sites[int(end[row]):int(end[row+1])].get())
 
     def counts(self, r):
         """The cells in every volume at the pass and at its first peak; None if they are not proved."""
@@ -154,33 +163,24 @@ class Passes:
         return self.data[2][q].astype(np.int64)
 
     def ball(self, r):
-        """Squared radius of the ball around the pass, and its cells, closest first; None if they are in doubt."""
+        """Squared radius of the ball around the pass, and its cells."""
         q = self._load(r)
         if q is None:
             return None
-        at, (first, _, last), (i, j) = self._sites(2*q), self.plan.edge[r], self.plan.between[r]
+        at, (first, _, last) = self._sites(2*q), self.plan.edge[r]
         group = self.plan.number[self.cells.basin[at]]
-        distance, count = _distance(self.x, at, (self.x[i]+self.x[j])/2), 2*int(self.small[self.index[r]])
+        distance, count = _distance(self.x, at, host(take(self.x, self.plan.between[r])).sum(axis=0)/2), 2*int(self.small[self.index[r]])
         own = distance[(group >= first) & (group < last)]
         if len(own) < count:
             raise ArithmeticError('Incomplete pass candidates')
-        if len(own) > count:
-            own.partition((count-1, count))
-            if own[count]*SAME <= own[count-1]:
-                # At an unresolved rank let the spatial index choose the
-                # very same sequence as in a single query.
-                return None
-        else:
-            own.partition(count-1)
-        if own[count-1] < np.finfo(float).tiny:
-            return None
+        own.partition(count-1)
         squared = own[count-1]/SAME
-        return squared, _within(at, distance, squared)
+        return squared, at[distance <= squared].astype(np.int64, copy=False)
 
     def summit(self, r, squared):
-        """The cells of the first piece in an equal ball around its peak, closest first."""
+        """The cells of the first piece in an equal ball around its peak."""
         q = self._load(r)
         if q is None:
             return None
         at = self._sites(2*q+1)
-        return _within(at, _distance(self.x, at, self.x[self.plan.peak[r, 0]]), squared)
+        return at[_distance(self.x, at, host(take(self.x, self.plan.peak[r, :1]))[0]) <= squared].astype(np.int64, copy=False)

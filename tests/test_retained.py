@@ -1,20 +1,11 @@
 """The compact representations must not change any fitted state."""
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 from scipy import sparse
 
-from rheon import device, fate, graph, support
+from rheon import fate, graph, support
+from rheon.device import upload
 from rheon.geometry import EPS
-
-
-@pytest.fixture
-def cp():
-    xp = pytest.importorskip('cupy')
-    if not xp.is_available() or xp.cuda.runtime.is_hip:
-        pytest.skip('CUDA required')
-    return xp
 
 
 def _weights(n, seed):
@@ -33,17 +24,22 @@ def _same(left, right):
                                   np.ascontiguousarray(right).view(np.uint8))
 
 
+def _archive(cp, p, degree):
+    from rheon._transit import archive
+
+    return archive(cp, upload(cp, p.indptr, np.int32), upload(cp, p.indices, np.int32), upload(cp, p.data), degree)
+
+
 @pytest.mark.parametrize('n', [5, 107, 8903])
 def test_every_csr_word(cp, n, monkeypatch):
-    from rheon import geometry, _transit
+    from rheon import geometry
 
     w = _weights(n, 3)
     degree = np.asarray(w.sum(axis=1)).ravel()
     p = graph._transition(w, degree)
     monkeypatch.setattr(geometry, 'rows_per_block', lambda _: 37)
     with cp.cuda.Stream(non_blocking=True):
-        matrix = device.DeviceCSR(cp, p)
-        compact = _transit._archive(matrix, degree)
+        compact = _archive(cp, p, degree)
     assert compact is not None
     size = p.data.nbytes + p.indptr.nbytes + p.indices.nbytes
     assert compact.nbytes < size
@@ -58,8 +54,6 @@ def test_every_csr_word(cp, n, monkeypatch):
 
 @pytest.mark.parametrize('problem', ['missing', 'duplicate', 'unsorted', 'gap', 'negative', 'tiny', 'nan'])
 def test_nonreversible_storage_rejected(cp, problem):
-    from rheon import _transit
-
     w = _weights(913, 911)
     degree = np.asarray(w.sum(axis=1)).ravel()
     p = graph._transition(w, degree)
@@ -78,26 +72,7 @@ def test_nonreversible_storage_rejected(cp, problem):
         p.data[0] = np.nextafter(0., 1.)
     else:
         p.data[0] = np.nan
-    assert _transit._archive(device.DeviceCSR(cp, p), degree) is None
-
-
-def test_restore_scores_on_failure(cp):
-    from rheon import _transit
-
-    w = _weights(183, 7781)
-    g = graph.StagedTransfer(w, 1, 2.)
-    graph_on_device = _transit.Resident(g, _transit._Tape(cp, g.weight, g.degree))
-    assert graph_on_device.shift(.5) is not None
-    original = np.random.default_rng(55).normal(size=(len(g.degree), 13))
-    p = SimpleNamespace(scores=original.copy())
-    with cp.cuda.Stream(non_blocking=True):
-        with pytest.raises(ArithmeticError):
-            with _transit.hold_scores(graph_on_device, p):
-                assert isinstance(p.scores, cp.ndarray)
-                raise ArithmeticError('interrupted')
-        _same(original, p.scores)
-        with _transit.hold_scores(g, p):
-            assert isinstance(p.scores, np.ndarray)
+    assert _archive(cp, p, degree) is None
 
 
 @pytest.mark.parametrize('family', ['chain', 'arms', 'star', 'random'])

@@ -11,23 +11,28 @@ def test_resolved_packets_do_not_project_all_rows(monkeypatch):
     x = np.zeros((n, d))
     x[:3*d] = np.kron(np.eye(d), np.array([[2.], [-1.], [-1.]])) * np.sqrt(values * n / 6)
     p = geometry.Projection(np.zeros(d), 1., np.eye(d), values, x, np.arange(n), 0.)
-    norm = support.squared_norm
+    norms = support.norms
     evaluated = []
 
-    def count(rows):
+    def count(rows, *args, **kwargs):
         evaluated.append(len(rows))
-        return norm(rows)
+        return norms(rows, *args, **kwargs)
 
-    monkeypatch.setattr(support, "squared_norm", count)
+    monkeypatch.setattr(support, "norms", count)
     got = support._chart(p, None)
     np.testing.assert_allclose(got.scores, x, rtol=2e-15, atol=2e-15)
-    assert n not in evaluated, "resolved packets still form every projected row"
+    assert not evaluated, "resolved packets still form every projected row"
+
+
+def _wins(x, i, weight, basis, upper, radius):
+    return support._packet_winner(x[i], weight, basis, upper.max(), lambda level: np.count_nonzero(upper >= level), radius)
 
 
 def test_a_large_unprojected_length_is_not_a_certificate():
     x = np.array([[10., 0.], [0., 1.], [0., -0.25]])
     upper = np.sum(x * x, axis=1)
-    assert support._packet_winner(x, np.ones(2), x[:1] / 10, upper, 0.) is None
+    assert _wins(x, 0, np.ones(2), np.zeros((0, 2)), upper, 0.)
+    assert not _wins(x, 0, np.ones(2), x[:1] / 10, upper, 0.)
 
 
 def test_hits_at_one_rounding_unit_of_the_boundary():
@@ -35,7 +40,9 @@ def test_hits_at_one_rounding_unit_of_the_boundary():
     border = 1. / (1. + 2. * r)
     for other in (border, np.nextafter(border, 0.), np.nextafter(border, 1.)):
         x = np.array([[1.], [other], [0.]])
-        assert support._packet_winner(x, np.ones(1), x[:0], x[:, 0] ** 2, r) is None
+        assert not _wins(x, 0, np.ones(1), x[:0], x[:, 0] ** 2, r)
+    x[1] = 0.9 * border
+    assert _wins(x, 0, np.ones(1), x[:0], x[:, 0] ** 2, r)
 
 
 def test_pivot_proof_preserves_the_full_chart(monkeypatch):
@@ -48,7 +55,7 @@ def test_pivot_proof_preserves_the_full_chart(monkeypatch):
         for visits in (None, np.arange(len(a)) % 7 + 1):
             for residual in (False, True):
                 with monkeypatch.context() as patch:
-                    patch.setattr(support, "_packet_winner", lambda *args: None)
+                    patch.setattr(support, "_packet_winner", lambda *args: False)
                     patch.setattr(support, "_packet_keys", lambda x, v: np.zeros(len(x), dtype=int))
                     expected = support._chart(p, visits, residual=residual)
                 got = support._chart(p, visits, residual=residual)

@@ -1,22 +1,11 @@
 """The initial components use the undirected closure of eligible nominations."""
-import sys
-
 import numpy as np
 import pytest
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import cdist
 
-from rheon import geometry, model
-
-
-@pytest.fixture
-def gpu(monkeypatch):
-    cp = pytest.importorskip("cupy")
-    if cp.cuda.runtime.is_hip or not cp.is_available() or int(cp.cuda.Device().compute_capability) < 80:
-        pytest.skip("integer matrix instructions required")
-    monkeypatch.setitem(sys.modules, "torch", None)
-    return cp
+from rheon import device, geometry, model
 
 
 def _separated():
@@ -26,7 +15,7 @@ def _separated():
     return np.repeat(x, 1 + 47 * (np.arange(len(x)) % 19 == 0), axis=0)
 
 
-def test_partition_without_host_neighbors(gpu, monkeypatch):
+def test_partition_without_host_neighbors(cp, monkeypatch):
     x = _separated()
     p = geometry.project(x)
     expected = model._partition_components(x, p)
@@ -62,7 +51,7 @@ def test_order_components_with_one_inverse(monkeypatch):
     assert len(sizes) <= 1
 
 
-def test_component_masks_and_ties(gpu, monkeypatch):
+def test_component_masks_and_ties(cp, monkeypatch):
     from rheon import _contacts
 
     rng = np.random.default_rng(9127)
@@ -78,29 +67,27 @@ def test_component_masks_and_ties(gpu, monkeypatch):
         src = np.repeat(np.flatnonzero(mask), k)
         w = sparse.csr_matrix((np.ones(len(src)), (src, keep.ravel())), shape=(n, n))
         _, expected = connected_components(w, directed=False)
-        labels = _contacts.components(gpu, x, k, mask)
+        labels = _contacts.components(cp, x, k, mask)
         np.testing.assert_array_equal(labels, expected)
 
 
-def test_missing_or_invalid_sites(gpu):
+def test_missing_or_invalid_sites(cp):
     from rheon import _contacts
 
     x = np.zeros((145, 3))
-    assert _contacts.components(gpu, x[:5], 2, np.ones(5, bool)) is None
+    assert _contacts.components(cp, x[:5], 2, np.ones(5, bool)) is None
     for k, n in ((0, 145), (145, 145), (2, 144)):
         with pytest.raises(ValueError):
-            _contacts.components(gpu, x, k, np.ones(n, bool))
+            _contacts.components(cp, x, k, np.ones(n, bool))
 
 
-def test_discard_partial_partition(gpu, monkeypatch):
+def test_discard_partial_partition(pool, cp, monkeypatch):
     from rheon import _contacts
 
     x = _separated()
     p = geometry.project(x)
     expected = model._partition_components(x, p)
     original = _contacts._device_search
-    pool = gpu.cuda.MemoryPool()
-    monkeypatch.setattr(gpu.cuda, "MemoryPool", lambda: pool)
     failure = []
 
     def search(cp, x, query, k, rank, leave_out, origin, factor, consume, reverse):
@@ -113,13 +100,15 @@ def test_discard_partial_partition(gpu, monkeypatch):
             stop = None
         return original(cp, x, query, k, rank, leave_out, origin, factor, stop, reverse)
 
-    monkeypatch.setattr(_contacts.Tree, "of", lambda *args: None)
+    monkeypatch.setattr(_contacts.Tree, "of", lambda *args, **options: None)
     monkeypatch.setattr(_contacts, "_device_search", search)
     actual = model._partition_components(x, p, device="cuda")
     assert failure == [True]
     for a, b in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(a, b)
-    assert pool.total_bytes() == 0
+    assert pool.used_bytes() == 0
     monkeypatch.setattr(_contacts, "_device_search", original)
     model._partition_components(x, p, device="cuda")
-    assert pool.used_bytes() == 0 and pool.total_bytes() == 0
+    assert pool.used_bytes() == 0
+    device.release_unused()
+    assert pool.total_bytes() == 0

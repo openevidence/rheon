@@ -4,14 +4,7 @@ import pytest
 
 from rheon import graph, model
 from rheon.geometry import project
-
-
-@pytest.fixture
-def gpu():
-    cp = pytest.importorskip('cupy')
-    if not cp.is_available() or cp.cuda.runtime.is_hip or int(cp.cuda.Device().compute_capability) < 80:
-        pytest.skip('integer matrix instructions required')
-    return cp
+from rheon.tables import host
 
 
 def _inputs():
@@ -24,10 +17,10 @@ def _inputs():
 
 
 @pytest.mark.parametrize('x', _inputs(), ids=['short', 'stride', 'ties', 'separate', 'same', 'long'])
-def test_every_prefix(gpu, x):
+def test_every_prefix(cp, x):
     n = len(x)
     k = graph.mesh(n)
-    with gpu.cuda.Stream(non_blocking=True):
+    with cp.cuda.Stream(non_blocking=True):
         ref = graph.Contacts.of(x, device='cuda')
         table = graph.Contacts.shared(x, device='cuda')
         assert table.packed is not None and table.index is table.squared is None
@@ -60,7 +53,7 @@ def test_every_prefix(gpu, x):
             table.packed.components(np.zeros(n-1))
 
 
-def test_allocations(gpu, monkeypatch):
+def test_allocations(pool, cp, monkeypatch):
     from rheon import _mesh
 
     rng = np.random.default_rng(9221)
@@ -72,10 +65,9 @@ def test_allocations(gpu, monkeypatch):
     ref = graph.Contacts.of(y, device='cuda')
     target = model._partition_components(x, p, device='cuda', near=ref)
     assert len(target) == 5
-    pool = gpu.cuda.MemoryPool()
-    monkeypatch.setattr(gpu.cuda, 'MemoryPool', lambda: pool)
     table = graph.Contacts.shared(y, device='cuda')
-    assert table.packed is not None and pool.total_bytes() == 0
+    kept = pool.used_bytes()
+    assert table.packed is not None and kept
 
     def check():
         other = model._partition_components(x, p, device='cuda', near=table)
@@ -86,18 +78,18 @@ def test_allocations(gpu, monkeypatch):
         np.testing.assert_array_equal(b, ref.squared)
 
     check()
-    assert pool.total_bytes() == 0
+    assert pool.used_bytes() == kept
 
     def reject(*args, **kwargs):
-        raise gpu.cuda.memory.OutOfMemoryError(1, 1)
+        raise cp.cuda.memory.OutOfMemoryError(1, 1)
 
     monkeypatch.setattr(_mesh, 'upload', reject)
     check()
-    assert pool.total_bytes() == 0
+    assert pool.used_bytes() == kept
 
 
-def test_without_packing(gpu):
-    for x in (np.zeros((128, 3)), np.ones((179, 129))):
+def test_without_packing(cp):
+    for x in (np.zeros((128, 3)), np.ones((179, 1025))):
         a = graph.Contacts.of(x, device='cuda')
         b = graph.Contacts.shared(x, device='cuda')
         assert b.packed is None
@@ -106,7 +98,7 @@ def test_without_packing(gpu):
 
 
 @pytest.mark.parametrize("tied", [False, True])
-def test_boxes_leave_the_table_as_it_is(gpu, monkeypatch, tied):
+def test_boxes_leave_the_table_as_it_is(cp, monkeypatch, tied):
     """A box can exclude only pairs, never a shell or a rank."""
     from rheon import _mesh, _near
 
@@ -118,19 +110,19 @@ def test_boxes_leave_the_table_as_it_is(gpu, monkeypatch, tied):
     x = np.column_stack((a, np.zeros(n), np.zeros(n))).astype(float)[:, ::-1]
     original, used = _near.Tree.of, []
 
-    def traced(*args):
-        tree = original(*args)
+    def traced(*args, **options):
+        tree = original(*args, **options)
         used.append(tree is not None)
         return tree
 
-    with gpu.cuda.Stream(non_blocking=True):
+    with cp.cuda.Stream(non_blocking=True):
         monkeypatch.setattr(_near.Tree, 'of', traced)
         monkeypatch.setattr(_near, 'BLOCK_BYTES', 1 << 20)
-        boxes = _mesh.Packed.of(gpu, x)
+        boxes = _mesh.Packed.of(cp, x)
         assert used == [True]
-        wide = _mesh.Packed.of(gpu, rng.normal(size=(n, 12)))
+        wide = _mesh.Packed.of(cp, rng.normal(size=(n, 12)))
         assert wide is not None and used == [True, False]
-        monkeypatch.setattr(_near.Tree, 'of', lambda *args: None)
-        reference = _mesh.Packed.of(gpu, x)
+        monkeypatch.setattr(_near.Tree, 'of', lambda *args, **options: None)
+        reference = _mesh.Packed.of(cp, x)
     for key in ('packed', 'following', 'far', 'cut', 'tied'):
-        np.testing.assert_array_equal(getattr(boxes, key), getattr(reference, key))
+        np.testing.assert_array_equal(host(getattr(boxes, key)), host(getattr(reference, key)))
