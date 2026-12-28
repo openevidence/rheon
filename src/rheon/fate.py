@@ -242,21 +242,21 @@ def _arm_tree(depth, weight, device):
     return tree.data[order], tree.row[order], tree.col[order]
 
 
-def fronts(walk: Arrival, x: np.ndarray):
+def fronts(tracts, x: np.ndarray, device):
     """Which cells of an order lie side by side: neighbors among tracts, each at the mean of the means of its cells' tracts.
 
     Single cells of two arms mix where the arms are closer than the noise of one cell. The means of whole tracts do not, and where cells fill the space
     between two tracts without a gap the means do so as well.
     """
-    y = walk.local.average(walk.local.average(x))
-    cp = cuda_array(walk.device)
+    y = tracts.average(tracts.average(x))
+    cp = cuda_array(device)
     if cp is not None:
         from ._motion import sides
 
         found = sides(cp, y)
         if found is not None:
             return found
-    local = neighborhood(y, device=walk.device)
+    local = neighborhood(y, device=device)
     return connected(y, local.directed.minimum(local.directed.T), local)[0]
 
 
@@ -350,7 +350,7 @@ def arms(rank: np.ndarray, weight, *, device="cpu") -> list[tuple[np.ndarray, fl
     return out
 
 
-def ends(walk: Arrival, order: np.ndarray, chart: np.ndarray, start, weight) -> list[End]:
+def ends(walk: Arrival, order: np.ndarray, chart: np.ndarray, start, weight, x: np.ndarray | None = None) -> list[End]:
     """Where the order that begins at `start` ends.
 
     The start is an early cell, but not always the first: then the order runs through it, and one arm is the beginning. Such an arm is less than half as far
@@ -370,10 +370,33 @@ def ends(walk: Arrival, order: np.ndarray, chart: np.ndarray, start, weight) -> 
     away = depth[:, far].mean(axis=1)
     near = 2 * back < b_max
     if near.any():
-        for cells, _ in arms(midrank(away, device=walk.device), weight, device=walk.device):
+        away_arms = arms(midrank(away, device=walk.device), weight, device=walk.device)
+        for cells, _ in away_arms:
             if not np.isin(start, cells).any():
                 near &= ~np.isin(tips, cells)
         near &= away[tips] > away[start].min()
+        # When fewer than 2 arms leave away from the farthest tip (e.g. an asymmetric V-fork
+        # rooted at the vertex with no upstream stem), drop a shorter arm only when it continues
+        # strictly opposite (antiparallel) to the farthest arm through `start`.
+        if near.any() and not away_arms and x is not None:
+            origin = np.asarray(x[start], dtype=np.float64).mean(axis=0)
+            k_loc = 2 * tract_size(len(order))
+            far_cells = np.concatenate([found[int(j)].cells for j in far])
+            f_sub = far_cells[np.argsort(order[far_cells], kind="mergesort")[:min(len(far_cells), k_loc)]]
+            u_far = np.asarray(x[f_sub], dtype=np.float64).mean(axis=0) - origin
+            n_far = float(np.linalg.norm(u_far))
+            if n_far > 0.0:
+                u_far = u_far / n_far
+                min_arm = tract_size(len(order))
+                for idx in np.flatnonzero(near):
+                    nc = found[int(idx)].cells
+                    if len(nc) < min_arm:
+                        continue
+                    n_sub = nc[np.argsort(order[nc], kind="mergesort")[:min(len(nc), k_loc)]]
+                    u_near = np.asarray(x[n_sub], dtype=np.float64).mean(axis=0) - origin
+                    n_near = float(np.linalg.norm(u_near))
+                    if n_near > 0.0 and float(np.dot(u_near / n_near, u_far)) >= 0.0:
+                        near[idx] = False
     return [end for end, drop in zip(found, near) if not drop]
 
 
@@ -383,20 +406,20 @@ def fates(walk: Arrival, clock: np.ndarray, x: np.ndarray, *, root: list[int] | 
     The order begins at the root (`rank` holds the ranks of arrival from there), otherwise at the earliest cell of the clock. If the direction of the clock
     is not known, it may as well begin at the latest one: both orders count half, and an end whose latest tract is found in both is one end.
     """
-    return absorb(walk.graph, endpoint_sets(walk, clock, x, root, rank, oriented), device)
+    return absorb(walk.graph, endpoint_sets(walk, clock, fronts(walk.local, x, walk.device), root, rank, oriented, x=x), device)
 
 
-def endpoint_sets(walk, clock, x, root, rank, oriented):
-    """End the arrival solves before creating any absorption systems: for one or two orders the way of every cell, the ends and the last tract of each."""
+def endpoint_sets(walk, clock, weight, root, rank, oriented, x=None):
+    """End the arrival solves before creating any absorption systems: for one or two orders the way of every cell, the ends and the last tract of each. `weight`
+    tells which cells lie side by side."""
     starts = [root] if root is not None else [[int(np.argmin(clock))], [int(np.argmax(clock))]][:1 if oriented else 2]
-    weight = fronts(walk, x)
     batch = []
     for start in starts:
         if rank is None or root is None:
             rank = walk.ranks(start)
         chart = walk.local.average(rank / (walk.n + 1))
         order = midrank(chart, device=walk.device)
-        found = ends(walk, order, chart, start, weight)
+        found = ends(walk, order, chart, start, weight, x=x)
         batch.append((chart, found, [end.cells[np.argsort(-order[end.cells], kind="stable")[:tract_size(walk.n)]] for end in found]))
     return batch
 

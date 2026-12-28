@@ -18,9 +18,8 @@ def test_kinetic_trace_and_poles(n):
     b, h = graph.degree, graph.symmetric
     modes = harmonics(h, b)
     full = harmonics(h, b, exact=True)
-    exact = np.trace(expm(modes.time * (h.toarray() - np.eye(n))))
-    assert modes.lower - 1e-11 <= exact <= modes.upper + 1e-11
-    assert full.rank == modes.rank == int(np.rint(exact))
+    # As many as outlive a walker.
+    assert full.rank == modes.rank == np.sum(modes.time * (1 - np.linalg.eigvalsh(h.toarray())) <= 1)
     assert np.array_equal(modes.poles, full.poles)
     error = graph.p @ modes.right - modes.right * modes.values
     assert np.max(abs(error)) < 1e-10

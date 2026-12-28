@@ -57,11 +57,30 @@ def _require_cuda():
         pytest.skip("Signed-byte matrix instructions not present")
 
 
+def _search_by(monkeypatch, way):
+    """Compare all pairs, or look into boxes even where that takes longer. Return the trees that are built."""
+    from rheon._near import Tree
+
+    built, of = [], Tree.of
+    if way == "pairs":
+        monkeypatch.setattr(Tree, "of", lambda *args: None)
+    else:
+        def traced(*args):
+            tree = of(*args)
+            built.append(tree is not None)
+            return tree
+        monkeypatch.setattr(Tree, "of", traced)
+        monkeypatch.setattr(Tree, "within", lambda *args: 0.0)
+    return built
+
+
+@pytest.mark.parametrize("way", ["pairs", "boxes"])
 @pytest.mark.parametrize("d, k, s", [(1, 20, 32), (13, 73, 448), (50, 81, 1000), (128, 20, 7)])
-def test_integer_screen(d, k, s):
+def test_integer_screen(monkeypatch, d, k, s, way):
     _require_cuda()
     from rheon._contacts import accelerated
 
+    built = _search_by(monkeypatch, way)
     rng = np.random.default_rng(221)
     x = rng.normal(size=(1117, d))
     x[::3] = x[0]
@@ -74,6 +93,34 @@ def test_integer_screen(d, k, s):
         assert candidate is not None
         for a, b in zip(candidate, _reference(ref, y, k, s), strict=True):
             np.testing.assert_array_equal(a, b)
+    assert built == ([] if way == "pairs" else 2 * [2 * max(k, s) + 1 < len(x)])
+
+
+@pytest.mark.parametrize("kind", ["plane", "lattice", "copies", "far", "dense", "outlier"])
+def test_boxes_exclude_no_neighbor(monkeypatch, kind):
+    """Single precision only proposes cells. Ties, copies, a shift by far more than the width and groups much denser than the rest change nothing."""
+    _require_cuda()
+    from rheon import _near
+
+    n, rng = 9001, np.random.default_rng(58)
+    x = rng.normal(size=(n, 3))
+    if kind == "lattice":
+        x = rng.integers(0, 70, (n, 2)).astype(float)
+    elif kind == "copies":
+        x = np.repeat(x, 40, axis=0)[:n]
+    elif kind == "far":
+        x += 1e9
+    elif kind == "dense":
+        x[: n // 2] *= 1e-8
+    elif kind == "outlier":
+        x[:3] *= 1e8
+    built = _search_by(monkeypatch, "boxes")
+    monkeypatch.setattr(_near, "BLOCK_BYTES", 1 << 20)
+    for k, s in ((14, 14), (55, 95), (300, 700)):
+        found = nearest(x, k, radius_at=s, device="cuda")
+        for a, b in zip(found, _reference(x, None, k, s), strict=True):
+            np.testing.assert_array_equal(a, b)
+    assert built == [True] * 3
 
 
 def test_exact_overflow_and_plain_result(monkeypatch):

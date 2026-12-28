@@ -4,7 +4,8 @@ The screen returns the smallest k ordered pairs and the distance to a
 possibly much more distant rank, not the intervening edges. All distances
 are squared. Full work is quadratic; storage is linear in the output and
 input sizes plus bounded tile workspaces. See ``_contacts.cu`` for the
-exclusion proof and the streaming sort.
+exclusion proof and the streaming sort. Where boxes around nearby sites
+exclude most pairs, these are looked into instead; see ``_near.py``.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import math
 import numpy as np
 from scipy.spatial.distance import cdist
 
+from ._near import Tree
 from .device import cuda_array, upload
 from .geometry import BLOCK_BYTES, blocks
 
@@ -111,74 +113,10 @@ def _kernels(columns, threads, reverse):
     header = (f"#define REVERSE {int(reverse)}\n"
               f"#define COL {columns}\n#define NW {_WARPS}\n#define TILE {_TILE}\n"
               f"#define THREADS {threads}\n#define NBIN {size}\n")
-    program = files(__package__).joinpath("_contacts.cu").read_text(encoding="utf-8")
+    program = "".join(files(__package__).joinpath(name).read_text(encoding="utf-8") for name in ("_ranks.cu", "_contacts.cu"))
     module = cp.RawModule(code=header + program, options=("--fmad=false", "--std=c++17"))
     names = ("encode", "tile_records", "candidates", "select_pairs", "join")
     return tuple(module.get_function(k) for k in names)
-
-
-# One bounded rank pass per site. A block loads up to four warps of
-# coordinates. Two sort pages and the binary64 exponent histogram
-# coexist in the block's shared memory.
-_WINDOW_THREADS = 256
-
-
-@lru_cache(None)
-def _windows():
-    import cupy as cp
-
-    header = f"#define WINDOWS 1\n#define THREADS {_WINDOW_THREADS}\n#define NBIN 2048\n"
-    program = files(__package__).joinpath("_contacts.cu").read_text(encoding="utf-8")
-    module = cp.RawModule(code=header + program, options=("--fmad=false", "--std=c++17"))
-    return tuple(module.get_function(name) for name in ("orient", "windows", "order_window"))
-
-
-def narrowed(cp, x, k, target, consume, outer):
-    """Order certified coordinate intervals only if they save candidate work.
-
-    A local shortlist is used only to bound the full target distance
-    from above. For every query, binary search for the complete interval
-    of sites whose contribution from the widest coordinate can still
-    attain this bound. Accumulate the number of distance records before
-    emitting any results. The tensor scan issues one record per tile, so
-    prefer it if the intervals would examine more individual records.
-    Both schedules return the same ordered binary64 distances and IDs.
-    """
-    n, d = x.shape
-    groups = _ceil(n, _TILE)
-    if (2*target >= groups or not 0 < k <= target < n or k > _WINDOW_THREADS or
-            not 0 < d <= 128 or n*d >= 1 << 31):
-        return False
-    orient, windows, select = _windows()
-    axis = int(np.ptp(x, axis=0).argmax())
-    order = upload(cp, np.argsort(x[:, axis]), np.int32)
-    a = cp.empty((d, n), cp.float64)
-    shape = np.int32(n), np.int32(d)
-    orient((_ceil(n, 32), _ceil(d, 32)), (32, 8), (upload(cp, x), order, a, *shape))
-    span = cp.empty((n, 2), cp.int32)
-    upper = cp.empty(n, cp.float64)
-    block = (_WINDOW_THREADS,)
-    windows((n,), block, (a, *shape, np.int32(axis), np.int32(target), span, upper))
-    left, right = span.get().T
-    if np.sum(right-left, dtype=np.int64) > n*groups:
-        return False
-    # Direct distances and site indices share the same bounded row slab.
-    rows = min(n, max(1, BLOCK_BYTES//(12*k)))
-    ids = cp.empty((rows, k), cp.int32)
-    dist = cp.empty((rows, k), cp.float64)
-    far, flag = cp.empty(n, cp.float64), cp.zeros(1, cp.int32)
-    for j in range(0, n, rows):
-        size = min(rows, n-j)
-        select((size,), block, (
-            a, order, upper, span, *shape, np.int32(k), np.int32(target), np.int32(j),
-            ids, dist, far, flag,
-        ))
-        consume(None, None, ids[:size], dist[:size], j, groups, None, order=order)
-    if flag.get()[0]:
-        raise ArithmeticError("Incomplete coordinate interval")
-    if outer is not None:
-        far.get(out=outer)
-    return True
 
 
 class _Rows:
@@ -321,24 +259,28 @@ def accelerated(x, query, k, rank, leave_out, *, consume=None, reverse=None, poo
     same = query is x
     x = np.asarray(x, dtype=np.float64)
     query = x if same else np.asarray(query, dtype=np.float64)
-    scaled = _scale(x, query)
-    if scaled is None:
-        return None
     owned = pool is None
     if owned:
         pool = cp.cuda.MemoryPool()
     try:
         with cp.cuda.using_allocator(pool.malloc):
-            result = _device_search(cp, x, query, k, rank, leave_out, *scaled, consume, reverse)
+            tree = Tree.of(cp, x, k, max(k, rank)) if same and leave_out and reverse is None else None
+            if tree is not None:
+                result = tree.search(k, max(k, rank), consume)
+            else:
+                scaled = _scale(x, query)
+                if scaled is None:
+                    return None
+                result = _device_search(cp, x, query, k, rank, leave_out, *scaled, consume, reverse)
             if consume is None:
-                return result
+                return result if rank > k or tree is None else (*result[:2], result[1][:, rank - 1].copy())
             if outer is not None:
                 result.get(out=outer)
             return True
     except cp.cuda.memory.OutOfMemoryError:
         return None
     finally:
-        result = None
+        result = tree = None
         # Releasing arrays alone leaves their cached device blocks in
         # this allocator. Do not change the caller's default allocator.
         if owned:
@@ -357,7 +299,7 @@ def components(cp, x, k, eligible):
         raise ValueError("Invalid site mask or neighbor count")
     parent = active = None
 
-    def collect(raw, query, index, distances, start, groups, reverse):
+    def collect(raw, query, index, distances, start, groups, reverse, order=None):
         nonlocal parent, active
         if parent is None:
             parent = upload(cp, np.arange(n, dtype=np.int32), np.int32)
@@ -366,6 +308,7 @@ def components(cp, x, k, eligible):
         length = index.size
         join(((length + 127) // 128,), (128,), (
             index, active, parent, *map(np.int32, (n, k, start, groups, length)),
+            np.uint64(0) if order is None else order,
         ))
 
     # The consumer keeps the parent pointers until after the last slab.

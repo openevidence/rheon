@@ -21,7 +21,10 @@ def test_poisson_operator_matches_dense_reference_exactly():
     gsum = gsum[keep]
     tot = float(L.sum())
     mu = np.outer(L, gsum) / tot
-    R = (C - mu) / np.sqrt(np.maximum(mu, 1.0))
+    R_raw = (C - mu) / np.sqrt(np.maximum(mu, 1.0))
+    col_vsum = np.minimum(mu, 1.0).sum(axis=0)
+    col_tau = np.maximum(1.0, np.sum(R_raw * R_raw, axis=0) / np.maximum(col_vsum, 1e-12))
+    R = R_raw / np.sqrt(col_tau)[None, :]
 
     lz = (np.log(L) - np.mean(np.log(L))) / np.std(np.log(L))
     qb, _ = np.linalg.qr(np.column_stack([np.ones(n), lz, lz ** 2, lz ** 3]), mode="reduced")

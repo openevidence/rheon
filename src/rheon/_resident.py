@@ -11,7 +11,7 @@ import numpy as np
 from . import _cuda_modes
 from ._cosine import _workspace
 from ._mesh import Nominations
-from .device import ColumnPowers, _fill, upload
+from .device import ColumnPowers, _fill, cores, upload
 from .geometry import blocks, rows_per_block
 from .walk import Summary, probes
 
@@ -43,12 +43,23 @@ def _scratch(columns, count):
     return 0
 
 
+def _draw(cp, x, start, stage=None):
+    """Fill a panel with the normal vectors from this one on, a few at a time on the host."""
+    n, width = x.shape
+    stage = cp.empty(n, cp.float64) if stage is None else stage
+    step = max(rows_per_block(n), cores())
+    for j in range(0, width, step):
+        for k, z in enumerate(probes(n, min(step, width - j), start + j).T, j):
+            stage.set(z, stream=cp.cuda.get_current_stream())
+            cp.cuda.get_current_stream().synchronize()
+            x[:, k] = stage
+
+
 class _Sample:
-    """Carry the same normal vectors, in generation order, with a shared scratch tile."""
+    """Carry the same normal vectors with a shared scratch tile."""
 
     def __init__(self, h, count, modes, columns, first):
         cp, n = h.cp, modes.n
-        generator = np.random.default_rng(0)
         self.panels = []
         self.products = np.empty((len(modes.values), count))
         # A warp covers at most 32 columns of a sparse product. Make
@@ -70,21 +81,9 @@ class _Sample:
                 x = cp.empty((n, width), cp.float64)
             else:
                 x = _buffer(raw, n, width)
-            # Keep just one host vector live. A whole device panel goes
-            # through each projection and reduction, in generation order.
-            for k in range(width):
-                z = probes(n, 1, generator=generator)
-                if first:
-                    # No power is live in this common output panel yet.
-                    # Stage one transposed input before the first step.
-                    stage = scratch[:z.size].reshape(z.T.shape)
-                    stage.set(z.T, stream=cp.cuda.get_current_stream())
-                    cp.cuda.get_current_stream().synchronize()
-                    x[:, k] = stage[0]
-                    del stage
-                else:
-                    x[:, k] = upload(cp, z.T)[0]
-                del z
+            # A whole device panel goes through each projection and reduction.
+            # No power is live in the common output panel yet: stage there.
+            _draw(cp, x, j, scratch[:n] if first else None)
             self.products[:, j:j+width] = _project(modes, columns.vectors, x)
             if first:
                 work = _buffer(scratch, n, width)
@@ -127,20 +126,13 @@ class _Stream:
 
         cp, n = h.cp, modes.n
         steps = max(1, int(np.ceil(modes.stride * lifetime(n)/4)))
-        generator = np.random.default_rng(0)
         self.products = np.empty((len(modes.values), count))
         if first:
             self.history = np.empty((2*steps+1, count))
         for sl in _tiles(count, _width(columns)):
             width = sl.stop - sl.start
             x, y = _panels(columns, width)
-            stage = y.reshape(-1)[:n]
-            for j in range(width):
-                sample = probes(n, 1, generator=generator)
-                stage.set(sample[:, 0], stream=cp.cuda.get_current_stream())
-                cp.cuda.get_current_stream().synchronize()
-                x[:, j] = stage
-                del sample
+            _draw(cp, x, sl.start, y.reshape(-1)[:n])
             self.products[:, sl] = _project(modes, columns.vectors, x)
             if first:
                 power = ColumnPowers(h, h.stationary, x, scratch=y)
@@ -289,28 +281,31 @@ def _exchange(cp, columns, tail):
     return product
 
 
+def _neighbors(cp, comparison, i):
+    """The neighbors of every cell in one view, about a hundred of them in 2.5 bytes each on the host. The next round needs the same."""
+    if comparison.neighbors[i] is None:
+        observations, _, _, error = comparison.prepared
+        comparison.neighbors[i] = Nominations.of(cp, observations[i], error[i])
+        if comparison.neighbors[i] is None:
+            raise _Unavailable
+    return comparison.neighbors[i]
+
+
 def _pair(cp, comparison, count):
-    observations, _, _, error = comparison.prepared
     previous = comparison.carried if comparison.carried is not None else (None, None)
-    left = Nominations.of(cp, observations[0], error[0])
-    if left is None:
-        raise _Unavailable
+    left = _neighbors(cp, comparison, 0)
     with left.expand(spatial=True) as h:
         columns = _solve(h, count)
         with _workspace(cp):
             a, first = _own(h, left.stride, columns, comparison, previous[0])
-    right = Nominations.of(cp, observations[1], error[1])
-    if right is None:
-        raise _Unavailable
+    right = _neighbors(cp, comparison, 1)
     stride = right.stride
     if len(columns.spare) < columns.vectors.size:
         # A compact restart does not leave room for the opposite modes.
-        # Swap them through one complete host slot instead. Release the
-        # archive of a view as soon as its operator is built.
+        # Swap them through one complete host slot instead.
         tail = columns.vectors.get()
         del columns
         with right.expand(spatial=True) as h:
-            del right
             columns = _solve(h, count)
             with _workspace(cp):
                 b, second = _own(h, stride, columns, comparison, previous[1])
@@ -327,9 +322,6 @@ def _pair(cp, comparison, count):
         return [a, b], product, [first, second]
 
     with right.expand(spatial=True) as h:
-        # This view need not be reconstructed. Reuse the host space
-        # occupied by its archive to hold the first view's vectors.
-        del right
         n, width = columns.vectors.shape
         # Balance the exchanged rows, including the trace panel that
         # shares their lifetime. The first solve supplies its size; the

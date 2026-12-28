@@ -129,7 +129,7 @@ class Packed:
         packed = cut = split = following = None
         pool = cp.cuda.MemoryPool()
 
-        def collect(raw, query, index, distance, start, groups, reverse, *, order=None):
+        def collect(raw, query, index, distance, start, groups, reverse, order=None):
             nonlocal packed, cut, split, following
             if packed is None:
                 packed = cp.zeros(n*stride + 3, cp.uint8)
@@ -144,14 +144,7 @@ class Packed:
 
         far = np.empty(n) if k < s else None
         try:
-            # A bound on every norm also bounds every squared distance
-            # by four times that value. Keep a spare bit for rounding.
-            with cp.cuda.using_allocator(pool.malloc):
-                complete = (largest < np.finfo(float).max/8 and
-                            _contacts.narrowed(cp, x, k+1, max(k+1, s), collect, far))
-            pool.free_all_blocks()
-            if not complete and not _contacts.accelerated(
-                    x, x, k+1, max(k+1, s), True, consume=collect, pool=pool, outer=far):
+            if not _contacts.accelerated(x, x, k+1, max(k+1, s), True, consume=collect, pool=pool, outer=far):
                 return None
             archive, radius2, tied = packed.get(), cut.get(), np.flatnonzero(split.get())
             next_id = following.get() if keep_guard else None

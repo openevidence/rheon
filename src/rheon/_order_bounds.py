@@ -5,7 +5,6 @@ zero. Otherwise compute the original fit, including both starting points.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from importlib.resources import files
 import math
@@ -14,7 +13,7 @@ import numpy as np
 from scipy.spatial.distance import pdist
 
 from .conditional import _scale, condition
-from .device import cores, cuda_array, upload
+from .device import cores, cuda_array, share, upload
 from .geometry import EPS, rows_per_block, squared_norm
 
 
@@ -131,10 +130,7 @@ def _trace(x, k, *, device="cpu"):
     def cost(j):
         return _block_cost(x[j::blocks], k)
 
-    if min(workers, blocks) == 1:
-        return math.fsum(map(cost, range(blocks))) / n
-    with ThreadPoolExecutor(min(workers, blocks)) as pool:
-        return math.fsum(pool.map(cost, range(blocks))) / n
+    return math.fsum(share(cost, range(blocks), workers)) / n
 
 
 def _density_ceiling(gap, d, length, longest):

@@ -1,6 +1,7 @@
 """Walks on a few neighbors per cell lead as far as walks on whole tracts."""
 import numpy as np
 import pytest
+from scipy.spatial import cKDTree
 from scipy.stats import spearmanr
 
 from rheon import Rheon, model
@@ -48,19 +49,24 @@ def test_as_many_steps_as_lead_through_a_tract(noise):
     assert float(np.mean(abs(fine.average(s) - whole.average(s)))) < 0.02
 
 
-@pytest.mark.parametrize("kind", ["path", "noise"])
+@pytest.mark.parametrize("kind", ["path", "grid", "noise"])
 def test_the_faster_search_finds_the_same(kind, monkeypatch):
     """A tree where it can exclude most cells, products of matrices elsewhere: neither neighbors nor distances depend on it."""
     n = 3000
-    x = np.random.default_rng(8).normal(size=(n, 20)) if kind == "noise" else _path(n, 0.02, 8)[1]
+    x = (np.random.default_rng(8).normal(size=(n, 20)) if kind == "noise" else _path(n, 0.02, 8)[1] if kind == "path" else
+         np.stack(np.meshgrid(np.arange(50.0), np.arange(60.0)), axis=-1).reshape(n, 2))
     x = np.pad(x, ((0, 0), (0, 20 - x.shape[1])))
-    assert (16 * mesh_graph._within_reach(x, tract_size(n)) < 1) == (kind == "path")
-    found = nearest(x, 49, radius_at=tract_size(n))
-    monkeypatch.setattr(mesh_graph, "_within_reach", lambda x, rank: float(kind == "path"))
-    other = nearest(x, 49, radius_at=tract_size(n))
-    np.testing.assert_array_equal(found[0], other[0])
-    for a, b in zip(found[1:], other[1:]):
-        np.testing.assert_allclose(a, b, rtol=1e-12)
+    assert (mesh_graph._tree_for(x, tract_size(n)) is None) == (kind == "noise")
+    for rank in (49, tract_size(n)):
+        with monkeypatch.context() as patched:
+            found = nearest(x, 49, radius_at=rank)
+            patched.setattr(mesh_graph, "_tree_for", lambda x, rank: cKDTree(x) if kind == "noise" else None)
+            other = nearest(x, 49, radius_at=rank)
+        for a, b in zip(found[1:], other[1:]):
+            np.testing.assert_allclose(a, b, rtol=1e-12)
+        # Of several at the distance of the last neighbor any may be the one that counts.
+        inside = found[1] < found[1][:, -1:] * (1 - 1e-12) if kind == "grid" else np.ones_like(found[0], dtype=bool)
+        np.testing.assert_array_equal(found[0][inside], other[0][inside])
 
 
 def test_one_search_serves_every_graph_of_the_metric(monkeypatch):
@@ -83,10 +89,11 @@ def test_one_search_serves_every_graph_of_the_metric(monkeypatch):
     monkeypatch.setattr(model, "nearest", count)
     m = Rheon(device="cpu").fit(x, root=int(np.argmin(s)))
     assert not m.abstained_ and len(m.components_) == 1
-    # Once along either half of all axes, to measure the noise, once in the metric, once in each of the two views that share its axes, and once among the means
-    # of tracts, where the arms are told apart.
-    assert [n for n, _ in asked] == [2500] * 6 and asked[0][1] + asked[1][1] == x.shape[1]
-    assert asked[2][1] == y.shape[1] == asked[3][1] + asked[4][1] == asked[5][1]
+    # To measure the noise twice a round, along those axes in either half that hold more. Then once in the metric, once in each of the two views that share its
+    # axes, and once among the means of tracts, where the arms are told apart.
+    noise, others = asked[:-4], asked[-4:]
+    assert all(rows == 2500 for rows, _ in asked) and len(noise) in (2, 4) and all(axes <= x.shape[1] // 2 for _, axes in noise)
+    assert others[0][1] == y.shape[1] == others[1][1] + others[2][1] == others[3][1]
 
 
 def test_apart_only_if_apart_in_both():

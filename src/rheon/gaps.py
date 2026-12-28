@@ -14,7 +14,8 @@ from functools import cached_property
 import numpy as np
 
 from scipy import sparse
-from scipy.linalg import cho_solve_banded, cholesky_banded
+from scipy.fft import next_fast_len
+from scipy.linalg.lapack import dptsv
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from scipy.special import betainc, betaln, expit, log_ndtr, logsumexp
@@ -23,7 +24,7 @@ from .device import cuda_array, upload
 from .geometry import EPS, SAME, blocks, squared_norm
 from .graph import _closest_pair, nearest, neighborhood
 
-WAY = 64                            # steps in which the density along the way between two groups is resolved
+WAY = 64                            # steps, at most, in which the density along the way between two groups is resolved
 SQUARE_BITS = 16                    # of the whole numbers whose products are summed
 
 
@@ -34,88 +35,173 @@ def gap(count, blur, inside=None):
     strongly it changes is not known, so all strengths count alike on a logarithmic scale, from one that n cells cannot tell from none to one that leaves
     the steps independent. A thin stretch is a dip of the walk. A gap may begin anywhere, and widths count alike on a logarithmic scale, from the smallest
     that the cells and their scatter along the ring (standard deviation `blur`, in steps) can show to half the ring. It is empty but for the cells that
-    scatter carries over its edges. If only a stretch of the ring is of interest, `inside` marks its steps.
+    scatter carries over its edges. If only a stretch of the ring is of interest, `inside` marks its steps. Several rings of as many steps each are the rows
+    of `count`, with one `blur` each. If some cells scatter more than others, a ring has one row of counts and one `blur` for every kind.
     """
-    steps = len(count)
-    inside = np.ones(steps) if inside is None else inside.astype(float)
-    count = count * inside
-    n, size = count.sum(), int(inside.sum())
-    # In this order steps next to each other on the ring are at most two apart.
-    fold = np.stack([np.arange(steps // 2), np.arange(steps - 1, steps // 2 - 1, -1)], axis=1).ravel()
-    width = np.arange(1, steps // 2 + 1)[:, None]
-    away = (np.arange(steps) + 0.5 - width / 2 + steps / 2) % steps - steps / 2         # from the middle of a gap that begins at step 0
-    # A gap lies inside the stretch if the steps up to its end do.
-    ends = np.cumsum(np.r_[0.0, inside, inside])
-    fits = ends[np.arange(steps) + width] - ends[np.arange(steps)] == width
-    prior = np.where(fits & (width >= max(blur, size / n)), 1.0 / width, 0.0)
-    if not prior.any():
-        return -np.inf
-    prior = np.log(np.maximum(prior / prior.sum(), np.finfo(float).tiny))
-    edge = np.sqrt(blur**2 + 1 / 12)                                                    # scatter, and rounding to a step
-    seen = np.minimum(np.logaddexp(log_ndtr((away - width / 2) / edge), log_ndtr((-away - width / 2) / edge)), 0.0)
-    wave = np.fft.rfft(count), np.conj(np.fft.rfft(seen, axis=1)), np.conj(np.fft.rfft(np.exp(seen) - 1, axis=1))
+    if np.ndim(count) == 1:
+        return float(gap(count[None], np.array([blur]), inside)[0])
+    if np.ndim(count) == 2:
+        count, blur = count[:, None], np.asarray(blur)[:, None]
+    rings, kinds, steps = count.shape
+    inside = np.ones(steps, dtype=bool) if inside is None else np.asarray(inside, dtype=bool)
+    # The stretch is turned to the first steps. The walk around the rest of the ring is one step, as loose as it is long.
+    size, first = np.count_nonzero(inside), int(np.argmax(inside & ~np.roll(inside, 1)))
+    if size < 2:
+        return np.full(rings, -np.inf)
+    count, link = np.roll(count, -first, axis=2)[:, :, :size].astype(float), 1 / (steps - size + 1)
+    share = count.sum(axis=2)
+    n = share.sum(axis=1)
+    begin, width = np.arange(size), np.arange(1, steps // 2 + 1)[:, None]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        least = np.maximum(blur, size / share).min(axis=1)
+        prior = np.where((width >= least[:, None, None]) & ((width + begin <= size) | (size == steps)), 1 / width, 0.0)
+        prior = np.log(prior / prior.sum(axis=(1, 2), keepdims=True))
+    odds, live = np.full(rings, -np.inf), np.flatnonzero(np.isfinite(prior).any(axis=(1, 2)))
+    if not len(live):
+        return odds
+    count, n, prior, edge = count[live], n[live], prior[live], np.sqrt(blur[live]**2 + 1 / 12)        # scatter, and rounding to a step
+    share = share[live] / n[:, None]
+    # Of the cells at `place`, counted from where a gap begins, those are seen that scatter carries there over one of its edges.
+    tail = log_ndtr((np.arange(-2 * steps, 2 * steps) + 0.5) / edge[:, :, None])
+    # Exact periodic step survival kernel on the ring, shared by `seen` and `rise` so
+    # Gibbs' inequality log(1 - p_in) + p_in <= 0 holds identically at every blur in (0, +inf):
+    # 3 spatial images for edge < steps / 6 (error < 1e-9), and exact 12-mode wrapped-normal
+    # Fourier series for edge >= steps / 6 (machine-exact < 1e-16 for all large blurs).
+    j_bins = np.arange(steps, dtype=np.float64)
+    rise_3img = np.exp(tail[:, :, 2 * steps:3 * steps]) + np.exp(tail[:, :, steps:2 * steps]) - np.exp(tail[:, :, steps - 1::-1]) - (j_bins + 0.5) / steps
+    large_edge = edge >= (steps / 6.0)
+    if np.any(large_edge):
+        k_harm = np.arange(1, 13, dtype=np.float64)
+        # shape (n_large, 12) @ (12, steps) -> (n_large, steps)
+        e_lg = edge[large_edge][:, None]
+        decay = np.exp(-2.0 * (np.pi * k_harm[None, :] * e_lg / steps) ** 2) / (np.pi * k_harm[None, :])
+        basis = np.sin(2.0 * np.pi * k_harm[:, None] * (j_bins[None, :] + 0.5) / steps)
+        rise_space = rise_3img.copy()
+        rise_space[large_edge] = 0.5 + decay @ basis
+    else:
+        rise_space = rise_3img
+    place = np.arange(steps) - steps * (2 * np.arange(steps) + 1 >= steps + width)
+    seen_1img = np.minimum(np.logaddexp(tail[:, :, place - width + 2 * steps], tail[:, :, 2 * steps - 1 - place]), 0.0)
+    j_idx = np.arange(steps)[None, :]
+    p_in = width / steps + rise_space[:, :, j_idx] - rise_space[:, :, (j_idx - width) % steps]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        seen = np.where(p_in <= 0.99, np.log1p(-np.clip(p_in, 0.0, 0.99)), seen_1img)
+    known = np.fft.irfft(np.einsum("ijk,ijlk->ilk", np.fft.rfft(count, steps), np.conj(np.fft.rfft(seen))), steps)[:, :, :size]
+    known[np.isinf(prior)] = -np.inf
+    with np.errstate(divide="ignore"):
+        seen, count = np.log(np.einsum("ij,ijkl->ikl", share, np.exp(seen))) if kinds > 1 else seen[:, 0], count.sum(axis=1)
+    # The others lie between two smooth steps. On a ring a step has to come down again, and does so evenly.
+    rise = np.conj(np.fft.rfft(np.einsum("ij,ijk->ik", share, rise_space)))
+    # Every pair of a ring and a strength is one walk. The weakest walks are the stiffest.
+    many = np.ceil(np.log2(2 * steps * n) / 2).astype(int)
+    ring = np.repeat(np.arange(len(n)), many)
+    stiff = steps * n[ring] / 4.0**np.concatenate([np.arange(m) for m in many])
+    weaker = np.where(np.r_[True, ring[1:] != ring[:-1]], np.arange(len(ring)), np.arange(len(ring)) - 1)
 
-    def gains(density):
-        """Log likelihood of every gap (width, begin) against none at this log density."""
-        return np.fft.irfft(wave[0] * wave[1] - np.fft.rfft(np.exp(density) * inside) * wave[2], steps, axis=1)
+    def gains(row, mean):
+        """Log likelihood of every gap (width, begin) against none if so many cells are expected."""
+        step = np.fft.irfft(np.fft.rfft(mean, steps) * rise[ring[row]], steps)
+        ends = np.lib.stride_tricks.sliding_window_view(np.concatenate((step, step), axis=1), size, axis=1)[:, 1:len(width) + 1]
+        return (known[ring[row]] + (mean.sum(axis=1)[:, None, None] * (width / steps) + step[:, None, :size] - ends)).reshape(len(row), -1)
 
-    def walk(keep, stiff, f):
-        """Most likely log density if the share `keep` of the cells is seen, and the log evidence but for the gap itself (Newton's method, Laplace)."""
-        band = np.zeros((3, steps))
-        band[0, 2:] = band[1, [1, -1]] = -stiff
+    def solve(diagonal, stiff, right):
+        """Solutions for one walk after the other. They are one system, in which none knows of the others. The link between both ends is added afterwards."""
+        beside = np.repeat(-stiff, size)
+        beside[size - 1::size] = 0.0
+        ends = np.zeros_like(diagonal)
+        ends[:, 0], ends[:, -1] = 1.0, ends[:, -1] - 1.0
+        diagonal = diagonal + 2 * stiff[:, None] - stiff[:, None] * abs(ends)
+        pivot, _, x, _ = dptsv(diagonal.ravel(), beside[:-1], np.stack((right, ends), axis=-1).reshape(-1, 2), overwrite_d=1, overwrite_e=1)
+        x, turn = x.T.reshape(2, *right.shape)
+        closed = 1 + stiff * link * (turn[:, 0] - turn[:, -1])
+        return (x - turn * (stiff * link * (x[:, 0] - x[:, -1]) / closed)[:, None],
+                np.log(pivot).reshape(right.shape).sum(axis=1) + np.log(closed / link) - (size - 1) * np.log(stiff))
 
-        def value(f, keep):
-            return float(count @ f - keep @ np.exp(np.minimum(f, 700.0)) - stiff / 2 * squared_norm((f - np.roll(f, 1))[None])[0])
-        best = value(f, keep)
-        while True:
-            mean = keep * np.exp(f)
-            band[2] = mean[fold] + 2 * stiff
-            root = cholesky_banded(band)
-            step = np.empty(steps)
-            step[fold] = cho_solve_banded((root, False), (count - mean - stiff * (2 * f - np.roll(f, 1) - np.roll(f, -1)))[fold])
-            part = 1.0
-            while (new := value(f + part * step, keep)) < best and part > EPS:
-                part /= 2
-            if not new > best + np.sqrt(EPS) * n:
-                return f, value(f, inside) - np.log(root[2]).sum() + (steps - 1) / 2 * np.log(stiff)
-            f, best = f + part * step, new
+    def walk(row, f, keep=1.0):
+        """Most likely log densities if the share `keep` of the cells is seen, and their log evidence but for the gap itself (Newton's method, Laplace)."""
+        found, evidence, left = np.empty_like(f), np.empty(len(f)), np.arange(len(f))
+        keep, own, hard = np.broadcast_to(keep, f.shape), count[ring[row]], stiff[row]
+        slack = np.sqrt(EPS) * n[ring[row]]
 
-    density, last, without, some, strength = np.full(steps, np.log(n / size)), None, [], [], 1 / n
-    while strength < 2 * steps:
-        density, evidence = walk(inside, steps / strength, density)
-        gain = gains(density)
-        without.append(evidence)
-        each = evidence + gain
-        for k in dict.fromkeys((int(np.argmax(gain)), last)):
-            f = density
-            while k is not None:
-                f, evidence = walk(inside * np.exp(np.roll(seen[k // steps], k % steps)), steps / strength, f)
-                gain = gains(f)
-                new = int(np.argmax(gain))
-                if not gain.flat[new] > gain.flat[k] + np.sqrt(EPS) * n:
-                    each = np.maximum(each, evidence + gain)
-                    break
-                k = new
-        # Expanded around any density the evidence of a gap comes out too small, so the largest value is the best.
-        last = int(np.argmax(each))
-        some.append(logsumexp(each + prior))
-        strength *= 4
-    return float(logsumexp(some) - logsumexp(without))
+        def value(at, part, f):
+            mean, bend = part * np.exp(np.minimum(f, 700.0)), f[:, 1:] - f[:, :-1]
+            return np.einsum("ij,ij->i", own[at], f) - mean.sum(axis=1) - hard[at] / 2 * (squared_norm(bend) + link * (f[:, 0] - f[:, -1])**2), mean
+        best, mean = value(left, keep, f)
+        while len(left):
+            bend = np.diff(f, prepend=f[:, -1:], append=f[:, :1])
+            bend[:, [0, -1]] *= link
+            pull = own[left] - mean + hard[left, None] * (bend[:, 1:] - bend[:, :-1])
+            move, volume = solve(mean, hard[left], pull)
+            on = np.einsum("ij,ij->i", pull, move) > slack[left]
+            if not on.all():
+                done = left[~on]
+                found[done], evidence[done] = f[~on], value(done, 1.0, f[~on])[0] - volume[~on] / 2
+                left, f, move, best = left[on], f[on], move[on], best[on]
+            step = np.ones((len(left), 1))
+            new, mean = value(left, keep[left], f + move)
+            while (over := new < best - slack[left]).any():
+                step[over] /= 2
+                new[over], mean[over] = value(left[over], keep[left[over]], f[over] + step[over] * move[over])
+            f, best = f + step * move, new
+        return found, evidence
+
+    # A walk begins as the log of the counts, smoothed as far as its strength does it if they are all alike.
+    level = np.repeat((n / size)[ring, None], size, axis=1)
+    plain, without = walk(np.arange(len(ring)), np.log(np.maximum(level * solve(level, stiff, count[ring])[0], np.finfo(float).tiny)))
+    # Expanded around any density the evidence of a gap comes out too small, so the largest value is the best. At every strength it is expanded around the
+    # gap that gains most without any, and around the best one of the strength before, and from either on to better ones.
+    gain = gains(np.arange(len(ring)), np.exp(plain))
+    each, tried, start = without[:, None] + gain, [set() for _ in ring], np.argmax(gain, axis=1)
+    while rows := [j for j, k in enumerate(start.tolist()) if k not in tried[j]]:
+        j = np.array(rows)
+        k, f = start[j], plain[j]
+        while len(j):
+            for i, g in zip(j.tolist(), k.tolist()):
+                tried[i].add(g)
+            f, evidence = walk(j, f, np.exp(seen[ring[j, None], (k // size)[:, None], (begin - (k % size)[:, None]) % steps]))
+            gain = gains(j, np.exp(f))
+            best, own = np.argmax(gain, axis=1), np.arange(len(j))
+            fresh = np.array([int(b) not in tried[int(r)] for r, b in zip(j.tolist(), best.tolist())], dtype=bool)
+            on = (gain[own, best] > gain[own, k] + np.sqrt(EPS) * n[ring[j]]) & fresh
+            for i in np.flatnonzero(~on):
+                np.maximum(each[j[i]], gain[i] + evidence[i], out=each[j[i]])
+            j, k, f = j[on], best[on], f[on]
+        start = np.argmax(each, axis=1)[weaker]
+    each += prior.reshape(len(n), -1)[ring]
+    top = each.max(axis=1)
+    each = top + np.log(np.exp(each - top[:, None]).sum(axis=1))
+    for i, r in enumerate(live):
+        odds[r] = logsumexp(each[ring == i]) - logsumexp(without[ring == i])
+    return odds
+
+
+def resolution(most, *seen):
+    """In how many steps, but no more than `most`, a gap is looked for. The narrowest that n cells can show if scatter carries them as far as `blur` is four
+    steps wide. `seen` holds blur, in shares of the whole length, and n."""
+    return min(most, next_fast_len(int(np.ceil(4 / min(max(blur, 1 / n) for blur, n in seen)))))
+
+
+def _lower(few, many, share=0.5):
+    """Log odds that the density in one volume is lower than in another, from the cells in both. The first has this `share` of the two.
+
+    The counts are Poisson. If it is lower, then by a factor that may be anything between zero and one.
+    """
+    a, b = np.asarray(few, dtype=float), np.maximum(many, 2.0)
+    with np.errstate(divide="ignore"):                          # far too many cells in the first: an underflow to no odds at all
+        odds = betaln(a + 1, b - 1) + np.log(betainc(a + 1, b - 1, share)) - (a + 1) * np.log(share) - (b - 1) * np.log1p(-share)
+    return np.where(np.asarray(many) > 1, odds, -np.inf)
 
 
 def _dip(few, many, n, small, volumes):
     """Log odds that the density at a pass is lower than at the peaks beside it, from the cells at the pass and those in equal volumes at the lower peak:
     the share of every volume in them.
 
-    The counts are Poisson. If it is lower, then by a factor that may be anything between zero and one. Chance has many tries to make a difference:
-    among n cells, volumes that hold m of them fit into n / m places, and the pass is the emptiest; the smaller group has `small` / m places, and the
-    peak is the fullest. So one dip is expected among all the tries, and each of the `volumes` is as likely as the others to show it.
+    Chance has many tries to make a difference: among n cells, volumes that hold m of them fit into n / m places, and the pass is the emptiest; the
+    smaller group has `small` / m places, and the peak is the fullest. So one dip is expected among all the tries, and each of the `volumes` is as likely
+    as the others to show it.
     """
-    a, b = np.asarray(few, dtype=float), np.maximum(many, 2.0)
-    tries = n / (a + b) * np.maximum(small / (a + b), 1.0)
-    with np.errstate(divide="ignore"):                          # far more cells at the pass than at the peak: an underflow to no dip at all
-        odds = (a + b) * np.log(2) + betaln(a + 1, b - 1) + np.log(betainc(a + 1, b - 1, 0.5)) - np.log(tries * max(volumes, 1))
-    return np.where(np.asarray(many) > 1, odds, -np.inf)
+    both = few + np.maximum(many, 2.0)
+    return _lower(few, many) - np.log(n / both * np.maximum(small / both, 1.0) * max(volumes, 1))
 
 
 def _strays(between, peak, n):
@@ -247,10 +333,11 @@ def principal(square, total, n):
 
 
 class _Cells:
-    """Cells in space, the variance of their noise in every coordinate up to a common factor, and the number of the basin of each."""
+    """Cells in space, the variance of their noise in every coordinate up to a common factor, and the number of the basin of each. `own` holds how much more
+    noise than the average every cell has."""
 
-    def __init__(self, x, noise, basin, *, device="cpu"):
-        self.x, self.noise, self.basin = x, noise, basin
+    def __init__(self, x, noise, basin, *, device="cpu", own=None):
+        self.x, self.noise, self.basin, self.own = x, noise, basin, own
         self.basins = int(basin.max()) + 1
         self._tree = self._torch = self._image = self._names = None
         if device == "cuda" and len(x) >= 8192 and cuda_array(device) is None:
@@ -439,6 +526,7 @@ class _Line:
     squared: float
     unit: float                 # of the whole numbers in which means are taken
     y: np.ndarray               # cells of the two pieces
+    own: np.ndarray             # the variance of the noise of each, as a multiple of the average
     side: np.ndarray            # whether they are of the second one
     others: object              # gives the cells of all other pieces
     middle: np.ndarray
@@ -462,6 +550,23 @@ class _Line:
         wide = (right - left) * ((left + right >= 0) & (left + right <= 2 * self.length))
         t = int(np.argmax(wide))
         return (self.y[self.order[t + 1:t + 1 + count]], left[t], right[t]) if wide[t] > 0 else None
+
+    def even(self, cuts, n):
+        """The widest of these slices that holds nothing of the two sides. There the cells lie evenly. A slice that reaches into a side holds a thinner one that
+        is emptier than chance would have it, even if this is the emptiest place among all n cells."""
+        found = [t for t, cut in enumerate(cuts) if cut is not None]
+        if not found:
+            return None
+        count = np.array([len(cuts[t][0]) for t in found])
+        left, right = np.array([cuts[t][1:] for t in found]).T
+        for t in range(len(found))[::-1]:
+            low, high = np.maximum(left[:t], left[t]), np.minimum(right[:t], right[t])
+            shared = np.maximum(np.searchsorted(self.along, high) - np.searchsorted(self.along, low, side="right"), 0)
+            thin, rest = right[:t] - left[:t], right[t] - left[t] - np.maximum(high - low, 0)
+            has = rest > 0
+            share = np.where(has, thin / np.where(has, thin + rest, 1.0), 0.5)
+            if not np.any(np.where(has, _lower(count[:t], np.where(has, count[t] - shared, 0), share), -np.inf) > np.log(n * max(t, 1))):
+                return found[t]
 
     def slice(self, count):
         """How many cells the two volumes of this slice hold, half its width, and the squared reach of each volume."""
@@ -533,7 +638,8 @@ class Looks:
         axis = (middle[1] - middle[0]) / length
         along = (y - middle[0]) @ axis
         order = np.argsort(along, kind="stable")
-        return _Line(squared, unit, y, side, lambda: x[ball[~own]] - point, middle, axis, length, along[order], order, float(_across(y - middle[0], axis).mean()))
+        noisy = np.ones(len(y)) if self.cells.own is None else self.cells.own[ball[own]]        # their own noise, not the mask of these cells
+        return _Line(squared, unit, y, noisy, side, lambda: x[ball[~own]] - point, middle, axis, length, along[order], order, float(_across(y - middle[0], axis).mean()))
 
     def levels(self, r):
         """The numbers of cells in the slices."""
@@ -591,12 +697,14 @@ class Looks:
         found = self.dip(r)
         if found is None:
             return 1.0
-        # What lies between separate populations is scatter or strays, one as likely as the other. The slice with the clearest dip shows it.
+        # What lies between separate populations is scatter or strays, one as likely as the other. A slice that holds the gap and nothing else shows it, in that
+        # of the two volumes in which the dip is clearer.
         shown, few, most = found
-        best = int(np.argmax(shown))
-        line, levels = self.line(r), self.levels(r)
-        scatter = self.empty(line, line.cut(levels[best % len(levels)])[0])
-        apart = np.logaddexp(scatter, _strays(few[best], most[best], self.n)) - np.log(2)
+        line = self.line(r)
+        cuts = [line.cut(count) for count in self.levels(r)]
+        even = line.even(cuts, self.n)
+        best = max(even, even + len(cuts), key=shown.__getitem__)
+        apart = np.logaddexp(self.empty(line, cuts[even][0]), _strays(few[best], most[best], self.n)) - np.log(2)
         return float(1 - expit(logsumexp(shown)) * expit(apart))
 
     def empty(self, line, between):
@@ -616,30 +724,47 @@ class Looks:
         far, away = _across(line.y - center, line.axis), _across(between - center, line.axis)
         while True:
             near = far <= width
-            places = len(between) / max(np.count_nonzero(away <= width), 1)
-            found.append(min(self._gap(line, on, near) + np.log(max(places, 1.0)), 700.0))
+            found.append((*self._shadow(line, on, near), len(between) / max(np.count_nonzero(away <= width), 1)))
             if near.all():
-                return float(np.log(len(found)) - logsumexp(-np.array(found)))
+                break
             width = max(2 * width, float(far[~near].min()))     # Every tube holds more cells than the one before.
+        place, blur, kind, places = zip(*found)
+        odds, some = np.full(len(found), np.inf), [t for t, at in enumerate(place) if len(at)]
+        if some:
+            kinds, sizes = max(len(blur[t]) for t in some), [np.bincount(kind[t], minlength=len(blur[t])) for t in some]
+            steps = resolution(WAY, *((b, m) for t, size in zip(some, sizes) for b, m in zip(blur[t], size) if m))
+            count = np.zeros((len(some), kinds, 2 * steps), dtype=np.int64)
+            for i, t in enumerate(some):
+                np.add.at(count[i], (kind[t], np.clip((place[t] * steps).astype(np.int64), 0, steps - 1)), 1)
+            scatter = np.array([np.r_[blur[t], np.full(kinds - len(blur[t]), np.inf)] for t in some])
+            odds[some] = gap(count, scatter * steps, np.arange(2 * steps) < steps)
+        odds = np.minimum(odds + np.log(np.maximum(places, 1.0)), 700.0)
+        return float(np.log(len(odds)) - logsumexp(-odds))
 
-    def _gap(self, line, on, near):
-        """Log odds of a gap among these cells. `on` holds where every cell is on the line.
+    def _shadow(self, line, on, near):
+        """Where these cells are on the line, how far scatter carries them along it, in shares of its length, for each kind of cells, and the kind of every
+        cell. `on` holds where every cell is on the line.
 
         Scatter carries cells over the edges of a gap no farther than the cells of either side spread along the line, and no farther than noise that would
-        explain their spread across it.
+        explain their spread across it. A cell with more noise is carried farther: cells whose variance is the same but for a factor of two are of one kind.
         """
         edge = (len(line.axis) + 1) / line.unit                 # A knot of copies is its own middle, not between the two, whichever way that is rounded.
-        place = on[near & (on > edge) & (on < line.length - edge)]
-        count = np.bincount((place / line.length * WAY).astype(np.int64), minlength=2 * WAY)[:2 * WAY]
+        between = near & (on > edge) & (on < line.length - edge)
         spread, noise = [], self.cells.noise @ line.axis**2
         rest = self.cells.noise.sum() - noise
-        for own, from_middle in ((~line.side & near, on), (line.side & near, on - line.length)):
-            if np.count_nonzero(own) > 1:                       # One cell tells no spread.
-                spread.append(float(np.mean(from_middle[own]**2)))
+        for side, from_middle in ((~line.side & near, on), (line.side & near, on - line.length)):
+            if np.count_nonzero(side) > 1:                      # One cell tells no spread.
+                level = float(np.mean(line.own[side]))
+                if level <= 0.0:
+                    continue
+                spread.append(float(np.mean(from_middle[side]**2)) / level)
                 if rest > EPS * noise:
-                    y = line.y[own]
-                    spread.append(float(_across(y - y.mean(axis=0), line.axis).sum()) / max(len(y) - 1, 1) * noise / rest)
-        return gap(count, np.sqrt(min(spread, default=noise)) / line.length * WAY, np.arange(2 * WAY) < WAY) if count.any() else np.inf
+                    y = line.y[side]
+                    spread.append(float(_across(y - y.mean(axis=0), line.axis).sum()) / max(len(y) - 1, 1) * noise / rest / level)
+        own = line.own[between]
+        kind = np.maximum(np.rint(np.log2(own)), 0).astype(np.int64)
+        many = np.maximum(np.bincount(kind), 1)
+        return on[between] / line.length, np.sqrt(min(spread, default=noise) * np.bincount(kind, own) / many) / line.length, kind
 
 
 def _across(off, axis):
@@ -724,20 +849,39 @@ def _vote(label, index, squared, own):
     return np.where(share[at, best] * SAME > np.sum(weight * (near == own[:, None]), axis=1), near[at, best], own)
 
 
-def _settled(x, label, device):
+def _settled(x, label, device, near=None):
     """The piece of every cell, given that of the peak it climbs to.
 
     Between pieces that is often the wrong one, and then a cell lies in the middle of the way between two others. So a cell with a neighbor in another piece
     goes to the piece with the largest share of its nearest cells.
     """
     k = min(len(x) - 1, int(np.ceil(np.log2(len(x)))))
-    index, squared = nearest(x, k, device=device)
+    index, squared = nearest(x, k, device=device) if near is None else near.prefix(x, k)
     border = np.flatnonzero(np.any(label[index] != label[:, None], axis=1))
     new = label.copy()
     for sl in blocks(len(border), k * k):
         cells = border[sl]
         new[cells] = _vote(label, index[cells], squared[cells], label[cells])
     return new
+
+
+def _own_noise(projection):
+    """The variance of the noise of every cell as a multiple of the average; None if nothing tells it.
+
+    It is read from the axes that hold little else: all but the first two, each the less the more it holds. A sum of squares over few axes varies by chance as
+    well, and what else they hold says nothing about noise. So it counts only as far as it varies more than by chance, and as far as it is noise.
+    """
+    v, noise, x = projection.values, projection.noise, projection.scores
+    if not noise > 0 or len(v) < 3:
+        return None
+    weight = np.where(v > 0.0, np.minimum(1.0, noise / np.where(v > 0.0, v, noise))**2 / np.maximum(v, noise), 0.0)
+    weight[:2] = 0.0
+    power, energy = weight * v, np.einsum("ij,ij,j->i", x, x, weight)
+    mean, spread = energy.mean(), energy.var()
+    if not spread > 0:
+        return None
+    sure = max(0.0, 1 - 2 * float(power @ power) / spread) * float(weight @ np.minimum(v, noise) / power.sum())
+    return 1 + sure * (energy / mean - 1)
 
 
 def groups(projection, *, device="cpu", near=None) -> Groups:
@@ -759,7 +903,7 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
     if m > 1:
         found = np.column_stack((np.array(found)[:, :2], np.searchsorted(roots, np.array(found)[:, 2:]))).tolist()
         # In these coordinates the variance of the noise is proportional to the reliability.
-        cells = _Cells(x, projection.reliability[projection.reliability > 0], basin, device=device)
+        cells = _Cells(x, projection.reliability[projection.reliability > 0], basin, device=device, own=_own_noise(projection))
         pieces, cp = _Pieces(count, roots, rank), None if near is None or near.packed is None else near.packed.cp
 
         def looks(passes):
@@ -777,7 +921,7 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
         # Up to now many cells beside a way belonged to one of its sides without being joined to it. So every pass that is left is looked at again, each by
         # itself, between pieces that are complete.
         if dips:
-            basin, name = _settled(x, np.array(pieces.name)[basin], device), np.unique(pieces.name)
+            basin, name = _settled(x, np.array(pieces.name)[basin], device, near), np.unique(pieces.name)
             basin[np.array(pieces.peak)[name]] = name           # No piece loses its peak, so none is left without a cell.
             cells, pieces.size = cells.moved(basin), np.bincount(basin, minlength=m).tolist()
         for r in dips:

@@ -1,4 +1,3 @@
-#ifndef WINDOWS
 // Exact order statistics of squared Euclidean distance. Integer tensor
 // products are used only to exclude pairs; every returned value is a
 // direct sum in feature order with round-to-nearest binary64 operations.
@@ -146,40 +145,7 @@ extern "C" __global__ void tile_records(const int *__restrict__ A, const int *__
     }
 }
 
-#endif
-// Sort one batch of pairs by (exact squared distance, reference index).
-// A reversed batch can be combined with the preceding ascending winners.
-__device__ __forceinline__ void sort_pairs(double &x, int &ix, int t, double *val, int *id,
-                                           bool reverse) {
-#pragma unroll
-    for (int w = 2; w <= THREADS; w <<= 1) {
-#pragma unroll
-        for (int d = w / 2; d; d >>= 1) {
-            double y;
-            int iy;
-            if (d < 32) {
-                y = __shfl_xor_sync(0xffffffff, x, d);
-                iy = __shfl_xor_sync(0xffffffff, ix, d);
-            } else {
-                val[t] = x;
-                id[t] = ix;
-                __syncthreads();
-                y = val[t ^ d];
-                iy = id[t ^ d];
-                __syncthreads();
-            }
-            bool low = ((t & w) == 0) ^ ((t & d) != 0) ^ ((w == THREADS) && reverse);
-            bool lt = (x < y) | ((x == y) & (ix < iy));
-            if (low != lt) {
-                x = y;
-                ix = iy;
-            }
-        }
-    }
-}
-
 #define LIM (1 << 30)
-#define INF64 __longlong_as_double(0x7ff0000000000000ll)
 
 // Integer-exponent histogram, 128 bins per octave. Add 128 before finding
 // the exponent; all small distances then have unit bin width in packed
@@ -199,52 +165,6 @@ __device__ __forceinline__ int lower_bound(int rank, int slack) {
     int p = max(0, (int)floor(sqrt((double)lo)) - slack);
     return p * p;
 }
-__device__ __forceinline__ int prefix_sum(int x) {
-    int t = threadIdx.x % 32;
-#pragma unroll
-    for (int s = 1; s < 32; s *= 2) {
-        int v = __shfl_up_sync(0xffffffff, x, s);
-        if (t >= s)
-            x += v;
-    }
-    return x;
-}
-
-// Upper endpoint for a rank of tile minima, or both endpoints for a rank
-// of the entire candidate list. One-based ranks, including multiplicities.
-__device__ __forceinline__ void rank_bins(int *hist, int *warp, int a, int b, int *B) {
-    constexpr int block = NBIN / THREADS;
-    int t = threadIdx.x, l = t % 32, r = t / 32;
-    __syncthreads();
-    int n = 0;
-#pragma unroll
-    for (int v = 0; v < block; v++)
-        n += hist[t * block + v];
-    int p = prefix_sum(n);
-    if (l == 31)
-        warp[r] = p;
-    __syncthreads();
-    if (!r) {
-        int u = (l < THREADS / 32) ? warp[l] : 0;
-        int v = prefix_sum(u);
-        if (l < THREADS / 32)
-            warp[l] = v - u;
-    }
-    __syncthreads();
-    int cum = warp[r] + p - n;
-    if ((a > cum && a <= cum + n) || (b > cum && b <= cum + n)) {
-#pragma unroll
-        for (int v = 0; v < block; v++) {
-            int m = t * block + v, c = hist[m];
-            if (a > cum && a <= cum + c)
-                B[0] = m;
-            if (b > cum && b <= cum + c)
-                B[1] = m;
-            cum += c;
-        }
-    }
-    __syncthreads();
-}
 __device__ __forceinline__ void emit(unsigned mask, int &take, int t, int2 *list, int q,
                                      int j, int cap) {
     int lane = t % 32;
@@ -256,204 +176,6 @@ __device__ __forceinline__ void emit(unsigned mask, int &take, int t, int2 *list
     if ((mask >> lane) & 1u && at < cap)
         list[at] = make_int2(q, j);
 }
-__device__ __forceinline__ void merge_pairs(double &x, int &ix, int t, double *val, int *id) {
-#pragma unroll
-    for (int d = THREADS / 2; d; d >>= 1) {
-        double y;
-        int iy;
-        if (d < 32) {
-            y = __shfl_xor_sync(0xffffffff, x, d);
-            iy = __shfl_xor_sync(0xffffffff, ix, d);
-        } else {
-            val[t] = x;
-            id[t] = ix;
-            __syncthreads();
-            y = val[t ^ d];
-            iy = id[t ^ d];
-            __syncthreads();
-        }
-        bool lt = (x < y) | ((x == y) & (ix < iy));
-        if (((t & d) == 0) != lt) {
-            x = y;
-            ix = iy;
-        }
-    }
-}
-
-#ifdef WINDOWS
-
-// Transpose to feature-major order and place adjacent sites on the
-// longest coordinate next to each other. Keep original site addresses.
-extern "C" __global__ void orient(const double *x, const int *order, double *a, int n, int d) {
-    __shared__ double slab[32][33];
-    int base = blockIdx.x * 32, col = blockIdx.y * 32;
-    int t = threadIdx.x, u = threadIdx.y;
-    for (int b = u; b < 32; b += blockDim.y)
-        if (base + b < n && col + t < d) slab[b][t] = x[order[base + b] * d + col + t];
-    __syncthreads();
-    for (int b = u; b < 32; b += blockDim.y)
-        if (base + t < n && col + b < d) a[(col + b) * n + base + t] = slab[t][b];
-}
-
-// Squared distances in input feature order. Sorted reference *storage*
-// affects neither arithmetic nor the address used for a comparison tie.
-__device__ __forceinline__ double exact_sq(const double *x, const double *q, int j, int n, int d) {
-    double z = 0.;
-#pragma unroll 4
-    for (int c = 0; c < d; ++c) {
-        double a = __dsub_rn(q[c], x[c * n + j]);
-        z = __dadd_rn(z, __dmul_rn(a, a));
-    }
-    return z;
-}
-
-__device__ __forceinline__ double axis_sq(double a, double b) {
-    double z = __dsub_rn(a, b);
-    return __dmul_rn(z, z);
-}
-
-extern "C" __global__ void windows(const double *x, int n, int d, int axis, int s, int2 *span,
-                                   double *upper) {
-    int i = blockIdx.x, t = threadIdx.x;
-    __shared__ int hist[NBIN], warp[32], rank[2];
-    __shared__ double q[128];
-    for (int h = t; h < NBIN; h += THREADS) hist[h] = 0;
-    if (t < d) q[t] = x[t * n + i];
-    __syncthreads();
-    // Neighbors in a coordinate shortlist provide an upper bound,
-    // rounded UP to the next exponent; it need not be close to tight.
-    int begin = max(0, min(n - 2 * s - 1, i - s)), end = min(n, begin + 2 * s + 1);
-    for (int j = begin + t; j < end; j += THREADS)
-        if (j != i) {
-            double z = exact_sq(x, q, j, n, d);
-            atomicAdd(&hist[__double_as_longlong(z) >> 52], 1);
-        }
-    rank_bins(hist, warp, s, s, rank);
-    if (t <= 1) {
-        long long level = rank[0] + 1;
-        double bound = __longlong_as_double(level << 52);
-        if (!t) upper[i] = bound;
-        // A distance contributing to the direct sum can be no smaller
-        // than its rounded contribution from any single coordinate.
-        int l = t ? i + 1 : 0, r = t ? n : i;
-        while (l < r) {
-            int mid = (l + r) / 2;
-            bool inside = axis_sq(x[axis * n + mid], q[axis]) <= bound;
-            if (inside == bool(t))
-                l = mid + 1;
-            else
-                r = mid;
-        }
-        if (!t)
-            span[i].x = l;
-        else
-            span[i].y = r;
-    }
-}
-
-// Scale by a power of two. For an extremely small upper edge use the
-// largest finite power instead. A broader bin only increases sorting work.
-__device__ __forceinline__ int bin_of(double z, double scale) { return min(NBIN - 1, int(z * scale)); }
-
-extern "C" __global__
-__launch_bounds__(THREADS) void order_window(const double *x, const int *order, const double *upper,
-                                             const int2 *span, int n, int d, int k, int s, int offset,
-                                             int *ids, double *dist, double *far, int *flag) {
-    int r = blockIdx.x, t = threadIdx.x, i = offset + r;
-    __shared__ double q[128];
-    __shared__ int hist[NBIN], warp[32], rank[2], omit, take;
-    __shared__ int stage[2 * THREADS], addr[THREADS];
-    __shared__ double page[2 * THREADS], value[THREADS];
-    int2 range = span[i];
-    double bound = upper[i];
-    long long code = min(2046ll, 2046ll - (__double_as_longlong(bound) >> 52) + (31 - __clz(NBIN)));
-    double scale = __longlong_as_double(code << 52);
-    for (int h = t; h < NBIN; h += THREADS) hist[h] = 0;
-    if (!t) omit = 0;
-    if (t < d) q[t] = x[t * n + i];
-    __syncthreads();
-    for (int j = range.x + t; j < range.y; j += THREADS)
-        if (j != i) {
-            double z = exact_sq(x, q, j, n, d);
-            if (z <= bound) atomicAdd(hist + bin_of(z, scale), 1);
-        }
-    rank_bins(hist, warp, k, s, rank);
-    int lo = rank[0], hi = rank[1], miss = 0;
-    for (int u = lo + 1 + t; u < hi; u += THREADS) miss += hist[u];
-    if (miss) atomicAdd(&omit, miss);
-    __syncthreads();
-    int pos = s - omit;
-    double previous = -1.;
-    int prev_id = -1;
-    for (int first = 0; first < pos; first += THREADS) {
-        if (!t) take = 0;
-        __syncthreads();
-        double best = INF64;
-        int hold = 2147483647, done = 0;
-        for (int b = range.x; b < range.y; b += THREADS) {
-            int j = b + t;
-            if (j < range.y && i != j) {
-                double z = exact_sq(x, q, j, n, d);
-                if (z <= bound) {
-                    int bin = bin_of(z, scale);
-                    if (bin <= lo || bin == hi) {
-                        int id = order[j];
-                        if (z > previous || (z == previous && id > prev_id)) {
-                            int slot = atomicAdd(&take, 1) % (2 * THREADS);
-                            stage[slot] = id;
-                            page[slot] = z;
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-            int pending = take - done;
-            while (pending >= THREADS || (b + THREADS >= range.y && pending > 0)) {
-                int at = (done + t) % (2 * THREADS);
-                double z = t < pending ? page[at] : INF64;
-                int id = t < pending ? stage[at] : 2147483647;
-                sort_pairs(z, id, t, value, addr, done != 0);
-                if (!done) {
-                    best = z;
-                    hold = id;
-                } else {
-                    if (z < best || (z == best && id < hold)) {
-                        best = z;
-                        hold = id;
-                    }
-                    merge_pairs(best, hold, t, value, addr);
-                }
-                done += THREADS;
-                pending -= THREADS;
-            }
-            __syncthreads();
-        }
-        if (first + t < k) {
-            if (hold == 2147483647) {
-                atomicExch(flag, 1);
-                hold = 0;
-            }
-            ids[r * k + first + t] = hold;
-            dist[r * k + first + t] = best;
-        }
-        if (first + t == pos - 1) {
-            if (hold == 2147483647) atomicExch(flag, 1);
-            far[order[i]] = best;
-        }
-        if (first + THREADS >= pos) return;
-        __syncthreads();
-        if (t == THREADS - 1) {
-            value[0] = best;
-            addr[0] = hold;
-        }
-        __syncthreads();
-        previous = value[0];
-        prev_id = addr[0];
-        __syncthreads();
-    }
-}
-
-#else
 // A rank among any subset is an upper bound on that rank among all items.
 // Reserve a position for self, even if many equal records have displaced it.
 // E bounds each length error; 2E covers both the bound and a putative match.
@@ -646,11 +368,11 @@ extern "C" __global__ __launch_bounds__(THREADS) void select_pairs(const double 
 // follow the old parent: the larger endpoint decreases on every retry.
 extern "C" __global__ void join(const int *near, const unsigned char *eligible,
                                int *parent, int n, int k, int offset, int groups,
-                               int length) {
+                               int length, const int *order) {
     int edge = blockIdx.x * blockDim.x + threadIdx.x;
     if (edge >= length) return;
     int row = offset + edge / k;
-    int a = (row % TILE) * groups + row / TILE;
+    int a = order ? order[row] : (row % TILE) * groups + row / TILE;
     if (a >= n || !eligible[a]) return;
     int b = near[edge];
     while (a != b) {
@@ -661,5 +383,3 @@ extern "C" __global__ void join(const int *near, const unsigned char *eligible,
         b = other;
     }
 }
-
-#endif

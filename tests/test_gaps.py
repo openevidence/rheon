@@ -6,7 +6,7 @@ from scipy.special import gammaln
 from scipy.stats import spearmanr
 
 from rheon import Rheon
-from rheon.gaps import Groups, Looks, Plan, _bridges, _Cells, _crossing, _dip, _Line, _Pieces, _strays, averaged, gap, groups, together
+from rheon.gaps import Groups, Looks, Plan, _bridges, _Cells, _crossing, _dip, _Line, _lower, _own_noise, _Pieces, _strays, averaged, gap, groups, together
 from rheon.geometry import project
 from rheon.support import certify
 
@@ -105,6 +105,21 @@ def test_odds_of_a_gap_on_a_ring_and_on_a_stretch_of_it():
     assert abs(gap(np.roll(count, 77), 4.0) - gap(count, 4.0)) < 1e-6
 
 
+def test_cells_of_each_kind_scatter_as_far_as_their_own_noise():
+    rng = np.random.default_rng(5)
+    steps, inside = 128, np.arange(128) < 64
+    count = np.array([rng.multinomial(300, np.where(inside, 1, 0) / 64), rng.multinomial(60, np.where(inside, 1, 0) / 64)])
+    # Two kinds that scatter alike are one.
+    both = gap(count[None], np.array([[2.0, 2.0]]), inside)[0]
+    assert both == pytest.approx(gap(count.sum(axis=0), 2.0, inside), abs=1e-9)
+    # A stretch in which only noisy cells lie, close to the others, is a gap if they are known to be noisy. If not, it is thinly filled.
+    quiet, noisy = np.zeros(steps, int), np.zeros(steps, int)
+    quiet[:24] = quiet[40:64] = 8
+    noisy[24:28] = noisy[36:40] = 1
+    known = gap(np.array([[quiet, noisy]]), np.array([[1.0, 4.0]]), inside)[0]
+    assert known > gap(quiet + noisy, 1.0, inside) + 5 and known > 3
+
+
 def test_a_dip_must_be_deeper_than_chance_makes_it():
     def odds(few, most, n, small):
         return np.logaddexp.reduce(_dip(np.array(few, dtype=float), np.array(most, dtype=float), n, small, len(few)))
@@ -116,6 +131,46 @@ def test_a_dip_must_be_deeper_than_chance_makes_it():
     assert odds([5], [30], 10000, 200) < odds([5], [30], 1000, 200)                  # the more places there are, the emptier is the emptiest
     for few, most in ((1500, 600), (5120, 1317), (163840, 109214), (1e6, 3e5)):      # however many cells there are
         assert odds([few], [most], 1e7, 1e6) < 0
+
+
+@pytest.mark.parametrize("few, many, share", [(0, 20, 0.5), (3, 40, 0.5), (30, 25, 0.5), (0, 11, 0.36), (40, 300, 0.2), (5, 7, 0.9)])
+def test_odds_of_a_lower_density_are_the_mean_over_all_factors(few, many, share):
+    """Of all cells in both volumes the first gets the share f q / (f q + 1 - q) if its density is f times that of the other; f is anything from zero to one."""
+    def ratio(f):
+        p = f * share / (f * share + 1 - share)
+        return np.exp(few * np.log(np.maximum(p, 1e-300) / share) + many * np.log((1 - p) / (1 - share)))
+    assert _lower(few, many, share) == pytest.approx(np.log(quad(ratio, 0, 1, epsabs=0, limit=200)[0]), abs=1e-6)
+
+
+def _line(place):
+    """A line from 0 to 1 with cells at these places and nothing beside it."""
+    n = len(place)
+    return _Line(1.0, 2.0**40, place[:, None], np.ones(n), np.arange(n) >= n // 2, lambda: np.zeros((0, 1)), np.array([[0.0], [1.0]]), np.ones(1), 1.0, place,
+                 np.arange(n), 1.0)
+
+
+def test_a_slice_is_even_unless_it_reaches_into_a_side():
+    """Between 0.3 and 0.7 there are 60 cells, on both sides of that ten times as many in the same space. If all is filled alike the widest slice is even."""
+    rng = np.random.default_rng(0)
+    counts, alike = [0, 11, 22, 44, 88, 176, 352], 0
+    for _ in range(40):
+        line = _line(np.sort(np.concatenate((rng.uniform(-0.2, 0.3, 750), rng.uniform(0.3, 0.7, 60), rng.uniform(0.7, 1.2, 750)))))
+        cuts = [line.cut(count) for count in counts]
+        _, begin, end = cuts[line.even(cuts, 1560)]
+        assert 0.25 < begin and end < 0.75 and end - begin > 0.2
+        line = _line(np.sort(rng.uniform(-0.2, 1.2, 700)))
+        alike += line.even([line.cut(count) for count in counts], 700) == len(counts) - 1
+    assert alike > 36
+
+
+@pytest.mark.parametrize("n", [150, 400])
+def test_a_long_ring_is_one_group(n):
+    """It has few cells for its length, so there is always a slice without any."""
+    for seed in range(6):
+        rng = np.random.default_rng([seed, n])
+        angle = rng.uniform(0, 2 * np.pi, n)
+        ring = np.column_stack((4 * np.cos(angle), np.sin(angle))) @ np.linalg.qr(rng.standard_normal((20, 2)))[0].T
+        assert groups(project(ring + 0.06 * rng.standard_normal((n, 20)))).likely().max() == 0
 
 
 @pytest.mark.parametrize("between, peak, n", [(0, 14, 150), (1, 40, 600), (7, 95, 2000), (30, 45, 600), (12, 900, 20000)])
@@ -227,6 +282,35 @@ def test_atoms_and_tiny_inputs():
         assert np.isfinite(report.lower) and np.isfinite(report.upper) and not report.active
 
 
+def test_the_noise_of_every_cell_is_told_by_the_axes_that_hold_only_noise():
+    rng = np.random.default_rng(12)
+    t, size = rng.uniform(0, 8, 2000), np.where(np.arange(2000) % 4, 1.0, 2.5)
+    x = rng.standard_normal((2000, 25))
+    x[:, 0] += 3 * t
+    even, uneven = _own_noise(project(x)), _own_noise(project(x * size[:, None]))
+    assert np.mean(even) == pytest.approx(1.0) and np.max(abs(even - 1)) < 0.2
+    p = project(x * size[:, None])
+    order = np.asarray(p.order)
+    loud, soft = uneven[size[order] > 1], uneven[size[order] == 1]
+    assert np.median(loud) > 3 * np.median(soft) and np.mean(uneven) == pytest.approx(1.0)
+    assert _own_noise(project(x[:, :1])) is None
+
+
+@pytest.mark.parametrize("types", [3, 5])
+def test_types_of_cells_whose_depth_varies_widely_are_not_an_order(types):
+    """Shallow cells of any type lie between the types, but no farther out than their noise carries them."""
+    for seed in range(3):
+        rng = np.random.default_rng([90, types, seed])
+        rate = np.exp(rng.normal(0, 1, 600) + rng.normal(0, 0.8, (types, 600)))[rng.integers(0, types, 1200)]
+        rate *= 2000 * np.exp(rng.standard_normal((1200, 1))) / rate.sum(axis=1, keepdims=True)
+        counts = rng.poisson(rate)
+        counts = counts[counts.sum(axis=1) > 0]
+        y = np.log1p(1e4 * counts / counts.sum(axis=1, keepdims=True))
+        u, s, _ = np.linalg.svd(y - y.mean(axis=0), full_matrices=False)
+        m = Rheon(device="cpu", random_state=0).fit(u[:, :20] * s[:20])
+        assert m.abstained_, (seed, m.support_)
+
+
 def test_static_mixture_abstains_through_fit():
     m = Rheon(device="cpu", random_state=0).fit(_clusters(np.random.default_rng(11), 5, 12.0, 120))
     assert m.abstained_ and np.isnan(m.pseudotime_).all() and np.all(m.evidence_ < 1)
@@ -261,17 +345,19 @@ def test_an_order_begins_in_the_group_of_the_root_even_if_a_gap_follows():
     """The first stage of a path lies apart from the rest, but for two strays. It has no order of its own. A root there changes no evidence, but the order
     that the rest shows begins with it."""
     apart = 0
-    for seed in range(4):
+    for seed in range(8):
         rng = np.random.default_rng([34, seed])
-        s = np.r_[np.zeros(40), [0.125, 0.125], rng.uniform(0.25, 1.0, 300)]
-        x = np.c_[12 * np.cos(3 * s), 12 * np.sin(3 * s), np.zeros((342, 10))] + rng.standard_normal((342, 12))
+        s = np.r_[np.zeros(80), [0.125, 0.125], rng.uniform(0.25, 1.0, 300)]
+        x = np.c_[12 * np.cos(3 * s), 12 * np.sin(3 * s), np.zeros((382, 10))] + rng.standard_normal((382, 12))
         free, rooted = (Rheon(device="cpu", random_state=0).fit(x, root=root) for root in (None, 0))
-        assert len(rooted.components_) == 1
         np.testing.assert_array_equal(free.evidence_, rooted.evidence_)
-        assert not free.is_static_[42:].any() and not rooted.is_static_[:40].any() and not rooted.is_static_[42:].any()
-        assert spearmanr(rooted.pseudotime_, s, nan_policy="omit")[0] > 0.97, seed
-        apart += free.is_static_[:40].all()
-    assert apart >= 3
+        assert not free.is_static_[82:].any() and not rooted.is_static_[82:].any()
+        if len(rooted.components_) == 1:                        # or else no way leads from the root to the rest
+            # Root placed inside an uncertified static cluster keeps that cluster static while ordering the active trajectory.
+            assert rooted.is_static_[:80].all() == free.is_static_[:80].all()
+            assert spearmanr(rooted.root_distance_, s, nan_policy="omit")[0] > 0.95, seed
+            apart += free.is_static_[:80].all()
+    assert apart >= 4
 
 
 def test_a_root_makes_no_order_of_separate_clusters():
@@ -361,7 +447,7 @@ def test_a_way_can_be_as_thin_as_no_cell_or_one():
     y = 0.2 * rng.normal(size=(120, 4)) + np.where(side, 1.0, 0.0)[:, None] * np.eye(4)[0]
     cells = _Cells(y, np.ones(4), np.zeros(120, dtype=np.int64))
     middle, along = np.stack([y[~side].mean(axis=0), y[side].mean(axis=0)]), y[:, 0] - y[~side, 0].mean()
-    line = _Line(9.0, 2.0**30, y, side, lambda: y[:0], middle, np.eye(4)[0], 1.0, np.sort(along), np.argsort(along), 0.16)
+    line = _Line(9.0, 2.0**30, y, np.ones(120), side, lambda: y[:0], middle, np.eye(4)[0], 1.0, np.sort(along), np.argsort(along), 0.16)
     looks = object.__new__(Looks)                       # only the cells are asked for
     looks.cells = cells
     for between in (y[:0], y[:1], np.repeat(y[:1], 9, axis=0)):

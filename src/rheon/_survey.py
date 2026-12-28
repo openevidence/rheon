@@ -46,11 +46,12 @@ def _survey(cp, x, k, query=None, table=None, residual=None, tolerance=None):
         bounds = tuple(map(np.float64, (table.error, rounding / (1 - rounding),
                                         tolerance, table.error * EPS * (d + 2))))
 
-    def collect(raw, new, index, cost, start, groups, active):
+    def collect(raw, new, index, cost, start, groups, active, order=None):
         kernel, update = _kernels()
         kernel((len(index),), (128,), (
             raw, index, cost, out, extra[0], extra[1],
             *map(np.int32, (m, d, k, width, start, groups, train)),
+            np.uint64(0) if order is None else order,
         ))
         if not train:
             tiles = active.shape[1]

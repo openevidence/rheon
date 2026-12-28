@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import operator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -12,8 +11,12 @@ from scipy.sparse import csgraph
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
-from .device import cores, cuda_array
+from .device import cores, cuda_array, share
 from .geometry import BLOCK_BYTES, EPS, blocks, squared_norm
+
+
+CACHE_BYTES = 1 << 20       # of temporary arrays that one core works on
+LEAF = 32                   # cells in a leaf of a search tree
 
 
 def tract_size(n: int) -> int:
@@ -35,15 +38,34 @@ def lifetime(n: int) -> float:
         raise ValueError("At least three observations are required")
     return float(k / np.log(k))
 
-def _dense_search(x, query, count, leave_out):
-    """Matrix products on all cores find the neighbors; their distances are then taken directly, since a product loses those of near matches."""
-    from sklearn.neighbors import NearestNeighbors
+def _candidates(x, query, count):
+    """The nearest cells by matrix products, in any order."""
+    if len(x) * len(query) > 1 << 24:
+        from sklearn.neighbors import NearestNeighbors
 
+        return NearestNeighbors(n_neighbors=count, algorithm="brute", metric="sqeuclidean").fit(x).kneighbors(query, return_distance=False)
+    # A table of all distances is small. But for the lengths of the queries these are halves of the squares.
+    half = squared_norm(x) / 2
+
+    def part(sl):
+        far = query[sl] @ x.T
+        np.subtract(half, far, out=far)
+        return np.argpartition(far, count - 1, axis=1)[:, :count] if count < len(x) else np.broadcast_to(np.arange(count), far.shape)
+    return np.concatenate(share(part, _pieces(len(query), len(x))))
+
+
+def _pieces(n, width):
+    """Rows of a table in pieces that fit into the cache of a core."""
+    step = max(1, CACHE_BYTES // (8 * width))
+    return [slice(a, min(n, a + step)) for a in range(0, n, step)]
+
+
+def _dense_search(x, query, count, leave_out):
+    """Matrix products find the neighbors; their distances are then taken directly, since a product loses those of near matches."""
     n = len(query)
     if not x.shape[1]:
         x, query = np.zeros((len(x), 1)), np.zeros((n, 1))
-    search = NearestNeighbors(n_neighbors=count + int(leave_out), algorithm="brute", metric="sqeuclidean").fit(x)
-    idx = search.kneighbors(query, return_distance=False).astype(np.int32)
+    idx = _candidates(x, query, count + int(leave_out)).astype(np.int32)
     if leave_out:
         # Among more exact copies than neighbors the row itself may be missing.
         own = idx == np.arange(n)[:, None]
@@ -51,7 +73,6 @@ def _dense_search(x, query, count, leave_out):
         idx = idx[~own].reshape(n, count)
     idx.sort(axis=1)
     d2 = np.empty(idx.shape)
-    threads = cores()
 
     def measure(sl):
         near = x[idx[sl]]
@@ -59,16 +80,16 @@ def _dense_search(x, query, count, leave_out):
         d = np.einsum("ijk,ijk->ij", near, near)
         rank = np.argsort(d, axis=1, kind="stable")
         idx[sl], d2[sl] = np.take_along_axis(idx[sl], rank, axis=1), np.take_along_axis(d, rank, axis=1)
-    with ThreadPoolExecutor(threads) as pool:
-        list(pool.map(measure, blocks(n, threads * count * x.shape[1])))
+    share(measure, _pieces(n, count * x.shape[1]))
     return idx, d2
 
 
-def _tree_search(x, query, count, leave_out):
-    tree = x if isinstance(x, cKDTree) else cKDTree(x)
+def _tree_search(tree, query, count, leave_out):
     distance, index = tree.query(query, k=count + int(leave_out), workers=cores())
     distance = distance.reshape(len(query), -1)
     index = index.reshape(len(query), -1)
+    same = np.flatnonzero((distance[:, 1:] == distance[:, :-1]).any(axis=1))
+    index[same] = np.take_along_axis(index[same], np.lexsort((index[same], distance[same])), axis=1)
     if leave_out:
         keep = index != np.arange(len(query))[:, None]
         keep[:, -1] &= keep.sum(axis=1) <= count
@@ -570,19 +591,24 @@ def _in_few_dimensions(x):
     return 0 < x.shape[1] and 2 ** min(x.shape[1], len(x).bit_length()) < len(x)
 
 
-def _within_reach(x, rank):
-    """The share of all cells that a tree could not exclude from the neighbors of a cell up to this rank.
+def _tree_for(x, rank):
+    """A tree of all cells if it finds this many neighbors of each sooner than a comparison of all pairs does, else None.
 
-    Every level of the tree cuts the cells along one more axis, down to pieces of 16. So it can exclude no cell within that distance along the first axes.
+    It has to look into all leaves that hold a place as near as the last neighbor. A few cells tell how many these are. A cell in a leaf takes it four times as
+    long as a matrix product takes for one with twelve more axes, but it keeps the neighbors in order much sooner. Both find the same.
     """
-    n = len(x)
-    rows = x[np.linspace(0, n - 1, min(n, 64)).astype(np.int64)]
-    far = _dense_search(x, rows, rank + 1, False)[1][:, -1]
-    axes = np.argsort(-x.var(axis=0), kind="stable")[:max(1, n.bit_length() - 4)]
-    rows, found = rows[:, axes], 0
-    for sl in blocks(n, len(rows)):
-        found += np.count_nonzero(cdist(rows, x[sl][:, axes], "sqeuclidean") <= far[:, None])
-    return found / (n * len(rows))
+    n, d = x.shape
+    if not d:
+        return None
+    tree, begin = cKDTree(x, leafsize=LEAF), np.arange(0, n, LEAF)
+    some = x[np.linspace(0, n - 1, min(n, 32)).astype(np.int64)]
+    far = np.partition(squared_norm(x) + squared_norm(some)[:, None] - 2 * some @ x.T, min(rank, n - 1), axis=1)[:, min(rank, n - 1), None]
+    low, high = (extreme.reduceat(x[tree.indices], begin) for extreme in (np.minimum, np.maximum))
+    leaves = 0
+    for sl in blocks(len(begin), len(some) * d):
+        off = np.maximum(low[sl] - some[:, None], some[:, None] - high[sl]).clip(0)
+        leaves += np.count_nonzero(np.einsum("ijk,ijk->ij", off, off) <= far)
+    return tree if 4 * (d + 12) * leaves * LEAF / len(some) < n * d + 600 * rank * np.log2(rank + 1) else None
 
 
 def nearest(x, k, query=None, *, device="cpu", indices_only=False, radius_at=None):
@@ -623,17 +649,16 @@ def nearest(x, k, query=None, *, device="cpu", indices_only=False, radius_at=Non
             return i[:, :k].copy(), d[:, :k].copy(), d[:, rank - 1].copy()
         n = len(x)
         idx, d2, far = np.empty((n, k), np.int32), np.empty((n, k)), np.empty(n)
-        tree = cKDTree(x) if (_in_few_dimensions(x) or (0 < x.shape[1] <= 12 and 16 * _within_reach(x, rank) < 1)) else None
+        tree = _tree_for(x, rank)
         for sl in blocks(n, 2 * rank):
-            i, d = nearest(x, rank + 1, x[sl], device=search_device) if tree is None else _tree_search(tree, x[sl], rank + 1, False)
+            i, d = _dense_search(x, x[sl], rank + 1, False) if tree is None else _tree_search(tree, x[sl], rank + 1, False)
             own = i == np.arange(sl.start, sl.start + len(i))[:, None]
             own[~own.any(axis=1), 0] = True
             i, d = i[~own].reshape(-1, rank), d[~own].reshape(-1, rank)
             idx[sl], d2[sl], far[sl] = i[:, :k], d[:, :k], d[:, -1]
         return idx, d2, far
-    if _in_few_dimensions(x):
-        return _tree_search(x, query, k, leave_out)
-    return _dense_search(x, query, k, leave_out)
+    tree = _tree_for(x, k) if leave_out else cKDTree(x) if _in_few_dimensions(x) else None
+    return _dense_search(x, query, k, leave_out) if tree is None else _tree_search(tree, query, k, leave_out)
 
 
 def _kernel(d2, a, b):
@@ -667,14 +692,14 @@ class Neighborhood:
     def _mean(self, field):
         """Integrate over the neighbors including every tied one."""
         n, k = self.index.shape
-        field, threads = np.asarray(field), cores()
-        out = np.empty(field.shape, dtype=float)
+        field, pieces = np.asarray(field, dtype=float), _pieces(n, 2 * k)
+        out, one, ends = np.empty(field.shape), np.ones(k * pieces[0].stop), np.arange(0, k * pieces[0].stop + 1, k)
 
         def part(sl):
-            np.mean(np.take(field, self.index[sl], axis=0), axis=1, out=out[sl])
+            own = self.index[sl]
+            out[sl] = sparse.csr_matrix((one[:own.size], own.ravel(), ends[:len(own) + 1]), shape=(len(own), n)) @ field / k
 
-        with ThreadPoolExecutor(threads) as pool:
-            list(pool.map(part, blocks(n, threads * k * (field.size // n))))
+        share(part, pieces)
         if len(self.tied):
             out[self.tied] = self.tie_mass @ field
         return out
@@ -852,15 +877,13 @@ def _closest_pair(x, a, b, *, device="cpu"):
         # Only a row that is as near to the other side as any, but for rounding, can belong to the closest pair.
         least = nearest(there, 1, x[a_f], device=device)[1][:, 0]
         a_f = a_f[least <= least.min() * (1.0 + float(np.sqrt(EPS)))]
-    workers = cores()
 
     def closest(sl):
         d = cdist(x[a_f[sl]], there, "sqeuclidean")
         r, c = np.unravel_index(np.argmin(d), d.shape)
         return float(d[r, c]), int(a_f[sl][r]), int(b_f[c])
 
-    with ThreadPoolExecutor(workers) as pool:
-        return min(best, *pool.map(closest, blocks(len(a_f), workers * len(b_f))))
+    return min(best, *share(closest, _pieces(len(a_f), len(b_f))))
 
 
 def _pairs_within(x, a, b, cap, hint):

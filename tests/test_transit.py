@@ -126,7 +126,7 @@ def test_recovery(cp, place, monkeypatch):
     w = _affinities(n)
     if place == 'diagonal':
         w.setdiag(.5)
-        w.sort_indices()
+        w.sum_duplicates()          # sorts, and marks the format as canonical, which not every version of SciPy does here by itself
     a = graph._transfer(w.copy(), 1, 3.)
     initial = graph.StagedTransfer(w, 1, 3.)
 

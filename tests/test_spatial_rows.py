@@ -119,7 +119,7 @@ def test_planning_uses_logical_lengths(cp, monkeypatch):
     z[::2] = z[1]
     plan = []
 
-    def record(h, stationary, count, width, cap, accelerate):
+    def record(h, stationary, count, width, cap, accelerate, residual):
         plan.append(cap)
         return True
 

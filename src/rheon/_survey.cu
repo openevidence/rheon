@@ -4,9 +4,9 @@
 extern "C" __global__ void moments(
     const double *x, const int *near, const double *cost,
     double *out, double *shift, double *edge,
-    int m, int d, int k, int width, int start, int groups, int train
+    int m, int d, int k, int width, int start, int groups, int train, const int *order
 ) {
-    int at = start + blockIdx.x, i = (at % 64) * groups + at / 64;
+    int at = start + blockIdx.x, i = order ? order[at] : (at % 64) * groups + at / 64;
     if (i >= m) return;
     int c = threadIdx.x;
     near += blockIdx.x * width;

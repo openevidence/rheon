@@ -20,8 +20,8 @@ def cp():
 
 
 def test_probe_stream():
-    rng = np.random.default_rng(0)
-    panels = [walk.probes(849, w, generator=rng) for w in (3, 16, 1, 20, 4)]
+    at = np.cumsum([0, 3, 16, 1, 20, 4])
+    panels = [walk.probes(849, b - a, a) for a, b in zip(at[:-1], at[1:])]
     assert np.array_equal(np.column_stack(panels), walk.probes(849, 44))
 
 

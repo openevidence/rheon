@@ -1,14 +1,19 @@
 """Products of a sparse matrix with a block of vectors, on all cores or on the device."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from functools import lru_cache
 from importlib.resources import files
 import os
+import threading
 import warnings
 
 import numpy as np
 from scipy import sparse
+
+
+CACHE_BYTES = 1 << 20       # of temporary arrays that one core works on
 
 
 def cores() -> int:
@@ -17,6 +22,87 @@ def cores() -> int:
 
     wanted = os.environ.get("OMP_NUM_THREADS", "").split(",")[0]
     return max(1, int(wanted)) if wanted.isdigit() else cpu_count()
+
+
+@lru_cache(None)
+def _libraries():
+    from threadpoolctl import ThreadpoolController
+
+    return ThreadpoolController()
+
+
+@contextmanager
+def one_thread_per_product():
+    """BLAS works on the calling thread alone, and the blocks of our own loops share the cores. The threads of BLAS wait for their next call by running idle and
+    hold up all others: with them small data takes two to three times as long, and large data no less."""
+    with _libraries().limit(limits=1, user_api="blas"):
+        yield
+
+
+@lru_cache(None)
+def _crew(workers):
+    return ThreadPoolExecutor(workers, thread_name_prefix=__name__)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_crew.cache_clear)       # A forked process has none of these threads.
+
+
+def share(work, parts, most=None):
+    """`[work(p) for p in parts]`, the parts shared among the cores, or among so many at `most`. This thread takes one after another as well, all of them if the
+    others are busy. So it never waits for work that has not begun, and a part can share its own work again."""
+    parts = list(parts)
+    helpers = min(cores(), len(parts), len(parts) if most is None else most) - 1
+    if helpers < 1:
+        return [work(p) for p in parts]
+    done, left, lock, policy = [None] * len(parts), iter(range(len(parts))), threading.Lock(), np.geterr()
+
+    def go():
+        with np.errstate(**policy):
+            while True:
+                with lock:
+                    i = next(left, None)
+                if i is None:
+                    return
+                done[i] = work(parts[i])
+    others = [_crew(cores() - 1).submit(go) for _ in range(helpers)]
+    try:
+        go()
+    finally:
+        others = [f for f in others if not f.cancel()]
+        wait(others)
+    for f in others:
+        f.result()
+    return done
+
+
+def pieces(n, width, size=CACHE_BYTES):
+    """Rows of a table in pieces that fit into the cache of a core."""
+    step = max(1, size // (8 * width))
+    return [slice(a, min(n, a + step)) for a in range(0, n, step)]
+
+
+def _tall(a, b):
+    """The rows of two tables that are read once, in pieces that take longer than handing them to another core."""
+    return pieces(len(a), a.shape[1] + b.shape[-1], 4 * CACHE_BYTES)
+
+
+def inner(a, b):
+    """`a.T @ b` for tables of many rows. How they are added up does not depend on the number of cores."""
+    parts = share(lambda sl: a[sl].T @ b[sl], _tall(a, b))
+    return sum(parts[1:], start=parts[0])
+
+
+def turned(a, c):
+    """`a @ c` for a table of many rows."""
+    return np.concatenate(share(lambda sl: a[sl] @ c, _tall(a, c)))
+
+
+def less(x, a, c):
+    """Take `a @ c` away from x, a table of many rows."""
+    def part(sl):
+        x[sl] -= a[sl] @ c
+    share(part, _tall(a, x))
 
 
 def cuda_array(device):
@@ -357,11 +443,11 @@ class action:
         if isinstance(matrix, DeviceCSR):
             if device == "cuda":
                 self.csr = self.matrix = matrix
-                self.shape, self.parts, self.pool, self.torch = matrix.shape, None, None, None
+                self.shape, self.parts, self.torch = matrix.shape, None, None
                 return
             matrix = matrix.host()
         self.matrix = matrix = matrix.tocsr()
-        self.shape, self.parts, self.pool, self.torch, self.csr = matrix.shape, None, None, None, None
+        self.shape, self.parts, self.torch, self.csr = matrix.shape, None, None, None
         stored = matrix.data.nbytes + matrix.indices.nbytes
         threads = cores()
         if device == "cuda" and device_product(stored):
@@ -375,7 +461,6 @@ class action:
             cut = np.searchsorted(matrix.indptr, np.linspace(0, matrix.nnz, threads + 1))
             cut[0], cut[-1] = 0, matrix.shape[0]
             self.parts = [_rows(matrix, a, b) for a, b in zip(cut[:-1], cut[1:]) if b > a]
-            self.pool = ThreadPoolExecutor(len(self.parts))
 
     def __matmul__(self, x):
         if isinstance(self.csr, DeviceCSR):
@@ -388,10 +473,10 @@ class action:
                 v = torch.as_tensor(arr[:, None] if is_1d else arr, dtype=torch.float64, device="cuda")
                 y = torch.sparse.mm(self.csr, v).cpu().numpy()
                 return y[:, 0] if is_1d else y
-        if self.pool is None:
+        if self.parts is None:
             return self.matrix @ x
         x = np.ascontiguousarray(x)
-        return np.concatenate(list(self.pool.map(lambda part: part @ x, self.parts)))
+        return np.concatenate(share(lambda part: part @ x, self.parts))
 
 
 def _rows(matrix, a, b):

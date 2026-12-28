@@ -3,7 +3,7 @@ import pytest
 from scipy import sparse
 
 from rheon.graph import normalized
-from rheon.spectral import leading
+from rheon.spectral import RESIDUAL, leading
 
 
 def cycle(n):
@@ -35,7 +35,7 @@ def test_complete_boundary(joined, deflate):
         assert m in (np.sum(e >= e[count - 1] - precision), n)
         np.testing.assert_allclose(values, e[:m], rtol=0., atol=precision)
         residual = matrix @ vectors - vectors * values
-        assert np.max(np.linalg.norm(residual, axis=0)) < precision
+        assert np.max(np.linalg.norm(residual, axis=0)) < RESIDUAL
         np.testing.assert_allclose(vectors.T @ vectors, np.eye(m),
                                    rtol=0., atol=precision)
 
@@ -54,7 +54,7 @@ def test_torus_doublets():
         m = np.sum(expected >= expected[count - 1] - precision)
         np.testing.assert_allclose(values[:m], expected[:m], atol=precision, rtol=0)
         r = h @ vectors - vectors * values - np.outer(v, v @ vectors)
-        assert np.max(np.linalg.norm(r, axis=0)) <= precision
+        assert np.max(np.linalg.norm(r, axis=0)) <= RESIDUAL
 
 
 @pytest.mark.parametrize("bridge", [1.e-3, 1.e-6, 1.e-9, 1.e-12, 0.])
@@ -117,5 +117,26 @@ def test_close_but_distinct_multiplets_are_not_cut(repeat):
     values, vectors = spectrum(h, connected=True)(count)
     assert len(values) == repeat
     np.testing.assert_allclose(values, d[:repeat], rtol=0, atol=unit)
-    assert np.max(np.linalg.norm(h @ vectors - values * vectors, axis=0)) <= unit
+    assert np.max(np.linalg.norm(h @ vectors - values * vectors, axis=0)) <= RESIDUAL
     np.testing.assert_allclose(vectors.T @ vectors, np.eye(repeat), rtol=0, atol=unit)
+
+
+@pytest.mark.parametrize("count", [20, 40, 100])
+def test_many_cells_on_few_places(count):
+    """They have no more modes than there are places, and zero is an eigenvalue as often as there are cells left. A walk forgets such a mode in its first step.
+    So it does not matter how many of these are found; but all others must be exact, and at right angles."""
+    from rheon.spectral import _Krylov
+
+    places, copies = 50, 30
+    i = np.arange(places)
+    near = np.maximum(0.0, 1 - abs(i[:, None] - i) / 4)
+    h, d = normalized(sparse.kron(sparse.csr_matrix(near), np.ones((copies, copies)), format="csr"))
+    stationary = np.sqrt(d / d.sum())
+    root = np.sqrt(near.sum(axis=1))
+    exact = np.linalg.eigvalsh(near / np.outer(root, root) - np.outer(root, root) / near.sum())[::-1]
+    values, vectors = _Krylov(h, stationary, "cpu").leading(count)
+    assert len(values) >= count
+    exact = np.r_[exact[exact > 1e-9], np.zeros(count)][:count]
+    np.testing.assert_allclose(np.maximum(values[:count], 0.0), exact, rtol=0, atol=1e-13)
+    np.testing.assert_allclose(vectors.T @ vectors, np.eye(len(values)), rtol=0, atol=1e-13)
+    assert np.max(np.linalg.norm(h @ vectors - values * vectors, axis=0)) <= RESIDUAL

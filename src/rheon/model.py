@@ -14,9 +14,9 @@ from scipy.sparse.csgraph import connected_components
 
 from .arrival import Arrival, Axes, midrank, unit_interval
 from .counts_null import _is_poisson_compositional_null, resolve_counts_matrix
-from .device import action, cuda_array
+from .device import action, cuda_array, one_thread_per_product, share
 from .drivers import rank_driver_genes, score_switch_genes
-from .fate import absorb, endpoint_sets, mobility
+from .fate import absorb, endpoint_sets, fronts, mobility
 from ._transit import hold_scores
 from .field import Velocity
 from .gaps import Groups, groups
@@ -347,10 +347,16 @@ def _extract_branchpoints(
     return np.asarray(chosen, dtype=np.int64)
 
 
+def _all_of(jobs, device):
+    """The results of these jobs: on the host all at the same time, on a device one after another."""
+    return share(lambda job: job(), jobs, None if device == "cpu" else 1)
+
+
 @dataclass
 class _Part:
     """A connected component in its own coordinates: its cells, their distinct places, and the groups of these. If cells share places, `index` holds the
-    place of every cell and `representatives` one cell at every place. `near` holds the contacts of the places in their metric, as long as they are needed."""
+    place of every cell and `representatives` one cell at every place. `near` holds the contacts of the places in their metric, as long as they are needed.
+    `loops` holds the number of loops, the phase of every place on one and how much it belongs to it, and the phases on each of them."""
 
     cells: Projection
     places: Projection
@@ -358,10 +364,15 @@ class _Part:
     representatives: np.ndarray | None = None
     tree: Groups | None = None
     near: Contacts | None = None
+    loops: tuple[int, np.ndarray, np.ndarray, list[np.ndarray]] | None = None
 
     def meet(self, device):
         if len(self.places.order) > 3 and self.places.scores.shape[1]:
             self.near = Contacts.shared(self.places.metric(), device=device)
+
+    def close(self, device):
+        rings = []
+        self.loops = *detect_cycles(self.places, tree=self.tree, device=device, return_weight=True, rings=rings), rings
 
     @property
     def visits(self):
@@ -410,13 +421,13 @@ class Rheon:
         root_set = set(root_local) if root_local is not None else set()
         pop_c, p, site_index_map, representatives = part.cells, part.places, part.index, part.representatives
         if loops is None:
-            rings = []
-            n_cyc, cyc_phase, loop_weight = detect_cycles(p, tree=part.tree, device=device, return_weight=True, rings=rings)
+            if part.loops is None:
+                part.close(device)
+            n_cyc, cyc_phase, loop_weight, rings = part.loops
             # A closed loop has no first cell, so the certificate for an order can miss it. It counts by its own evidence.
+            # Never force an uncertified static group containing `root` into `live`; leave it static so
+            # rooted_static_warn fires honestly while root_distance_ is still computed on the full graph.
             live = (support.evidence >= 1) | np.isfinite(cyc_phase)
-            if live.any() and root_local is not None:
-                group, start = part.tree.likely(), root_local if site_index_map is None else site_index_map[root_local]
-                live |= np.isin(group, group[np.isin(p.order, start)])
         else:
             n_cyc, phase_c, weight_c, rings = loops
             rings = [(phase if representatives is None else phase[representatives])[p.order] for phase in rings]
@@ -507,14 +518,21 @@ class Rheon:
 
         if live.all():
             y = p.metric()
-            if n_sites > 4096:
+            if device == "cuda" and n_sites > 4096:
                 gc.collect()
             anchor_list = None if root_local is None else _places(root_local, site_index_map, p.order)
             local, graph, dup_idx = _motion(y, device, part.near, rings)
             part.near = None
-            del y
-            modes = harmonics(graph.for_modes(device), graph.degree, graph.life, device=device)
-            walk = Arrival(graph, local, device=device)
+            jobs = [lambda: harmonics(graph.for_modes(device), graph.degree, graph.life, device=device), lambda: Arrival(graph, local, device=device)]
+            if device == "cpu" and n_sites > 16384:
+                del y
+                modes, walk = jobs[0](), jobs[1]()
+                beside = []
+            else:
+                if device == "cpu":
+                    jobs.append(partial(fronts, local, y, device))
+                del y
+                modes, walk, *beside = _all_of(jobs, device)
             graph.symmetric = None
             axes, rank = Axes(walk, modes), None
             has_prior = (lbl_s is not None) or (pot_s is not None) or (vel_s is not None)
@@ -525,9 +543,9 @@ class Rheon:
             else:
                 axis_signed = None
                 rank = walk.ranks(anchor_list)
-                clock = local.average(rank / (n_sites + 1))
-                comp_out["root_distance"] = _expand(p.inverse_rows(_from_root(clock, anchor_list)))
-                clock = clock + axes.beside(anchor_list)
+                clock_rank = local.average(rank / (n_sites + 1))
+                comp_out["root_distance"] = _expand(p.inverse_rows(_from_root(clock_rank, anchor_list)))
+                clock = clock_rank + axes.beside(anchor_list)
 
             direction, tests, weight, circ_oriented = orientation(
                 graph, clock, p, lbl_s, pot_s, vel_s,
@@ -559,13 +577,79 @@ class Rheon:
             oriented = bool(clock_oriented)
             kinetic_rank = int(modes.rank)
             del modes, axes
-            batch = endpoint_sets(walk, clock, p.metric(), anchor_list, rank, clock_oriented)
+            y_end = p.metric()
+            batch = endpoint_sets(walk, clock, beside[0] if beside else fronts(local, y_end, device), anchor_list, rank, clock_oriented, x=y_end)
+            del jobs, beside
+            walk_alpha, walk_scale = walk.alpha, walk.scale
             del walk, rank
             with hold_scores(graph, p):
                 fate = absorb(graph, batch, device)
                 del batch
                 # Displacements are those of one step over a tract.
                 rate = graph.stride * mobility(graph, clock, graph.life)
+            # For rooted acyclic fits, compute the continuous-time Einstein-Varadhan smooth diffusion
+            # Helmholtz clock (I + diag(gamma * dt_i) - P) u = e_root where dt_i = E_P[||y_s(j) - y_s(i)||^2]
+            # is the exact local Brownian step time on denoised manifold coordinates y_s = local.average(p.metric()).
+            # Pure smooth SPD diffusion (zero Dijkstra shortcuts, zero density bias across unequal branches).
+            pt_clock = clock
+            drv_clock = clock
+            if anchor_list is not None and not np.isfinite(cyc_phase).any() and n_sites >= 3:
+                from .arrival import _log_solve
+                from .device import action, to_cuda_csr
+
+                ys_g = local.average(p.metric())
+                w_csr = graph.weight.tocsr()
+                deg_ct = np.asarray(w_csr.sum(axis=1)).ravel()
+                inv_deg = 1.0 / np.maximum(deg_ct, 1e-30)
+                P_ct = w_csr.copy()
+                P_ct.data = P_ct.data * np.repeat(inv_deg, np.diff(P_ct.indptr))
+                y_sq = squared_norm(ys_g)
+                py_g = P_ct @ ys_g
+                dt_ct = np.maximum((P_ct @ y_sq) + y_sq - 2.0 * np.einsum("ij,ij->i", ys_g, py_g), 0.0)
+                del ys_g, y_sq, py_g
+                pos_dt = dt_ct[dt_ct > 0.0]
+                if len(pos_dt):
+                    dt_scale = float(np.mean(pos_dt))
+                    gamma_ct = -np.log(walk_alpha) / max(dt_scale, 1e-12)
+                    # Cap alpha_ct strictly below (1 + walk_alpha)/2 so spectral gap >= (1 - walk_alpha)/2
+                    # even on zero-step sites, guaranteeing all eigenvalues of A_norm lie in [gap, 2 - gap].
+                    alpha_max_cap = 0.5 * (1.0 + walk_alpha)
+                    alpha_ct = np.minimum(1.0 / (1.0 + gamma_ct * dt_ct), alpha_max_cap)
+                    sqrt_a = np.sqrt(alpha_ct)
+                    inv_sc = 1.0 / np.maximum(walk_scale, 1e-30)
+                    # Symmetrically normalized Helmholtz operator built without multi-copy CSR temporaries:
+                    # A_norm = I - diag(sqrt(a) * scale) P diag(sqrt(a) / scale), spectrum in [gap, 2 - gap].
+                    A_norm = P_ct.copy()
+                    row_s = -sqrt_a * walk_scale
+                    col_s = sqrt_a * inv_sc
+                    A_norm.data *= np.repeat(row_s, np.diff(A_norm.indptr))
+                    A_norm.data *= col_s[A_norm.indices]
+                    A_norm = (sparse.eye(n_sites, format="csr", dtype=np.float64) + A_norm).tocsr()
+                    gap_ct = float(1.0 - np.max(alpha_ct))
+                    s_rhs = np.zeros(n_sites, dtype=np.float64)
+                    s_rhs[anchor_list] = walk_scale[anchor_list] / sqrt_a[anchor_list]
+                    rhs_len = float(np.sqrt(s_rhs @ s_rhs))
+                    start_vec = (s_rhs / max(rhs_len, 1e-30))[:, None]
+                    a_op = to_cuda_csr(A_norm) if (device == "cuda" and n_sites > 4096) else action(A_norm, "cpu")
+                    z_norm = _log_solve(a_op, start_vec, gap_ct)[:, 0]
+                    z_ct = z_norm + np.log(max(rhs_len, 1e-30)) + np.log(sqrt_a) - np.log(np.maximum(walk_scale, 1e-30))
+                    src_ct = z_ct + np.log(alpha_ct)
+                    if len(anchor_list) == 1:
+                        r0 = int(anchor_list[0])
+                        rsl = slice(P_ct.indptr[r0], P_ct.indptr[r0 + 1])
+                        if rsl.stop > rsl.start:
+                            src_ct[r0] = np.logaddexp.reduce(z_ct[P_ct.indices[rsl]] + np.log(P_ct.data[rsl]))
+                    fin_s = np.isfinite(src_ct)
+                    if np.any(fin_s):
+                        hi_s = float(np.max(src_ct[fin_s]))
+                        lo_s = float(np.min(src_ct[fin_s]))
+                        src_safe = np.where(fin_s, src_ct, lo_s)
+                        wk_ct = local.average(P_ct @ (hi_s - src_safe))
+                        w_min, w_max = float(np.min(wk_ct)), float(np.max(wk_ct))
+                        if w_max > w_min:
+                            pt_clock = (wk_ct - w_min) / (w_max - w_min)
+                            drv_clock = pt_clock
+
             graph = graph.for_flow()
 
             use_circular_vel = bool(n_cyc > 0 and (circ_oriented or (anchor_list is None and vel_s is None)))
@@ -598,7 +682,8 @@ class Rheon:
                 roots_out = np.asarray([orig_idx[r_local]], dtype=np.int64)
 
             comp_out.update(
-                pseudotime=_expand(p.inverse_rows(clock)),
+                pseudotime=_expand(p.inverse_rows(pt_clock)),
+                driver_clock=_expand(p.inverse_rows(drv_clock)),
                 fate_probs=_expand(fp_site),
                 fate_entropy=_expand(fe_site),
                 fate_sites=sites_out,
@@ -643,7 +728,7 @@ class Rheon:
                 if len(dup_idx):
                     _pool_duplicates(tmp_res, dup_idx, p.metric(), p.order, root_set)
             del graph
-            if n_sites > 4096:
+            if device == "cuda" and n_sites > 4096:
                 gc.collect()
         elif is_active:
             # The active cells are solved in their own coordinates.
@@ -651,7 +736,7 @@ class Rheon:
             solved = self._fit_single_component(
                 X_c[cells],
                 orig_idx=orig_idx[cells],
-                root_local=None if root_local is None else np.flatnonzero(np.isin(cells, root_local)).tolist(),
+                root_local=None if root_local is None else (np.flatnonzero(np.isin(cells, root_local)).tolist() or None),
                 time_c=None if time_c is None else time_c[cells],
                 potency_c=None if potency_c is None else potency_c[cells],
                 vel_c=None if vel_c is None else (vel_c.tocsr() if sparse.issparse(vel_c) else np.asarray(vel_c))[cells],
@@ -691,6 +776,7 @@ class Rheon:
                 comp_out["roots"] = orig_idx[np.asarray(root_local, dtype=np.int64)]
         return comp_out
 
+    @one_thread_per_product()
     def fit(
         self,
         X,
@@ -702,6 +788,8 @@ class Rheon:
         counts=None,
     ) -> "Rheon":
         """Fit the certified manifold flow model directly from observations X."""
+        self._site_visits = None
+        self._driver_clock_ = None
         X = observations(X)
         n, d = X.shape
         if velocity_prior is not None:
@@ -763,6 +851,8 @@ class Rheon:
             )
             self._projection = p_empty
             self._calibration = None
+            self._site_visits = None
+            self._driver_clock_ = None
             self._graph = None
             self._clock = None
             self._beta = 0.0
@@ -831,7 +921,8 @@ class Rheon:
             part.tree = groups(part.places, device=device, near=part.near)
             if part.near is not None and part.near.packed is not None:
                 part.near.packed.hold()
-        supports = certify_together([(part.places, part.visits, part.tree) for part in parts], device=device)
+        supports, *_ = _all_of([partial(certify_together, [(part.places, part.visits, part.tree) for part in parts], device=device),
+                                *(partial(part.close, device) for part in parts)], device)
 
         root_set_all = set(root_list) if root_list is not None else set()
         comp_results = []
@@ -887,6 +978,7 @@ class Rheon:
         is_static = np.ones(n, dtype=bool)
         evidence = np.zeros(n, dtype=np.float64)
         pseudotime = np.full(n, np.nan, dtype=np.float64)
+        driver_clock = np.full(n, np.nan, dtype=np.float64)
         fate_entropy = np.full(n, np.nan, dtype=np.float64)
         cyclic_phase = np.full(n, np.nan, dtype=np.float64)
         use_factored_all = any(isinstance(c["velocity"], Velocity) for c in comp_results)
@@ -924,6 +1016,7 @@ class Rheon:
             if c["is_active"]:
                 any_active = True
                 pseudotime[ix] = c["pseudotime"]
+                driver_clock[ix] = c.get("driver_clock", c["pseudotime"])
                 fate_entropy[ix] = c["fate_entropy"]
                 cp_c = c["cyclic_phase"]
                 if (
@@ -1106,6 +1199,8 @@ class Rheon:
         if len(comp_results) == 1:
             self._projection = comp_results[0]["projection"]
             site_rows_out = comp_results[0]["representatives"]
+            sim0 = comp_results[0]["site_index_map"]
+            self._site_visits = None if sim0 is None else np.bincount(sim0, minlength=len(self._projection.order))[self._projection.order]
             if vel_graphs:
                 self._graph = Transfer(None, vel_graphs[0]["p"], None, None, None)
                 self._clock = vel_graphs[0]["clock"]
@@ -1115,9 +1210,10 @@ class Rheon:
                 self._clock = None
                 self._beta = 0.0
         else:
-            p_glob, _, rep_glob = locations(X, population, device=device)
+            p_glob, sim_glob, rep_glob = locations(X, population, device=device)
             self._projection = p_glob
             site_rows_out = rep_glob
+            self._site_visits = None if sim_glob is None else np.bincount(sim_glob, minlength=len(p_glob.order))[p_glob.order]
             self._graph = None
             self._clock = None
             self._beta = 0.0
@@ -1141,6 +1237,7 @@ class Rheon:
             abstained_=not any_active,
             is_static_=is_static,
             pseudotime_=pseudotime,
+            _driver_clock_=driver_clock,
             root_distance_=root_distance,
             fate_probs_=fate_probs,
             fate_entropy_=fate_entropy,
@@ -1178,8 +1275,9 @@ class Rheon:
             raise RuntimeError("Fit the estimator first")
         return self._projection
 
+    @one_thread_per_product()
     def transform(self, X_new) -> dict:
-        """Independently extend fitted fields and compute exact full-conformal support p_id."""
+        """Independently extend fitted fields and compute leave-one-out local distance-ratio conformal support p_id."""
         p = self._fitted()
         scores, residual = projected_queries(p, X_new)
         n = len(scores)
@@ -1194,13 +1292,13 @@ class Rheon:
                 is_static=np.ones(n, dtype=bool),
                 p_id=np.ones(n, dtype=np.float64),
             )
-        n_ref = len(p.scores)
-        k_cal = tract_size(n_ref + 1)
-        if k_cal >= n_ref or k_cal < 2:
+        visits_cal = getattr(self, "_site_visits", None)
+        n_total = len(p.scores) if visits_cal is None else int(np.sum(visits_cal))
+        if n_total < 4:
             probability = np.full(n, np.nan, dtype=np.float64)
         else:
             if self._calibration is None:
-                self._calibration = Calibration.fit(p.scores, device=self.device_)
+                self._calibration = Calibration.fit(p.scores, visits=visits_cal, device=self.device_)
             probability = self._calibration.pvalues(scores, residual, device=self.device_)
         factored_q = isinstance(self.velocity_, Velocity) and (n * self.n_features_in_ * 8 > BLOCK_BYTES)
         out = dict(
@@ -1318,8 +1416,9 @@ class Rheon:
         if len(e_shape) != 2 or int(e_shape[0]) != n:
             raise ValueError(f"expr must be 2D with {n} rows to match fitted model, got shape {e_shape}")
         nh = np.arange(n, dtype=np.int64)
+        drv_pt = self._driver_clock_ if getattr(self, "_driver_clock_", None) is not None else self.pseudotime_
         scores, pvals, qvals = score_switch_genes(
-            expr, nh, self.pseudotime_, self.fate_probs_, return_stats=True,
+            expr, nh, drv_pt, self.fate_probs_, return_stats=True,
         )
         return {
             "scores": scores,
@@ -1360,6 +1459,10 @@ class Rheon:
         projection = self._fitted()
         skip = {"_projection", "_calibration", "_graph", "_clock", "_beta", "_vel_graphs"}
         values = {k: v for k, v in vars(self).items() if k not in skip and not k.startswith("_")}
+        if getattr(self, "_site_visits", None) is not None:
+            values["_site_visits"] = np.asarray(self._site_visits, dtype=np.int64)
+        if getattr(self, "_driver_clock_", None) is not None:
+            values["_driver_clock_"] = np.asarray(self._driver_clock_, dtype=np.float64)
         values.update({"map_" + k: v for k, v in vars(projection).items()})
         if isinstance(self.velocity_, Velocity):
             v_field = values.pop("velocity_")
@@ -1445,6 +1548,8 @@ class Rheon:
         obj = cls(device=state.get("device", "auto"), random_state=state.get("random_state", 0))
         obj.__dict__.update(state)
         obj.__dict__.setdefault("circulation_identifiable_", False)
+        obj.__dict__.setdefault("_site_visits", None)
+        obj.__dict__.setdefault("_driver_clock_", None)
         obj._projection = Projection(**mapping)
         obj._calibration = None
         obj._vel_graphs = vel_graphs

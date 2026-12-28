@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from threading import get_ident
+from time import sleep
 
 import numpy as np
 import pytest
@@ -37,6 +38,7 @@ def test_parallel_blocks_in_canonical_order(monkeypatch, shape, storage):
 
     def reader(x):
         calls.add(get_ident())
+        sleep(0.002)                    # or else one thread is done before the next begins
         return dense(x)
 
     monkeypatch.setattr(geometry, 'dense', reader)

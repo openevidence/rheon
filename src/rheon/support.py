@@ -6,18 +6,19 @@ that only have the same centers.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 
 import numpy as np
 
 from ._order_bounds import for_order
-from .device import cores, cuda_array
+from .conditional import Pieces
+from .device import cuda_array, share
 from ._cosine import Coordinates, factor
 from .gaps import averaged, groups, together
 from .geometry import EPS, Projection, blocks, midrank, project, rows_per_block, squared_norm
 from .graph import lifetime, tract_size
+from .spectral import SMALL
 from .walk import Carried, ChebyshevRest, Modes, Rest, View, Walk, _ChebyshevTraceBasis, probes
 
 
@@ -185,7 +186,8 @@ def _told(place, energy, uncertainty):
 
     Both energies measure the exposure, with errors that are independent. So their covariance is its variance, and what their means over the tracts along
     the axis have in common, beyond what they have by chance, is the part that goes with the place. If the noise is the same everywhere both are nothing but
-    error, so the estimate is shrunk by its own (James and Stein). Where no noise is left to be seen, nothing speaks against an exposure.
+    error, and so is a part of it. So either is shrunk by its own error (James and Stein): n cells give two unit vectors that have nothing in common a
+    product of variance 1 / n. Where no noise is left to be seen, nothing speaks against an exposure.
     """
     if not all(np.ptp(e) for e in energy):
         return 1.0
@@ -205,9 +207,9 @@ def _told(place, energy, uncertainty):
             second_t = np.repeat(np.add.reduceat(second, starts) / lens, lens)
     apart = float(np.add.reduceat(first_t, start) @ (np.add.reduceat(second_t, start) / np.diff(np.r_[start, n])))
     apart = (apart * (n - 1) - whole * (tracts - 1)) / max(n - tracts, 1)
-    if apart <= 0:
+    if min(whole, apart) <= 0:
         return 0.0
-    return apart / max(whole, apart) * max(0.0, 1 - (tracts - 1) / (n * apart)**2)
+    return apart / max(whole, apart) * max(0.0, 1 - (tracts - 1) / (n * apart)**2) * max(0.0, 1 - 1 / (n * whole**2))
 
 
 def _instruments(scores, values, noise, k, *, cp=None, device="cpu", whole=None):
@@ -372,8 +374,7 @@ def _responses(scores, energy, uncertainty, *, device="cpu"):
     def axis(column):
         return float(np.sum(target * _direction(midrank(column, device=device))))
 
-    with ThreadPoolExecutor(1 if device == "cuda" else cores()) as pool:
-        return np.array(list(pool.map(axis, scores.T)))
+    return np.array(share(axis, scores.T, 1 if device == "cuda" else None))
 
 
 def _response(response, power, r, n):
@@ -383,21 +384,59 @@ def _response(response, power, r, n):
     return float(np.clip(fraction * r / (r * r + 2 * bias), 0, 1))
 
 
-def _posterior_view(projection, cols, exposure):
-    """Shrink row energy toward its expectation with uncertainty in scale. Also tell how evenly the rows fill the view, and the largest gain."""
+def _bounded_weights(energy: np.ndarray, w_n: np.ndarray, n_eff: float) -> np.ndarray:
+    """Smooth zero-trimming fourth-order bounded-influence weights over all n sites.
+
+    Uses the upper tail quantile at mass k_log / n_eff (k_log = log2(n_eff)) with scale
+    S = 2 * k_log * q_tail, giving single-outlier worst-case influence on E[E^2] bounded by
+    (S^2 / 2) / n_eff = O((log n_eff)^2 / n_eff) -> 0 while leaving continuous heavy tails
+    and >= log2(n_eff)-cell populations unclipped. Exact k-fold copy-invariant via Kish n_eff.
+    """
+    n_rows = len(energy)
+    if n_rows <= 3 or n_eff <= 2.0:
+        return w_n
+    n_scale = max(n_eff, float(n_rows))
+    k_log = float(np.log2(n_scale))
+    q_tail = max(0.5, 1.0 - k_log / n_scale)
+    ord_e = np.argsort(energy, kind="mergesort")
+    cs_e = np.cumsum(w_n[ord_e])
+    s_bulk = float(energy[ord_e[min(int(np.searchsorted(cs_e, q_tail * cs_e[-1])), n_rows - 1)]])
+    if s_bulk > 0.0:
+        scale = 2.0 * k_log * s_bulk
+        w_c = w_n / (1.0 + (energy / scale) ** 4)
+        w_sum = float(w_c.sum())
+        if w_sum > 0.0:
+            return w_c / w_sum
+    return w_n
+
+
+def _posterior_view(projection, cols, exposure, visits=None):
+    """Shrink row energy toward its expectation with uncertainty in scale. Also tell that energy, the share of rows that fill the view, and the largest gain."""
     w = projection.reliability[cols]
     z = projection.scores[:, cols] * w
     variances = projection.values[cols] * (w * w)
     power = variances.sum()
     energy = squared_norm(z)
-    normal = power**2 + 2 * (variances @ variances)
-    occupied = min(1.0, normal / np.mean(energy**2))
+    # Smooth bounded-influence Cauchy total-leverage weighting over all n sites (zero trimming,
+    # zero constants, exact k-fold copy invariance via Kish n_eff): c_i = w_i / (1 + (E_i / (n_eff * med))^3)
+    # makes the influence function c_i * E_i^2 strictly bounded as E_i -> inf without dropping any cell.
+    n_rows = len(energy)
+    w_raw = np.ones(n_rows, dtype=np.float64) if visits is None else np.asarray(visits, dtype=np.float64)
+    w_tot = float(w_raw.sum())
+    w_n = (w_raw / w_tot) if w_tot > 0.0 else np.full(n_rows, 1.0 / max(n_rows, 1))
+    n_eff = 1.0 / max(float(w_n @ w_n), np.finfo(float).tiny)
+    w_c = _bounded_weights(energy, w_n, n_eff)
+    p_occ = float(w_c @ energy)
+    e2_occ = float(w_c @ (energy * energy))
+    scale_occ = p_occ / max(power, np.finfo(float).tiny)
+    normal = (power * scale_occ)**2 + 2 * (variances @ variances) * (scale_occ**2)
+    occupied = min(1.0, normal / max(e2_occ, np.finfo(float).tiny))
     uncertainty = projection.noise * w.sum()
     conditional = (1 - exposure) * power + exposure * energy
     gain = np.sqrt((power + uncertainty) / (conditional + uncertainty))
     z *= gain[:, None]
     z -= z.mean(axis=0)
-    return z, np.sqrt(occupied), float(gain.max())
+    return z, energy, occupied, float(gain.max())
 
 
 def _packet_weights(values, power, tau, j):
@@ -587,6 +626,20 @@ def _chart(projection, visits, *, residual=False):
     return replace(projection, scores=change)
 
 
+def _weighted_midranks_1d(x: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Exact multiplicity-weighted average ranks in O(n log n), identical to expanding by integer weights."""
+    order = np.argsort(x, kind="mergesort")
+    xs = x[order]
+    ws = weights[order]
+    edges = np.flatnonzero(np.r_[True, xs[1:] != xs[:-1], True])
+    cum = np.r_[0.0, np.cumsum(ws)]
+    ranks = np.empty(len(xs), dtype=np.float64)
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        # Average rank of positions [cum[lo], cum[hi]) is 0.5 * (cum[lo] + cum[hi] - 1)
+        ranks[order[lo:hi]] = 0.5 * (cum[lo] + cum[hi] - 1.0)
+    return ranks
+
+
 def _evidence_observations(projection: Projection, visits=None, *, device="cpu", whole=None):
     x = projection.scores
     n, dim = x.shape
@@ -607,7 +660,7 @@ def _evidence_observations(projection: Projection, visits=None, *, device="cpu",
         projection = _chart(projection, visits)
     x = projection.scores
     exposure = _response(_responses(x, energy, instruments.energy_error, device=device), signal, instruments.reliability, n)
-    observations, even, gain = zip(*(_posterior_view(projection, cols, exposure) for cols in parts))
+    observations, energies, occupied, gain = zip(*(_posterior_view(projection, cols, exposure, visits=visits) for cols in parts))
     unit = max(n, len(projection.center)) * EPS
     radius = unit / (1 - unit) * np.sqrt(np.max(squared_norm(x)))
     mapped_errors = tuple(radius * g for g in gain)
@@ -615,7 +668,29 @@ def _evidence_observations(projection: Projection, visits=None, *, device="cpu",
     # holds the signal alone (one less the sine of twice the angle between a displacement and either view), and the first axis tells the exposure.
     held = [np.sqrt(max(0.0, v[cols] @ projection.reliability[cols])) for cols in parts]
     alone = 1 - 2 * held[0] * held[1] / (held[0]**2 + held[1]**2)
-    return observations, instruments, float(projection.concentration * (1 - alone * instruments.told) * np.sqrt(np.prod(even))), mapped_errors
+    # If the same few cells lie far out in both views, these agree on that, whatever the order of all others is. A factor A of mean one that the energies of
+    # both views share makes their mean product and either mean square E[A^2] times as large. So the least of these three tells how much of that there is.
+    # Smooth bounded-influence cross-view leverage (apart) plus Darmois-Skitovich weighted
+    # cross-view radial independence factor (1 - max(0, Spearman_w(E_0, E_1))^2) over all n sites.
+    e0, e1 = energies[0], energies[1]
+    w_raw = np.ones(n, dtype=np.float64) if visits is None else np.asarray(visits, dtype=np.float64)
+    w_tot = float(w_raw.sum())
+    w_n = (w_raw / w_tot) if w_tot > 0.0 else np.full(n, 1.0 / max(n, 1))
+    n_eff = 1.0 / max(float(w_n @ w_n), np.finfo(float).tiny)
+    w_ap = _bounded_weights(e0 + e1, w_n, n_eff)
+    apart = float((w_ap @ e0) * (w_ap @ e1) / max(float(w_ap @ (e0 * e1)), np.finfo(float).tiny))
+    if n > 2 and w_tot > 0.0:
+        r0 = _weighted_midranks_1d(e0, w_raw)
+        r1 = _weighted_midranks_1d(e1, w_raw)
+        r0 = r0 - float(w_n @ r0)
+        r1 = r1 - float(w_n @ r1)
+        denom_r = float(np.sqrt(float(w_n @ (r0 * r0)) * float(w_n @ (r1 * r1))))
+        rho_e = max(0.0, float((w_n @ (r0 * r1)) / denom_r)) if denom_r > 0.0 else 0.0
+    else:
+        rho_e = 0.0
+    radial_indep = max(0.0, 1.0 - rho_e * rho_e)
+    weight = projection.concentration * (1 - alone * instruments.told) * np.sqrt(np.sqrt(np.prod(occupied)) * min(1.0, apart)) * radial_indep
+    return observations, instruments, float(weight), mapped_errors
 
 
 def _evidence_inputs(projection: Projection, device, visits=None):
@@ -641,11 +716,23 @@ def certify_together(parts, *, device="cpu", exact=False):
     trees = [tree for _, _, tree in parts]
     forest = together(trees)
     counts = [np.ones(len(tree.label)) if visits is None else visits for _, visits, tree in parts]
-    share = np.bincount(forest.label, np.concatenate(counts), minlength=forest.leaves)
-    share /= share.sum()
+    leaf_mass = np.bincount(forest.label, np.concatenate(counts), minlength=forest.leaves).astype(np.float64)
+    if len(trees) == 1:
+        share = leaf_mass / leaf_mass.sum()
+    else:
+        total_mass = float(leaf_mass.sum())
+        share = np.empty_like(leaf_mass)
+        off = 0
+        n_comp = len(trees)
+        for t in trees:
+            sl = slice(off, off + t.leaves)
+            cm = float(leaf_mass[sl].sum())
+            comp_w = 0.5 * (cm / total_mass) + 0.5 / n_comp
+            share[sl] = comp_w * (leaf_mass[sl] / cm) if cm > 0.0 else 0.0
+            off += t.leaves
     # The part and the node there of every node of the forest: first the pieces of all parts, then the groups joined from them.
     where = [(i, v) for i, t in enumerate(trees) for v in range(t.leaves)] + [(i, v) for i, t in enumerate(trees) for v in range(t.leaves, len(t.size))]
-    seen, held, allowed = {}, {}, sum(len(tree.label) for tree in trees)**1.5
+    seen, held, allowed = {}, {}, max(sum(len(tree.label) for tree in trees), 10_000)**1.5
 
     @cache
     def sphere(i):
@@ -657,23 +744,26 @@ def certify_together(parts, *, device="cpu", exact=False):
         i, node = where[v]
         if (i, node) not in seen:
             projection, visits, tree = parts[i]
-            if tree.size[node] < len(tree.label):
+            label = tree.label
+            if tree.size[node] < len(label):
                 cells = tree.cells(node)
                 visits = None if visits is None else visits[cells]
                 projection = project(projection.scores[cells], visits=visits, device=device)
-            seen[i, node] = _Comparison(projection, device, exact, visits=visits, whole=partial(sphere, i))
-        # The groups looked at last keep their graphs, as long as these take no more memory than those of all cells together.
+                visits = None if visits is None else visits[projection.order]
+                label = label[cells][projection.order]
+            seen[i, node] = _Comparison(projection, device, exact, visits=visits, whole=partial(sphere, i), pieces=None if node < tree.leaves else label)
+        # The groups looked at last keep their graphs, as long as these take no more memory than those of all cells together, or of 10,000.
         held.pop((i, node), None)
         held[i, node] = seen[i, node].n**1.5
         while sum(held.values()) > allowed and len(held) > 1:
             oldest = next(iter(held))
-            seen[oldest].views = None
+            seen[oldest].views, seen[oldest].neighbors = None, [None, None]
             del held[oldest]
         s = seen[i, node].refine()
         # The bits of n cells vary by more than 1 / sqrt(n) from sample to sample: closer than that they need not be known.
         known = seen[i, node].done or s.upper - s.lower <= 1.0 / np.sqrt(forest.size[v])
         if known:
-            seen[i, node].views = None
+            seen[i, node].views, seen[i, node].neighbors = None, [None, None]
             held.pop((i, node), None)
         return (s.bits, s.bits, s.bits) if known else (s.lower, s.upper, s.bits)
 
@@ -696,20 +786,31 @@ class _Comparison:
     """What the walkers of two views have in common, resolved with twice as many modes at every call.
 
     The other modes are not resolved. What they add is read from vectors that the walks carry along: the kept modes of the other view, the contrasts of
-    exposure and the centers, which tell their part in these exactly, and as many random vectors as there are modes at first, which tell their number. All
-    bounds that rest on the random ones hold together with probability 1 - 1 / n.
+    exposure and the centers, which tell their part in these exactly, and half as many random vectors as there are modes at first, which tell their number.
+    All bounds that rest on the random ones hold together with probability 1 - 1 / n. The centers of a group that was joined from others are these, `pieces`.
     """
 
-    def __init__(self, projection, device, exact=False, visits=None, whole=None):
+    def __init__(self, projection, device, exact=False, visits=None, whole=None, pieces=None):
         self.device, self.n = device, len(projection.order)
-        self.prepared, self.views = _evidence_observations(projection, visits=visits, device=device, whole=whole), None
-        self.count = self.n if exact else int(np.ceil(tract_size(self.n) / np.sqrt(lifetime(self.n))))
+        self.probes = int(np.ceil(tract_size(self.n) / np.sqrt(lifetime(self.n))))
+        self.count = self.n if exact or self.n <= SMALL else 2 * self.probes
         self.support = Support(0.0, 0.0, 0.0, 0, 0.0, 0.0)
+        self.carried = None
+        self.prepared = self.views = self.first = self.centers = None
+        self.neighbors = [None, None]
+
+        def observe():
+            self.prepared = _evidence_observations(projection, visits=visits, device=device, whole=whole)
+            if self.prepared is not None and device == "cpu":
+                self.first = self.count, self._look(self.count)
+
+        def center():
+            found = for_order(projection, device=device) if pieces is None else Pieces.of(pieces)
+            self.centers = found if found is not None and found.weight else None
+        # On the host the first modes of both views and the centers are looked for at the same time, unless the steps are so short that threads wait for each
+        # other longer than they work.
+        share(lambda job: job(), (observe, center), None if device == "cpu" and self.n >= 2048 else 1)
         self.done = self.prepared is None
-        self.centers = None if self.done else for_order(projection, device=device)
-        if self.centers is not None and not self.centers.weight:
-            self.centers = None
-        self.probes, self.carried = self.count, None
 
     def _others(self):
         """The exposure contrasts followed by the centers, a panel at a time."""
@@ -798,8 +899,18 @@ class _Comparison:
         if inside is not None:
             m.inside = Rest(m.unseen(inside, shared - m.shadow.T @ other.shadow), m.values[-1])
 
+    def _look(self, count):
+        """So many modes of either view."""
+        observations, _, _, errors = self.prepared
+        self.views = [None, None] if self.views is None else self.views
+
+        def look(i):
+            if self.views[i] is None:
+                self.views[i] = View.of(observations[i], self.device, errors[i])
+            return Modes(self.views[i], *self.views[i].spectrum(count))
+        return share(look, (0, 1), None if self.device == "cpu" else 1)
+
     def _resolved(self, count):
-        observations, _, _, mapped_errors = self.prepared
         # Once a mode matrix spans more than one working tile, keep
         # only one graph and one active basis on the device at a time.
         if self.views is None and count < self.n and self.n > rows_per_block(count):
@@ -811,9 +922,8 @@ class _Comparison:
                 if found is not None:
                     modes, product, self.carried = found
                     return modes, product
-        if self.views is None:
-            self.views = [View.of(y, self.device, me) for y, me in zip(observations, mapped_errors)]
-        modes = [Modes(view, *view.spectrum(count)) for view in self.views]
+        modes = self.first[1] if self.first is not None and self.first[0] == count else self._look(count)
+        self.first = None
         exhausted = (count >= self.n - 1) or all(len(m.values) > 0 and m.values[-1] <= 0.0 for m in modes)
         product = self._complete(modes, exhausted)
         if not exhausted and self.n > 1024 and count > self.probes and self.n * (2 * self.probes) * 8 <= 64 * 1024 * 1024:

@@ -1,12 +1,29 @@
 """Memory-accounted sparse factorizations for positive elliptic systems."""
 from __future__ import annotations
 
+import ctypes
+from ctypes import CFUNCTYPE, byref, c_char_p, c_int, c_void_p, py_object
+from functools import lru_cache
+
 import numpy as np
-from scipy.linalg import cholesky_banded, cho_solve_banded
+from scipy.linalg import cython_lapack
 from scipy.sparse.csgraph import reverse_cuthill_mckee
 from scipy.sparse.linalg import splu
 
+from .device import share
 from .geometry import BLOCK_BYTES, blocks
+
+
+@lru_cache(None)
+def _routine(name, arguments):
+    """A routine of LAPACK that takes so many pointers. Called through SciPy it would hold up all other threads."""
+    capsule = cython_lapack.__pyx_capi__[name]
+    api = ctypes.PyDLL(None)
+    label = api.PyCapsule_GetName
+    label.restype, label.argtypes = c_char_p, [py_object]
+    address = api.PyCapsule_GetPointer
+    address.restype, address.argtypes = c_void_p, [py_object, c_char_p]
+    return CFUNCTYPE(None, *[c_void_p] * arguments)(address(capsule, label(capsule)))
 
 
 def symbolic_size(ordered, limit):
@@ -45,10 +62,23 @@ class BandSolve:
             j = rows.indices
             keep = i >= j
             ab[(i - j)[keep], j[keep]] = rows.data[keep]
-        self.factor = cholesky_banded(ab, lower=True, overwrite_ab=True, check_finite=False)
+        failed = c_int()
+        self.factor, self.n, self.width = ab, c_int(n), c_int(width)
+        self.below, self.lower = c_int(width - 1), c_char_p(b"L")
+        _routine("dpbtrf", 6)(self.lower, byref(self.n), byref(self.below), ab.ctypes.data, byref(self.width), byref(failed))
+        if failed.value:
+            raise np.linalg.LinAlgError("The matrix is not positive definite")
 
     def solve(self, b):
-        return cho_solve_banded((self.factor, True), b, overwrite_b=True, check_finite=False)
+        x = np.array(b, dtype=np.float64, order="F")
+
+        assert self.factor.flags.f_contiguous and self.factor.dtype == np.float64
+        def column(y):
+            nrhs, info = c_int(1), c_int(0)
+            _routine("dpbtrs", 9)(self.lower, byref(self.n), byref(self.below), byref(nrhs), self.factor.ctypes.data, byref(self.width),
+                                  y.ctypes.data, byref(self.n), byref(info))
+        share(column, x.reshape(len(x), -1, order="F").T)
+        return x
 
 
 class ProfileSolve:

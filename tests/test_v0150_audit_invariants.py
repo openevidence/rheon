@@ -34,8 +34,10 @@ def test_unexplained_no_striding_and_tied_radius_row_order_invariance():
     p0 = project(X)
     perm = rng.permutation(len(X))
     p1 = project(X[perm])
-    np.testing.assert_allclose(p0.scores, p1.scores, atol=1e-12)
-    np.testing.assert_allclose(unexplained(p0.scores), unexplained(p1.scores), atol=1e-12)
+    # These cells are their own mirror image along some axes: rounding decides which side of such an axis is positive.
+    side = np.sign(np.sum(p0.scores * p1.scores, axis=0))
+    np.testing.assert_allclose(p0.scores, p1.scores * side, atol=1e-12)
+    np.testing.assert_allclose(unexplained(p0.scores, p0.noise), unexplained(p1.scores, p1.noise), atol=1e-12)
 
 
 def test_closed_loop_tied_angles_and_no_double_weight():

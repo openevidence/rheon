@@ -113,6 +113,7 @@ def test_discard_partial_partition(gpu, monkeypatch):
             stop = None
         return original(cp, x, query, k, rank, leave_out, origin, factor, stop, reverse)
 
+    monkeypatch.setattr(_contacts.Tree, "of", lambda *args: None)
     monkeypatch.setattr(_contacts, "_device_search", search)
     actual = model._partition_components(x, p, device="cuda")
     assert failure == [True]

@@ -106,9 +106,9 @@ def test_without_packing(gpu):
 
 
 @pytest.mark.parametrize("tied", [False, True])
-def test_complete_coordinate_windows(gpu, monkeypatch, tied):
-    """A radius bound can exclude only pairs, never a shell or a rank."""
-    from rheon import _contacts, _mesh
+def test_boxes_leave_the_table_as_it_is(gpu, monkeypatch, tied):
+    """A box can exclude only pairs, never a shell or a rank."""
+    from rheon import _mesh, _near
 
     rng = np.random.default_rng(611)
     n = 65539
@@ -116,21 +116,21 @@ def test_complete_coordinate_windows(gpu, monkeypatch, tied):
     # In the second table a full shell is larger than a sort page.
     a = order // 320 if tied else order
     x = np.column_stack((a, np.zeros(n), np.zeros(n))).astype(float)[:, ::-1]
-    original, used = _contacts.narrowed, []
+    original, used = _near.Tree.of, []
 
-    def traced(*args, **kw):
-        result = original(*args, **kw)
-        used.append(result)
-        return result
+    def traced(*args):
+        tree = original(*args)
+        used.append(tree is not None)
+        return tree
 
     with gpu.cuda.Stream(non_blocking=True):
-        monkeypatch.setattr(_contacts, 'narrowed', traced)
-        monkeypatch.setattr(_contacts, 'BLOCK_BYTES', 1 << 20)
-        windows = _mesh.Packed.of(gpu, x)
+        monkeypatch.setattr(_near.Tree, 'of', traced)
+        monkeypatch.setattr(_near, 'BLOCK_BYTES', 1 << 20)
+        boxes = _mesh.Packed.of(gpu, x)
         assert used == [True]
-        wide = _mesh.Packed.of(gpu, rng.normal(size=(n, 3)))
+        wide = _mesh.Packed.of(gpu, rng.normal(size=(n, 12)))
         assert wide is not None and used == [True, False]
-        monkeypatch.setattr(_contacts, 'narrowed', lambda *args, **kw: False)
+        monkeypatch.setattr(_near.Tree, 'of', lambda *args: None)
         reference = _mesh.Packed.of(gpu, x)
     for key in ('packed', 'following', 'far', 'cut', 'tied'):
-        np.testing.assert_array_equal(getattr(windows, key), getattr(reference, key))
+        np.testing.assert_array_equal(getattr(boxes, key), getattr(reference, key))

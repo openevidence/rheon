@@ -7,7 +7,7 @@ from functools import cached_property
 import numpy as np
 from scipy.special import gammaln, ive
 
-from .device import ColumnPowers, DeviceCSR, action
+from .device import ColumnPowers, DeviceCSR, action, share
 from .geometry import blocks, squared_norm, EPS
 from .graph import lifetime, neighborhood, normalized, reversible
 from .spectral import spectrum
@@ -130,11 +130,11 @@ def heat(product, x, time):
     return total
 
 
-def probes(n, count, *, generator=None):
-    """Normal random vectors, the same in every run."""
-    if generator is None:
-        generator = np.random.default_rng(0)
-    return generator.standard_normal((count, n)).T
+def probes(n, count, start=0):
+    """Normal random vectors number `start` and on, the same in every run. Each has a stream of its own, so the cores can share them."""
+    z = np.empty((count, n))
+    share(lambda j: np.random.default_rng([0, start + j]).standard_normal(out=z[j]), range(count))
+    return z.T
 
 
 def counted(mean, share):

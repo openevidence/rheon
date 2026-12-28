@@ -8,8 +8,7 @@ import numpy as np
 from .device import DeviceCSR, action, upload
 from .geometry import EPS, blocks, squared_norm
 from .graph import lifetime
-from .spectral import spectrum
-from .walk import counted, heat, probes
+from .spectral import SMALL, spectrum
 
 
 def _residuals(h, values, vectors, gamma, scale, product):
@@ -123,8 +122,6 @@ class Harmonics:
     vectors: np.ndarray
     degree: np.ndarray
     time: float
-    lower: float
-    upper: float
     modes: int
     bounds: np.ndarray
 
@@ -176,52 +173,23 @@ class Harmonics:
 
 
 def harmonics(h, degree, time=None, *, exact=False, device='cpu') -> Harmonics:
-    """Recover as many slow harmonics as predicted by the full heat trace.
+    """The slow harmonics: those that take as long to fade as a walker lives, or longer. `time` is the number of steps in a life, one lifetime if none is given.
 
-    The trace equals the expected total number of particles back at their
-    origin when one starts at each state. Round to the nearest integer and
-    retain a whole repeated eigenspace at a tie. Numerical block sizes never
-    impose a ceiling on the number of resolved states. `time` is the number
-    of steps in a life, one lifetime if none is given.
-
-    The trace over the harmonics that are not resolved comes from random
-    vectors after half of that time. Its bounds hold together with
-    probability 1 - 1 / n.
+    A whole repeated eigenspace is kept or left out. Numerical block sizes never impose a ceiling on the number of slow states.
     """
     n = h.shape[0]
     time = lifetime(n) if time is None else time
-    count = n if exact else int(np.ceil(np.log(n)))
-    precision = EPS * n
+    count = n if exact or n <= SMALL else int(np.ceil(np.log(n)))
     product = action(h, device)
-    inspect = spectrum(h, device=device, product=product)
-    sample = None
+    # The ends of a mode are its extreme cells, and their neighbors differ little: here the vectors themselves matter.
+    inspect = spectrum(h, device=device, product=product, residual=0.0)
     while True:
         values, vectors = inspect(count)
-        weights = np.exp(time * (values - 1))
-        lo = hi = float(weights.sum())
-        if len(values) < n:
-            if sample is None:
-                sample = probes(n, count)
-                left = squared_norm(heat(product, sample, time / 2).T)
-            rest = np.maximum(0.0, left - weights @ (vectors.T @ sample)**2).mean()
-            lo, hi = (float(lo + x) for x in counted(rest, weights[-1] * np.log(2 * n) / sample.shape[1]))
-        lo_rank = max(1, int(np.rint(lo)))
-        hi_rank = max(1, int(np.rint(hi)))
-        rank = lo_rank
-        sufficient = hi_rank == lo_rank and rank < len(values)
-        if not sufficient and hi_rank == lo_rank + 1 and hi_rank < len(values):
-            # When the true heat trace sits near a half-integer, stop once the
-            # remaining trace bracket is tighter than the contested mode's weight.
-            boundary_weight = float(np.exp(time * (values[hi_rank - 1] - 1.0)))
-            if hi - lo <= boundary_weight:
-                rank = max(1, int(np.rint(0.5 * (lo + hi))))
-                sufficient = rank < len(values)
-        if sufficient:
-            # Resolve exact symmetries into a complete subspace, not a cut
-            # across basis vectors with the same relaxation time.
-            rank = int(np.sum(values >= values[rank - 1] - precision))
-            sufficient = rank < len(values)
-        if sufficient or len(values) == n:
+        # A state at the limit is slow, whichever way it is rounded.
+        rank = max(1, int(np.sum(time * (1 - values) <= 1 + time * n * EPS)))
+        while rank < len(values) and values[rank - 1] - values[rank] <= n * EPS:
+            rank += 1
+        if rank < len(values) or len(values) == n:
             break
         del vectors
         count *= 2
@@ -232,4 +200,4 @@ def harmonics(h, degree, time=None, *, exact=False, device='cpu') -> Harmonics:
     u[:, 0] = np.sqrt(degree / degree.sum())
     e[0] = 1.0
     error = _subspace_errors(h, values, vectors, degree, rank, product=product)
-    return Harmonics(e, u, degree, time, lo, hi, len(values), error)
+    return Harmonics(e, u, degree, time, len(values), error)

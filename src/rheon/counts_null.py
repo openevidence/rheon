@@ -242,7 +242,8 @@ class _PoissonResidualOp:
         self.col_vsum = self.g_scaled * self.L_pref[self.jdx_j] + (self.n - self.jdx_j)
         self.col_vmax = float(np.max(self.col_vsum))
 
-        # Exact sparse scaled counts S_ij = C_ij / sqrt(max(mu_ij, 1)) and exact ||R||_F^2
+        # Exact sparse scaled counts S_ij = C_ij / sqrt(max(mu_ij, 1)) and exact per-column
+        # Rank-1 Negative Binomial dispersion tau_j = max(1, ||R_{:,j}||_2^2 / col_vsum_j).
         if sp.issparse(Cs):
             csr = Cs.tocsr(copy=True).astype(np.float64, copy=False)
             row_ids = np.repeat(np.arange(self.n, dtype=np.int64), np.diff(csr.indptr))
@@ -250,31 +251,34 @@ class _PoissonResidualOp:
             inv_den = 1.0 / np.sqrt(np.maximum(mu_nz, 1.0))
             s_data = csr.data * inv_den
             m_nz = np.minimum(mu_nz, np.sqrt(mu_nz))
-            self.frob_sq_nz = float(np.sum(s_data * s_data - 2.0 * s_data * m_nz))
+            col_s2 = np.bincount(csr.indices, weights=s_data * s_data, minlength=self.g)
+            col_sm = np.bincount(csr.indices, weights=s_data * m_nz, minlength=self.g)
             csr.data = s_data
             self.S_csr = csr
             self._S_csc = None
             self.is_sparse = True
         else:
-            # Dense counts: still evaluate exact S via streaming blocks without allocating n x n!
             arr = np.asarray(Cs, dtype=np.float64)
             self.S_dense = arr
             self.is_sparse = False
-            self.frob_sq_nz = 0.0
+            col_s2 = np.zeros(self.g, dtype=np.float64)
+            col_sm = np.zeros(self.g, dtype=np.float64)
             r_blk = max(1, (32 * 1024 * 1024) // max(self.g * 8, 1))
             for i0 in range(0, self.n, r_blk):
                 i1 = min(self.n, i0 + r_blk)
                 mu_b = np.outer(self.L_scaled[i0:i1], self.gsum)
                 s_b = arr[i0:i1] / np.sqrt(np.maximum(mu_b, 1.0))
                 m_b = np.minimum(mu_b, np.sqrt(mu_b))
-                self.frob_sq_nz += float(np.sum(s_b * s_b - 2.0 * s_b * m_b))
-        frob_M = float(
-            np.sum(
-                (self.L_scaled * self.L_scaled) * self.G2_pref[self.idx_i]
-                + self.L_scaled * (self.G_pref[-1] - self.G_pref[self.idx_i])
-            )
+                col_s2 += np.einsum("ij,ij->j", s_b, s_b)
+                col_sm += np.einsum("ij,ij->j", s_b, m_b)
+        col_m2 = (
+            (self.g_scaled * self.g_scaled) * self.L2_pref[self.jdx_j]
+            + self.g_scaled * (self.L_pref[-1] - self.L_pref[self.jdx_j])
         )
-        self.frob_sq = max(self.frob_sq_nz + frob_M, 0.0)
+        col_r2 = np.maximum(col_s2 - 2.0 * col_sm + col_m2, 0.0)
+        self.col_tau = np.maximum(1.0, col_r2 / np.maximum(self.col_vsum, 1e-12))
+        self.col_scale = 1.0 / np.sqrt(self.col_tau)
+        self.frob_sq = max(float(np.sum(col_r2 / self.col_tau)), 0.0)
         self._gram = None
         self._kern = None
 
@@ -349,10 +353,12 @@ class _PoissonResidualOp:
         return out[:, 0] if is_1d else out
 
     def matmat(self, V: np.ndarray) -> np.ndarray:
-        return self.s_matmat(V) - self.m_matmat(V)
+        Vs = V * self.col_scale if V.ndim == 1 else V * self.col_scale[:, None]
+        return self.s_matmat(Vs) - self.m_matmat(Vs)
 
     def rmatmat(self, U: np.ndarray) -> np.ndarray:
-        return self.s_rmatmat(U) - self.m_rmatmat(U)
+        out = self.s_rmatmat(U) - self.m_rmatmat(U)
+        return out * self.col_scale if out.ndim == 1 else out * self.col_scale[:, None]
 
     def mtm_cols(self, j0: int, j1: int) -> np.ndarray:
         """Exact (M^T M)[:, j0:j1] in O(g * (j1 - j0)) via closed-form L prefix sums (independent of n!)."""
@@ -375,7 +381,7 @@ class _PoissonResidualOp:
             c_blk = max(1, (32 * 1024 * 1024) // max(self.n * 8, 1))
             if self.is_sparse and c_blk >= self.g:
                 mu_b = np.outer(self.L_scaled, self.gsum)
-                rb = self.S_csr.toarray() - np.minimum(mu_b, np.sqrt(mu_b))
+                rb = (self.S_csr.toarray() - np.minimum(mu_b, np.sqrt(mu_b))) * self.col_scale[None, :]
                 K = rb @ rb.T
             else:
                 K = np.zeros((self.n, self.n), dtype=np.float64)
@@ -385,7 +391,7 @@ class _PoissonResidualOp:
                     cb = self.S_csc[:, j0:j1].toarray() if self.is_sparse else (
                         self.S_dense[:, j0:j1] / np.sqrt(np.maximum(mu_b, 1.0))
                     )
-                    rb = cb - np.minimum(mu_b, np.sqrt(mu_b))
+                    rb = (cb - np.minimum(mu_b, np.sqrt(mu_b))) * self.col_scale[None, j0:j1]
                     K += rb @ rb.T
             K = 0.5 * (K + K.T)
             self._kern = K
@@ -434,6 +440,8 @@ class _PoissonResidualOp:
                 m_sub = np.minimum(mu_sub, np.sqrt(mu_sub))
                 g_blk[:, k0:k1] -= self.s_rmatmat(m_sub)
                 del mu_sub, m_sub
+            g_blk *= self.col_scale[:, None]
+            g_blk *= self.col_scale[None, j0:j1]
             return g_blk
         # Dense or moderately dense sparse counts: stream rows in <= 32 MiB blocks via BLAS DGEMM
         g_blk = np.zeros((self.g, j1 - j0), dtype=np.float64)
@@ -449,6 +457,8 @@ class _PoissonResidualOp:
                 g_blk += r_all.T @ r_all
             else:
                 g_blk += r_all.T @ r_all[:, j0:j1]
+        g_blk *= self.col_scale[:, None]
+        g_blk *= self.col_scale[None, j0:j1]
         return g_blk
 
     def trace_sq_residualized(self, RT_Qb: np.ndarray, q_b: np.ndarray | None = None) -> float:

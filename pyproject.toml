@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rheon-sc"
-version = "0.15.0"
+version = "0.16.0"
 description = "Zero-tuning, splicing-free manifold flow, closed-loop homology, and non-equilibrium cell-fate inference."
 readme = "README.md"
 license = "MIT"
@@ -30,7 +30,7 @@ dev = ["pytest>=7.4", "scikit-learn>=1.3", "matplotlib>=3.7", "h5py>=3.8", "pand
 where = ["src"]
 
 [tool.setuptools.package-data]
-rheon = ["_contacts.cu", "_mesh.cu", "_passes.cu", "_product.cu", "_positive.cu", "_survey.cu", "_within.cu", "_ordered.cu", "_transit.cu", "_slices.cu", "_arms.cu"]
+rheon = ["_contacts.cu", "_mesh.cu", "_passes.cu", "_product.cu", "_positive.cu", "_survey.cu", "_within.cu", "_ordered.cu", "_transit.cu", "_slices.cu", "_arms.cu", "_near.cu", "_ranks.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

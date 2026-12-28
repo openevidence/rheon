@@ -1,7 +1,7 @@
 """Compile independent device programs alongside host projection work."""
 from concurrent.futures import ThreadPoolExecutor
 
-from . import _arms, _contacts, _mesh, _ordered, _order_bounds, _passes, _positive, _slices, _transit, device
+from . import _arms, _mesh, _near, _ordered, _order_bounds, _passes, _positive, _slices, _transit, device
 from .geometry import BLOCK_BYTES
 
 
@@ -31,9 +31,7 @@ def _prepare(data, where, projection):
              _order_bounds._within, _positive._kernels,
              lambda: _transit._module().compile(),
              lambda: _ordered._module().compile(),
-             lambda: _arms._module().compile()]
-    if 2 * _mesh.tract_size(n) < _contacts._ceil(n, _contacts._TILE):
-        tasks.append(_contacts._windows)
+             lambda: _arms._module().compile(), lambda: _near._kernels(_near.boxes_in_set(n))]
     # Split the available workers equally between the two tasks.
     count = min(len(tasks), device.cores()//2)
     if not count:

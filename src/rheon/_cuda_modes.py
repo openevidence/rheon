@@ -9,6 +9,7 @@ from scipy.linalg import eigh
 
 from .device import _product_module, upload
 from .geometry import EPS, rows_per_block
+from .spectral import RESIDUAL
 
 
 def _product(cp, x, y, out=None, alpha=1., beta=0., transpose=False):
@@ -128,7 +129,7 @@ class _Map:
         cog = (2*dots - dots[0]) / dots[0, 0]
         theta = _angle(cog.ravel(), keep/(basis.n-basis.skip))
         per = (cap-keep)//b
-        amplitude = math.acosh((2./(basis.n*EPS))**(1./per))
+        amplitude = math.acosh((1./basis.enough)**(1./per))
         angle = 2.*math.asinh(math.tan(theta/2))
         if not angle > 0:
             return cls()
@@ -140,8 +141,9 @@ class _Map:
 
 
 class _Basis:
-    def __init__(self, h, stationary, width, capacity):
+    def __init__(self, h, stationary, width, capacity, residual):
         self.h, self.n, self.width, self.capacity = h, h.shape[0], width, capacity
+        self.enough = max(self.n*EPS/2, residual)
         self.cp = cp = h.cp
         self.skip = int(stationary is not None)
         # Extra leading columns keep the working rows aligned even when
@@ -248,9 +250,8 @@ class _Basis:
     def _check(self, e, x):
         """Reapply H itself to every returned column and inspect the Gram."""
         cp, b = self.cp, self.width
-        tol = self.n * EPS
         orth = np.linalg.norm(self._cross(x, x).get() - np.eye(len(e)), 2)
-        if not orth <= tol:
+        if not orth <= self.n * EPS:
             raise _Unresolved
         if self.skip:
             station = self.all[:, :1]
@@ -261,7 +262,7 @@ class _Basis:
                 dot = self._cross(station, cols)
                 _product(cp, station, dot, y, -1., 1.)
             y -= cols * upload(cp, e[j:j+b])
-            if not self._cross(y, y).get().diagonal().max() <= tol*tol:
+            if not self._cross(y, y).get().diagonal().max() <= (2*self.enough)**2:
                 raise _Unresolved
 
     def _pack(self, columns):
@@ -298,7 +299,7 @@ class _Basis:
             rayleigh[:, sl] = self._cross(x, y).get()
         levels, rot = eigh((rayleigh + rayleigh.T)/2, gram, driver='gvd')
         levels = levels[::-1]
-        if not np.max(abs(expected-levels)) <= tol:
+        if not np.max(abs(expected-levels)) <= 2*self.enough:
             raise _Unresolved
         if self.mapping.degree > 1 and levels[count-1]-tol <= self.mapping.edge:
             raise _Unresolved
@@ -327,7 +328,7 @@ class _Basis:
             # A Ritz value before convergence is merely a lower bound.
             # An interior pair at the requested residual tolerance, even
             # one with no lower guard, cannot certify the outer branch.
-            if (self.mapping.degree > 1 and errors[count-1] <= tol/2 and
+            if (self.mapping.degree > 1 and errors[count-1] <= self.enough and
                     e[count-1] <= 1./self.mapping.norm + tol*self.mapping.slope):
                 raise _Unresolved
             # Resolve the entire last eigenspace and protect against a
@@ -336,7 +337,7 @@ class _Basis:
             below = np.flatnonzero(e[count:] + errors[count:] < cutoff)
             if len(below):
                 end = count + int(below[0])
-                if np.all(errors[:end] <= tol/2):
+                if np.all(errors[:end] <= self.enough):
                     return self._finish(e[:end], v[:, :end], count)
             if previous is not None and np.array_equal(previous, e):
                 raise _Unresolved
@@ -344,12 +345,12 @@ class _Basis:
             self.restart(e, v, count)
 
 
-def _attempt(h, stationary, count, width, cap, accelerate):
+def _attempt(h, stationary, count, width, cap, accelerate, residual):
     from ._cosine import _workspace
 
     try:
         with _workspace(h.cp) as pool:
-            basis = _Basis(h, stationary, width, cap)
+            basis = _Basis(h, stationary, width, cap, residual)
             try:
                 pool.free_all_blocks()
                 return basis.solve(count, accelerate)
@@ -384,8 +385,8 @@ def _capacity(h, count, b):
     return min(cap, ((count+extra+b-1)//b)*b)
 
 
-def leading(h, stationary, count):
-    """Checked columns of a connected walk, or None for the ordinary solver."""
+def leading(h, stationary, count, residual=RESIDUAL):
+    """Checked columns of a connected walk to this residual, or None for the ordinary solver."""
     n = h.shape[0]
     # Four doubles fill a memory sector. Widen only to cover a multiple
     # eigenvalue. A warp holds at most 32 independent output columns.
@@ -396,7 +397,7 @@ def leading(h, stationary, count):
             return None
         try:
             for accelerate in (True, False):
-                solution = _attempt(h, stationary, count, b, cap, accelerate)
+                solution = _attempt(h, stationary, count, b, cap, accelerate, residual)
                 if solution is not None:
                     return solution
             return None

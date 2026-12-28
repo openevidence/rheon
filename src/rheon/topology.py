@@ -19,7 +19,8 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial.distance import cdist
 from scipy.special import gammaincinv, logsumexp
 
-from .gaps import gap, groups
+from .device import share
+from .gaps import gap, groups, resolution
 from .geometry import blocks, squared_norm
 
 LEVEL = 0.01                # accepted rate of false loops per data set
@@ -84,12 +85,16 @@ def _holes(d, cover):
     if not n:
         return [], False
     x = np.log(np.log(pairs[:, 1] / np.maximum(pairs[:, 0], np.finfo(float).tiny)))
-    # Mean and scale of the other loops and one of the plane; a Gumbel variable of scale 1 has variance pi^2 / 6.
-    mean = (PLANE + x.sum() - x) / n
+    # Leave-one-out planar Gumbel null over all n intervals (zero trimming), clamping the
+    # location estimate above at the universal planar bound PLANE = -2.13 so multiple genuine
+    # loops cannot push the null location above a flat plane and cancel one another.
+    mean_raw = (PLANE + x.sum() - x) / n
+    mean = np.minimum(PLANE, mean_raw)
     square = (PLANE**2 + np.pi**2 / 6 + x @ x - x * x) / n
-    scale = np.minimum(1.0, np.sqrt(6 * (square - mean**2)) / np.pi) if cover else 1.0
+    scale = np.minimum(1.0, np.sqrt(np.maximum(0.0, 6.0 * (square - mean_raw**2))) / np.pi) if cover else 1.0
     bits = (np.exp((x - mean) / scale - np.euler_gamma) - np.log(n)) / np.log(2)
-    evident, real = bits >= -np.log2(LEVEL), pairs[:, 1] - pairs[:, 0] > 2 * cover
+    evident = bits >= -np.log2(LEVEL)
+    real = pairs[:, 1] - pairs[:, 0] > 2 * cover
     holes = [(float(pairs[t, 0]), float(pairs[t, 1]), float(bits[t])) for t in np.argsort(-bits, kind="stable") if evident[t] and real[t]]
     return holes, bool(np.any(evident & ~real))
 
@@ -133,16 +138,19 @@ class _Curve:
         order = np.arange(TERMS)
         scale = np.cumprod(np.maximum(order, 1.0))
         turn = 2 * np.pi * np.outer(np.arange(GRID) / GRID, wave)
-        self.part = np.array([(np.cos(turn + r * np.pi / 2) @ (cosine * (2 * np.pi * wave[:, None])**r)
-                               + np.sin(turn + r * np.pi / 2) @ (sine * (2 * np.pi * wave[:, None])**r)) / scale[r] for r in order])
+        a, b, self.part = np.cos(turn), np.sin(turn), np.empty((TERMS, GRID, len(middle)))
+        for r in order:
+            rate = (2 * np.pi * wave[:, None])**r / scale[r]
+            self.part[r] = a @ (cosine * rate) + b @ (sine * rate)
+            a, b = -b, a                                        # a derivative turns every wave by a quarter
         self.part[0] += middle
         # Squared distance from the grid point, and squared speed, as power series.
         self.chord, self.pace = np.zeros((GRID, 2 * TERMS - 1)), np.zeros((GRID, 2 * TERMS - 3))
+        term = self.part.transpose(1, 0, 2)
+        product = term @ term.transpose(0, 2, 1)
         for r in order[1:]:
-            for s in order[1:]:
-                product = np.einsum("ij,ij->i", self.part[r], self.part[s])
-                self.chord[:, r + s] += product
-                self.pace[:, r + s - 2] += r * s * product
+            self.chord[:, r + order[1:]] += product[:, r, 1:]
+            self.pace[:, r + order[1:] - 2] += r * order[1:] * product[:, r, 1:]
         # Length along the curve: the integral of the speed, from its own Fourier series.
         k = np.arange(GRID // 2 + 1)
         speed = np.fft.rfft(np.linalg.norm(self.part[1], axis=1))
@@ -159,11 +167,14 @@ class _Curve:
             z = y[sl]
             k = _closest(z, self.part[0])
             # Half the squared distance between a cell and the curve near its grid point.
-            series, by = self.chord[k] / 2, np.argsort(k, kind="stable")
-            for cells in np.split(by, np.flatnonzero(np.diff(k[by])) + 1):
-                off = z[cells] - self.part[0, k[cells[0]]]
-                series[cells, :TERMS] -= off @ self.part[:, k[cells[0]]].T
-                series[cells, 0] = squared_norm(off) / 2
+            series, off = self.chord[k] / 2, z - self.part[0, k]
+            if len(z) < GRID * TERMS:
+                series[:, :TERMS] -= (self.part[:, k].transpose(1, 0, 2) @ off[:, :, None])[:, :, 0]
+            else:
+                by = np.argsort(k, kind="stable")
+                for cells in np.split(by, np.flatnonzero(np.diff(k[by])) + 1):
+                    series[cells, :TERMS] -= off[cells] @ self.part[:, k[cells[0]]].T
+            series[:, 0] = squared_norm(off) / 2
             slope = series[:, 1:] * np.arange(1, series.shape[1])
             bend = slope[:, 1:] * np.arange(1, slope.shape[1])
             u, new, best, live = np.zeros(len(z)), np.zeros(len(z)), np.full(len(z), np.inf), np.arange(len(z))
@@ -261,7 +272,11 @@ def _crest(y, corner, birth, tube, dims, noise):
     length = np.linalg.norm(np.roll(corner, -1, axis=0) - corner, axis=1).sum()
     (share, squared), area = _along(y, corner), np.ones(len(y))
     scatter = max(noise, _scatter(share, squared, tube, dims))
-    seen = []
+    seen, shift = [], (np.arange(GRID) + GRID / 2) % GRID - GRID / 2
+
+    def around(kernel, field):
+        """Sums over the steps around every one."""
+        return np.fft.irfft((np.fft.rfft(field.T) * np.conj(np.fft.rfft(kernel))), GRID).T
     # A curve that is not at rest moves by one step a round at least: after GRID rounds it would have been all the way round.
     for _ in range(GRID):
         reach = birth * birth + scatter * dims
@@ -282,18 +297,16 @@ def _crest(y, corner, birth, tube, dims, noise):
         full = np.flatnonzero(total > 0)
         if len(full) < 4:
             return None
-        own = mean[full] / total[full, None]
         # Along the curve the place of a cell is known to one scatter. A step takes its own cells and, with the weight of an average step, those within that
         # distance: the tip of a branch, which has many cells, keeps its place, and the top of a narrow bump, which has few, is filled in by its flanks.
         blur = np.sqrt(scatter) / length
-        shift = (np.arange(GRID) - np.arange(GRID)[:, None] + GRID / 2) % GRID - GRID / 2
         window = np.exp(-shift**2 / 2 / ((blur * GRID)**2 + 1 / 12))
-        window /= window.sum(axis=1, keepdims=True)
-        mean += window @ mean
-        mean[:, 0] += (window * shift) @ total / GRID
-        mean = mean[full] / (total + window @ total)[full, None]
+        window /= window.sum()
+        mean += around(window, mean)
+        mean[:, 0] += around(window * shift, total) / GRID
+        mean = mean[full] / (total + around(window, total))[full, None]
         # Every cell has one vote. Where they are dense, the cells within one scatter share as many votes as there are steps.
-        vote = vote / np.maximum(window @ vote, 1.0)
+        vote = vote / np.maximum(around(window, vote), 1.0)
         curve = _spline((full + 0.5) / GRID + mean[:, 0], mean[:, 1:], vote[full], dims, min(len(corner), GRID) // 2, blur)
         if curve is None:
             return None
@@ -315,25 +328,27 @@ def _crest(y, corner, birth, tube, dims, noise):
 
 
 def _parted(place, label, at, blur):
-    """Whether a gap parts a ring. `place` and `label` hold place and group of its corners in their order, `at` the places of all its cells.
+    """Whether a gap parts a ring. `place` and `label` hold place and group of its corners in their order, `at` the places of all its cells, which scatter
+    carries as far as `blur` along it.
 
     Several gaps look like a density that jumps, and each is then explained by the others. So if the ring runs through several groups, every stretch from
     where one is densest to where the next is densest is asked for a gap, with its own cells alone. A gap cannot begin there, but it can at the median cell
     of two populations that were taken for one group. One stretch is as likely as another to show a gap: the mean of the odds decides.
     """
-    count = np.bincount((at * GRID).astype(np.int64) % GRID, minlength=GRID)
+    steps = resolution(GRID, (blur, len(at)))
+    count = np.bincount((at * steps).astype(np.int64) % steps, minlength=steps)
     if np.sum((np.roll(place, -1) - place + 0.5) % 1.0 - 0.5) < 0:
         place, label = place[::-1], label[::-1]
     new = np.flatnonzero(label != np.roll(label, 1))                                    # here another group begins, halfway from the corner before
     if len(new) < 2:
-        return gap(count, blur) > 0
+        return gap(count, blur * steps) > 0
     border = (place[new] - ((place[new] - place[new - 1] + 0.5) % 1.0 - 0.5) / 2) % 1.0
     # Nothing along the ring is finer than the scatter of the cells.
-    away = (np.arange(GRID) + GRID / 2) % GRID - GRID / 2
-    dense = np.fft.irfft(np.fft.rfft(count) * np.fft.rfft(np.exp(-away**2 / 2 / (blur**2 + 1 / 12))), GRID)
-    step = (np.arange(GRID) + 0.5) / GRID
+    away = (np.arange(steps) + steps / 2) % steps - steps / 2
+    dense = np.fft.irfft(np.fft.rfft(count) * np.fft.rfft(np.exp(-away**2 / 2 / ((blur * steps)**2 + 1 / 12))), steps)
+    step = (np.arange(steps) + 0.5) / steps
     middle = [step[np.argmax(np.where((step - a) % 1.0 < (b - a) % 1.0, dense, -np.inf))] for a, b in zip(border, np.roll(border, -1))]
-    odds = [gap(count, blur, (step - a) % 1.0 < (b - a) % 1.0) for a, b in zip(middle, np.roll(middle, -1))]
+    odds = [gap(count, blur * steps, (step - a) % 1.0 < (b - a) % 1.0) for a, b in zip(middle, np.roll(middle, -1))]
     return logsumexp(odds) > np.log(len(odds))
 
 
@@ -364,29 +379,33 @@ def detect_cycles(projection, *, tree=None, device="cpu", return_weight: bool = 
     # Noise along the ring blurs a gap; across the ring it has this many dimensions of the same size, where it can be measured if it is not known.
     top = w.max()**2
     dims, noise = w @ w / top - 1, projection.noise * top
-    count, phase, loop_w, through = 0, None, None, np.zeros(n, dtype=bool)
-    for birth, death, _ in holes:
+    if holes and tree is None:
+        tree = groups(projection, device=device)
+    group = tree.likely() if holes else None
+
+    def closed(hole):
+        """The ring around a hole, if there is one: which groups it runs through, and the place, the distance from it and the reach of every cell on it."""
+        birth, death, _ = hole
         path = _ring(d, birth)
-        if path is None:
-            continue
         # Halfway to the middle of the hole the ring ends.
-        fit = _crest(y, y[pick[path]], birth, max(birth, death / 2), dims, noise)
+        fit = None if path is None else _crest(y, y[pick[path]], birth, max(birth, death / 2), dims, noise)
         if fit is None:
-            continue
-        curve, scatter, share, at, squared, reach = fit
-        if tree is None:
-            tree = groups(projection, device=device)
-        group = tree.likely()
+            return None
+        curve, scatter, along, at, squared, reach = fit
         around = group[first[pick[path]]]
-        if _parted(share[pick[path]], around, at, np.sqrt(scatter) / curve.length * GRID):
+        return None if _parted(along[pick[path]], around, at, np.sqrt(scatter) / curve.length) else (around, along, squared, reach)
+    count, phase, loop_w, through = 0, None, None, np.zeros(n, dtype=bool)
+    for ring in share(closed, holes):
+        if ring is None:
             continue
+        around, along, squared, reach = ring
         through |= np.isin(group, around)
         count += 1
         if rings is not None:
             row = copy.reshape(-1)
-            rings.append(np.where(np.isin(group, around) & (squared[row] <= reach), 2 * np.pi * share[row], np.nan))
+            rings.append(np.where(np.isin(group, around) & (squared[row] <= reach), 2 * np.pi * along[row], np.nan))
         if phase is None:
-            phase = 2 * np.pi * share
+            phase = 2 * np.pi * along
             if reach > 0.0:
                 loop_w = np.where(squared <= reach, 1.0, np.exp(-0.5 * (squared - reach) / reach))
             else:

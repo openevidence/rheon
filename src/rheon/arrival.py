@@ -264,13 +264,11 @@ class Arrival:
         if self.factor is None:
             out = _scaled_green(self._shifted(), poles, 1.0 - self.alpha) + shift
         else:
-            out = np.full((self.n, len(poles)), np.nan)
-            for j, index in enumerate(poles):
-                rhs = np.zeros(self.n)
-                rhs[index] = 1.0
-                u = self.factor.solve(rhs)
-                if np.all(u > 0):
-                    out[:, j] = np.log(u) + shift[:, j]
+            start = np.zeros((self.n, len(poles)))
+            start[poles, np.arange(len(poles))] = 1.0
+            u = self.factor.solve(start)
+            u[:, ~np.all(u > 0, axis=0)] = np.nan
+            out = np.log(u) + shift
         failed = [j for j, index in enumerate(poles) if not self._resolved(out[:, j], index)]
         if failed and self.factor is not None:
             out[:, failed] = _scaled_green(self._shifted(), poles[failed], 1.0 - self.alpha) + shift[:, failed]

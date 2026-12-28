@@ -285,30 +285,13 @@ def _slices(x, splits, work):
     against the number of waves of work. Do not ask a compressed or
     backed matrix to support concurrent reads. No reduction is split.
     """
-    from concurrent.futures import ThreadPoolExecutor
     from math import isqrt
-    from .device import cores
+    from .device import share
 
     jobs = list(splits)
     if type(x) is not np.ndarray or len(jobs) < 2 or np.geterrcall() is not None:
         return list(map(work, jobs))
-    workers = min(cores(), 1 + isqrt(len(jobs) - 1))
-    if workers == 1:
-        return list(map(work, jobs))
-    policy = np.geterr()
-
-    def apply(sl):
-        with np.errstate(**policy):
-            return work(sl)
-
-    try:
-        from threadpoolctl import threadpool_limits
-        ctx = threadpool_limits(limits=1)
-    except Exception:
-        from contextlib import nullcontext
-        ctx = nullcontext()
-    with ctx, ThreadPoolExecutor(workers) as pool:
-        return list(pool.map(apply, jobs))
+    return share(work, jobs, 1 + isqrt(len(jobs) - 1))
 
 
 def tail_level(values, n):
@@ -326,47 +309,76 @@ def tail_level(values, n):
     return tail[hi-1] + fraction * (tail[hi] - tail[hi-1])
 
 
-def unexplained(scores, share=None, *, device="cpu"):
+def unexplained(scores, noise=0.0, share=None, *, device="cpu"):
     """What is left of the variance along every axis once the nearest other cells along the other half of the axes have told where a cell is.
 
     The noise of a cell along one axis has nothing to do with its noise along the axes of the other half, by which its neighbors are found, nor with theirs. So
-    the mean product of its place and that of its neighbors is no more than the variance of the signal, and what is left is no less than that of the noise. A
-    neighbor counts the less the farther it is, and the last one not at all: so it does not matter which of several at the same distance that is. If there are
-    copies of a cell each is one row, and `share` holds how many of all cells it stands for.
+    the mean product of its place and that of its neighbors is no more than the variance of the signal, and what is left is no less than that of the noise. An
+    axis counts for how near two cells are as far as it holds more than `noise`. A neighbor counts the less the farther it is, and the last one not at all: so
+    it does not matter which of several at the same distance that is. If there are copies of a cell each is one row, and `share` holds how many of all cells it
+    stands for.
     """
+    from .device import action
     from .graph import nearest
 
     n, d = scores.shape
     share = np.full(n, 1.0 / n) if share is None else share
-    if n < 3 or d < 3:
-        return share @ scores**2
-    left = np.zeros(d)
+    left = np.einsum("i,ij,ij->j", share, scores, scores)
+    if n < 3 or d < 2:
+        return left
     k = min(n - 1, int(np.ceil(np.log2(n))) + 1)
+    sure = np.sqrt(np.maximum(0.0, left - (noise or 0.0)) / np.maximum(left, np.finfo(float).tiny))
     for j in (0, 1):
-        own, other = scores[:, j::2], np.ascontiguousarray(scores[:, 1 - j::2])
+        own = scores[:, j::2]
+        told = np.flatnonzero(sure[1 - j::2]) * 2 + 1 - j
+        if not len(told):
+            continue
+        other = scores[:, told] * sure[told]
         near, squared = nearest(other, k, device=device)
         # Distances within rounding of each other are equal. Where all are, they tell nothing.
         error = 8 * (d + 2) * EPS * np.max(squared_norm(other))
         weight = np.maximum(0.0, squared[:, -1:] - squared - error)
         weight /= np.maximum(weight.sum(axis=1, keepdims=True), np.finfo(float).tiny)
-        for sl in blocks(n, k * own.shape[1]):
-            at, around = own[sl], np.einsum("ij,ijk->ik", weight[sl], own[near[sl]])
-            left[j::2] += np.einsum("i,ik,ik->k", share[sl], at, at - around)
+        around = action(sparse.csr_matrix((weight.ravel(), near.ravel(), np.arange(0, n * k + 1, k)), shape=(n, n)), device) @ own
+        left[j::2] = np.einsum("i,ik,ik->k", share, own, own - around)
     return left
 
 
 def noise_level(projection, visits=None, share=None, *, device="cpu"):
     """The variance of the noise along an axis: that is all there is along most axes beyond the first two. Of as many clusters as there are axes no axis is
-    noise, but along each of them the neighbors tell the cluster."""
+    noise, but along each of them the neighbors tell the cluster.
+
+    Which cells are near is told by the axes that hold more than noise. Of d principal axes of nothing but noise the smallest has (1 - sqrt(d / n))^2 times its
+    variance and the largest (1 + sqrt(d / n))^2 times (Marchenko and Pastur). The fixed-point iteration begins from zero noise for every dataset size and
+    iterates until the noise level changes by less than the sqrt(2 / n_eff) sampling precision (using Kish effective unique-site count for exact copy invariance).
+    """
     from .support import _chart
 
     v = projection.values
     if not len(v):
         return 0.0
+    # Effective unique-site count (Kish n_eff) is strictly invariant under k-fold duplication of X.
+    if share is None:
+        n_eff = float(len(projection.scores))
+    else:
+        s_arr = np.asarray(share, dtype=np.float64)
+        n_eff = 1.0 / max(float(s_arr @ s_arr), np.finfo(float).tiny)
+    n_int = max(1, int(round(n_eff)))
     # Of axes with nearly the same variance rounding decides which is which. So they are turned as for the evidence, before the halves are told apart.
     turned = _chart(replace(projection, noise=0.0, excess=v), visits).scores
-    left = np.sort(np.maximum(unexplained(turned, share, device=device)[2:], 0.0))[::-1]
-    return float(tail_level(np.r_[v[:2], left], len(projection.order))) if left.any() else 0.0
+    edge = np.sqrt(len(v) / n_eff)
+
+    def level(noise=0.0):
+        left = np.sort(np.maximum(unexplained(turned, noise, share, device=device)[2:], 0.0))[::-1]
+        return float(tail_level(np.r_[v[:2], left], n_int)) if left.any() else 0.0
+
+    # Single unified zero-noise starting iterate across all sample sizes (zero size-threshold cliffs).
+    found, step = 0.0, 0.0
+    while True:
+        before, found = found, level(found * (1 + edge)**2)
+        if abs(found - before) <= np.sqrt(2 / n_eff) * before or (found - before) * step < 0:
+            return found
+        step = found - before
 
 
 def project(x, *, visits=None, device="cpu") -> Projection:

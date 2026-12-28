@@ -53,7 +53,8 @@ def test_trajectory_walk(gpu, x):
         before = values.copy()
         with gpu.cuda.Stream(non_blocking=True):
             result = local.average(values)
-        np.testing.assert_array_equal(result, dense.average(values))
+        # The host adds in another order: equal but for rounding.
+        assert np.all(np.abs(result - dense.average(values)) <= 1e-13 * dense.average(np.abs(values)))
         np.testing.assert_array_equal(values, before)
 
 

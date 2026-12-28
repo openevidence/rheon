@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.linalg import eigh
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import LinearOperator, eigsh
 
-from .device import Connected, DeviceCSR, action, upload
+from .device import Connected, DeviceCSR, action, inner, less, pieces, share, turned, upload
 from .geometry import EPS, blocks, squared_norm
+
+SMALL = 512         # The whole spectrum of so few cells takes no longer than its leading part.
+RESIDUAL = 2.0**-26 # Enough where only sums over modes are asked for: an eigenvalue is wrong by the square of it over the distance to the next, a rounding error.
 
 
 def _dense(h, stationary):
-    a = h.toarray(order="F")
+    a = h.toarray()
     if stationary is not None:
         a -= np.outer(stationary, stationary)
-    e, u = eigh(a, driver="evd", overwrite_a=True, check_finite=False)
+    e, u = np.linalg.eigh(a)                                    # unlike the one of SciPy it leaves the other threads at work
     return e[::-1], np.ascontiguousarray(u[:, ::-1])
 
 
@@ -112,9 +114,11 @@ def _blocks(h, count, stationary, members, solvers):
 def _tall_qr(x, xp=np):
     """QR of a block of columns through its Gram matrix, which is much faster; by reflections if the columns are nearly dependent."""
     try:
-        gram = x.T @ x
+        gram = inner(x, x) if xp is np else x.T @ x
         r = np.linalg.cholesky(gram if xp is np else gram.get()).T
         if np.diag(r).min() > EPS**0.25 * np.diag(r).max():
+            if xp is np:
+                return turned(x, np.linalg.inv(r)), r
             return x @ xp.asarray(np.linalg.inv(r)), xp.asarray(r)
     except np.linalg.LinAlgError:
         pass
@@ -144,8 +148,9 @@ class _Krylov:
     basis is restarted by contracting it to its best approximations. The restart size follows the operator storage and the number of modes requested.
     """
 
-    def __init__(self, h, stationary, device, width=8, product=None):
+    def __init__(self, h, stationary, device, width=8, product=None, residual=RESIDUAL):
         self.stationary, self.n = stationary, h.shape[0]
+        self.enough = max(self.n * EPS / 2, residual)
         self.capacity = (h.data.nbytes + h.indices.nbytes) // (8 * self.n)
         self.product = action(h, device) if product is None else product
         self.xp = np
@@ -217,14 +222,21 @@ class _Krylov:
         return torch.sin(i[:, None] * cols[None, :] + (i * i)[:, None])
 
     def orthonormal(self, x, first=0):
-        """Orthonormal q, orthogonal to the basis, with x = basis @ c + q @ r."""
+        """Orthonormal q, orthogonal to the basis, with x = basis @ c + q @ r. All but rounding that x has in common with the basis is in its columns from
+        `first` on.
+
+        What a projection leaves has an error as large as rounding of what it takes away. So the last one must leave at least half of the energy of every
+        combination of columns of unit length (Kahan and Parlett). Twice is enough, unless next to nothing of a column was new.
+        """
+        turns, step = 0, None
         if self.tensor:
             torch = self.torch
             with torch.no_grad():
                 k_col = x.shape[1]
                 total = torch.zeros((self.size, k_col), dtype=torch.float64, device="cuda")
                 r = torch.eye(k_col, dtype=torch.float64, device="cuda")
-                for start in (first, 0):
+                while turns < 2 or self.n * EPS < np.linalg.norm(step.cpu().numpy(), -2) < np.sqrt(0.5):
+                    start, turns = 0 if turns else first, turns + 1
                     if start < self.size:
                         near = self.basis[:, start:self.size]
                         c = near.T @ x
@@ -239,12 +251,20 @@ class _Krylov:
 
         xp = self.xp
         total, r = xp.zeros((self.size, x.shape[1])), xp.eye(x.shape[1])
-        for start in (first, 0):
+        while turns < 2 or self.n * EPS < np.linalg.norm(step if xp is np else step.get(), -2) < np.sqrt(0.5):
+            start, turns = 0 if turns else first, turns + 1
             near = self.basis[:, start:self.size]
-            c = near.T @ x
-            x = x - near @ c
+            if xp is np:
+                c = inner(near, x)
+                less(x, near, c)
+            else:
+                c = near.T @ x
+                x = x - near @ c
             if self.stationary is not None:
-                x -= xp.outer(self.stationary, self.stationary @ x)
+                if xp is np:
+                    less(x, self.stationary[:, None], (self.stationary @ x)[None])
+                else:
+                    x -= xp.outer(self.stationary, self.stationary @ x)
             total[start:] += c @ r
             x, step = _tall_qr(x, xp)
             r = step @ r
@@ -278,7 +298,12 @@ class _Krylov:
             old, self.size = self.size, self.size + self.next.shape[1]
             if self.size > self.basis.shape[1]:
                 self._allocate(self.size, old)
-            self.basis[:, old:self.size] = self.next
+            if self.xp is np:
+                def put(sl):
+                    self.basis[sl, old:self.size] = self.next[sl]
+                share(put, pieces(self.n, 2 * self.width, 4 << 20))
+            else:
+                self.basis[:, old:self.size] = self.next
             after, self.link, column = self.orthonormal(self.apply @ self.next, self.recent)
             self.recent = old
             ended = np.abs(np.diag(self.link)) <= self.n * EPS
@@ -295,14 +320,22 @@ class _Krylov:
         projected[old:, old:] = (column[old:] + column[old:].T) / 2
         self.projected = projected
 
+    def _turn(self, vectors):
+        """Contract the basis to these combinations of its columns."""
+        def part(sl):
+            self.basis[sl, :vectors.shape[1]] = self.basis[sl, :self.size] @ vectors
+        share(part, pieces(self.n, self.size + vectors.shape[1], 4 << 20))
+
     def leading(self, count):
-        """At least `count` leading modes and all that cannot be told from the last of them; None if the basis would have to span half the space."""
-        precision = self.n * EPS
-        check = max(self.size, 2 * (count + self.width))
+        """At least `count` leading modes and all that cannot be told from the last of them; None if the basis would have to span half the space. How often zero
+        is an eigenvalue does not matter: a walk forgets such a mode in its first step."""
+        precision, enough = self.n * EPS, self.enough
+        check, before, grown = max(self.size, 2 * (count + self.width)), None, 0
         while True:
             limit = max(4 * (count + self.width), self.capacity)
             while self.size < check or self.link is None:
                 self.grow()
+                grown += self.width
             if 2 * (self.size + self.width) >= self.n:
                 return None
             values, vectors = np.linalg.eigh(self.projected)
@@ -311,14 +344,17 @@ class _Krylov:
             error = np.sqrt(squared_norm((self.link @ vectors[-self.link.shape[1]:]).T))
             lower = values + error < values[count - 1] - precision
             last = count + int(np.argmax(lower[count:])) if lower[count:].any() else self.size
-            if np.all(error[:last] <= precision / 2):
+            left = np.max(error[:last])
+            if left <= enough:
                 # A block of this width may not span an entire multiple
                 # eigenvalue. Compare the ends of each block: a numerical
-                # tie spans at most precision, and the Ritz residual at
-                # either end is at most precision / 2. Small successive
-                # gaps do not make the two ends indistinguishable.
+                # tie spans at most precision, as do the errors of both ends.
+                # Small successive gaps do not make the two ends
+                # indistinguishable.
                 width = self.width
-                if last < width or np.all(values[:last-width+1] - values[width-1:last] > 2 * precision):
+                gap_tol = max(precision, enough)
+                values[abs(values) <= precision] = 0.0
+                if last < width or np.all((values[:last-width+1] - values[width-1:last] > 2 * gap_tol) | (values[width-1:last] <= 0.0)):
                     if self.tensor:
                         torch = self.torch
                         with torch.no_grad():
@@ -330,11 +366,16 @@ class _Krylov:
 
                         out = rotate(self.xp, self.basis[:, :self.size], vectors[:, :last], restart=False)
                         return values[:last].copy(), out
-                    out = self.basis[:, :self.size] @ self.xp.asarray(vectors[:, :last])
-                    return values[:last].copy(), np.ascontiguousarray(out)
+                    return values[:last].copy(), turned(self.basis[:, :self.size], vectors[:, :last])
                 self.begin(2 * self.width)
-                check = 2 * (count + self.width)
-            elif self.size + self.width > limit:
+                check, before = 2 * (count + self.width), None
+                continue
+            # With every block the largest error falls by about the same factor. There is no need to look before it can be small enough.
+            pause = max(self.width, self.size // 5)
+            if before is not None and before[1] / left > 1.0:
+                pause = max(self.width, int((grown - before[0]) * np.log(left / enough) / np.log(before[1] / left)))
+            before = grown, left
+            if self.size + self.width > limit:
                 kept = (limit + count) // 2
                 if self.tensor:
                     torch = self.torch
@@ -346,22 +387,22 @@ class _Krylov:
 
                     rotate(self.xp, self.basis[:, :self.size], vectors[:, :kept], restart=True)
                 else:
-                    self.basis[:, :kept] = self.basis[:, :self.size] @ self.xp.asarray(vectors[:, :kept])
+                    self._turn(vectors[:, :kept])
                 self.size, self.recent, self.projected = kept, 0, np.diag(values[:kept])
-                check = limit
-            else:
-                check = min(limit, self.size + max(self.width, self.size // 5))
+            check = min(limit, self.size + pause)
 
 
-def spectrum(h, stationary=None, *, device="cpu", connected=False, product=None):
-    """Leading modes of one fixed symmetric operator, for one request after another. `product` multiplies with it if that has been prepared."""
+def spectrum(h, stationary=None, *, device="cpu", connected=False, product=None, residual=RESIDUAL):
+    """Leading modes of one fixed symmetric operator, for one request after another. `product` multiplies with it if that has been prepared. The vectors are
+    exact to this residual, or to rounding if that is more."""
     n = h.shape[0]
     # Compressed storage that exceeds the original array saves nothing over a dense decomposition.
     compressed = h.data.nbytes + h.indices.nbytes < n * n * h.dtype.itemsize
     kept = {}
 
     def request(count):
-        if compressed and 2 * count < n:
+        # A basis for so many modes would span a quarter of the space or more. Then the whole spectrum of a few thousand cells takes no longer.
+        if compressed and 2 * count < n and (8 * (count + 8) < n or n > 4 * SMALL):
             if "members" not in kept:
                 if connected or isinstance(h, Connected):
                     kept["members"] = [np.arange(n, dtype=np.int64)]
@@ -369,9 +410,9 @@ def spectrum(h, stationary=None, *, device="cpu", connected=False, product=None)
                     labels = connected_components(h, directed=False)[1]
                     kept["members"] = np.split(np.argsort(labels, kind="stable"), np.cumsum(np.bincount(labels))[:-1])
                 if len(kept["members"]) > 1:
-                    kept["solvers"] = [spectrum(h[ix][:, ix].tocsr(), device=device) for ix in kept["members"]]
+                    kept["solvers"] = [spectrum(h[ix][:, ix].tocsr(), device=device, residual=residual) for ix in kept["members"]]
                 else:
-                    kept["basis"] = _Krylov(h, stationary, device, product=product)
+                    kept["basis"] = _Krylov(h, stationary, device, product=product, residual=residual)
             if len(kept["members"]) > 1:
                 return _whole_modes(*_blocks(h, count, stationary, kept["members"], kept["solvers"]), count, n)
             basis = kept["basis"]
@@ -394,11 +435,11 @@ def spectrum(h, stationary=None, *, device="cpu", connected=False, product=None)
                     with _workspace(basis.xp):
                         error = _device_error(basis.apply, x, e, stationary)
                 else:
-                    residual = basis.product @ x - x * e
+                    left = basis.product @ x - x * e
                     if stationary is not None:
-                        residual -= np.outer(stationary, stationary @ x)
-                    error = np.max(squared_norm(residual.T))
-                if error <= (n * EPS)**2:
+                        left -= np.outer(stationary, stationary @ x)
+                    error = np.max(squared_norm(left.T))
+                if error <= (2 * basis.enough)**2:
                     return e, x
             # For large n (> 512), use sparse ARPACK before ever considering O(n^3) dense eigh.
             if n > 512 and count < n - 1:
@@ -406,10 +447,10 @@ def spectrum(h, stationary=None, *, device="cpu", connected=False, product=None)
                 sp_found = _sparse_eigsh(h_host, stationary, count)
                 if sp_found is not None:
                     e, x = sp_found
-                    residual = h_host @ x - x * e
+                    left = h_host @ x - x * e
                     if stationary is not None:
-                        residual -= np.outer(stationary, stationary @ x)
-                    if float(np.max(squared_norm(residual.T))) <= (n * EPS)**2:
+                        left -= np.outer(stationary, stationary @ x)
+                    if float(np.max(squared_norm(left.T))) <= (2 * basis.enough)**2:
                         return _whole_modes(e, x, min(count, len(e)), n)
         if "all" not in kept:
             kept["all"] = _dense(h, stationary)

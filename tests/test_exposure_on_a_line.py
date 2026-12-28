@@ -53,13 +53,14 @@ def test_the_share_of_the_exposure_that_the_place_tells(share):
     assert abs(_told(np.abs(place), [e**2 for e in energy], 0.0) - _told(place, [e**2 for e in energy], 0.0)) < 0.05
 
 
-def test_noise_that_is_the_same_everywhere_is_no_exposure():
+@pytest.mark.parametrize("n", [300, 3000])
+def test_noise_that_is_the_same_everywhere_is_no_exposure(n):
     """Its two readings have nothing in common but error, whatever the ratio of two errors may be."""
     told = []
     for seed in range(200):
         rng = np.random.default_rng([4, seed])
-        told.append(_told(rng.normal(size=300), [rng.chisquare(5, 300) for _ in range(2)], 0.0))
-    assert np.mean(told) < 0.1 and np.mean(np.array(told) > 0.5) < 0.1
+        told.append(_told(rng.normal(size=n), [rng.chisquare(5, n) for _ in range(2)], 0.0))
+    assert np.mean(told) < 0.01 and np.mean(np.array(told) > 0.1) < 0.02
 
 
 def test_without_noise_axes_every_line_may_be_an_exposure():

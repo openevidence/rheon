@@ -14,8 +14,8 @@ def _one_group(n):
     return Groups(np.zeros(n, dtype=int), *np.zeros((2, 0), dtype=int), np.zeros(0), np.array([float(n)]))
 
 
-def _literal_bits(projection, *, within=True):
-    """The evidence by dense matrices, from its definition."""
+def _literal_bits(projection, *, within=True, pieces=None):
+    """The evidence by dense matrices, from its definition. `pieces` are the groups of which these cells were joined."""
     views, instrument, weight = _evidence_inputs(projection, "cpu")
     n = len(projection.order)
     eye = np.eye(n)
@@ -51,21 +51,24 @@ def _literal_bits(projection, *, within=True):
         return -0.5 * rank * np.log2(1 - weight * left * max(0., c) * np.prod(slowest)**2), left
 
     full, left = evidence(walks, slowest, centering)
-    centers = condition(projection) if within else None
-    if centers is None:
+    centers = condition(projection) if within and pieces is None else None
+    if centers is None and pieces is None:
         return full
-    p = centers.membership
+    p = np.eye(max(pieces) + 1)[pieces] if centers is None else centers.membership
     residual = eye - p @ np.diag(1 / p.sum(axis=0)) @ p.T
     e, u = np.linalg.eigh(residual)
     root = (u * np.sqrt(e.clip(0))) @ u.T
     walks = [root @ w @ root for w in walks]
     local, _ = evidence(walks, [np.linalg.eigvalsh(w)[-1] for w in walks], residual, left)
+    if centers is None:
+        share = p.mean(axis=0)
+        return min(full, local - share @ np.log2(share))
     return (1 - centers.weight) * full + centers.weight * local
 
 
-def _bits(projection, count=None, *, within=True):
+def _bits(projection, count=None, *, within=True, pieces=None):
     """Evidence from `count` modes of either view, all if none is given, with its bounds."""
-    comparison = _Comparison(projection, "cpu", exact=count is None)
+    comparison = _Comparison(projection, "cpu", exact=count is None, pieces=pieces)
     if not within:
         comparison.centers = None
     comparison.count = count or comparison.count
@@ -108,6 +111,35 @@ def test_bounds_hold_for_any_number_of_modes(scale):
         for count in (1, 2, 5, 13, 40, 74):
             lower, _, upper = _bits(p, count, within=within)
             assert lower - 1e-10 <= exact <= upper + 1e-10
+
+
+@pytest.mark.parametrize("groups, length", [(2, 0.0), (5, 0.0), (3, 5.0)])
+def test_groups_tell_no_more_than_which_one_a_cell_is_in(groups, length):
+    """However far apart they are. An order inside the groups is told on top."""
+    rng = np.random.default_rng(31)
+    label, t = np.arange(420) % groups, length * rng.uniform(-1, 1, 420)
+    x = rng.standard_normal((420, 12)) + 40 * np.linalg.qr(rng.standard_normal((12, groups)))[0].T[label]
+    p = project(x + np.column_stack((t, t**2 / 5)) @ rng.standard_normal((2, 12)))
+    pieces = label[p.order]
+    lower, bits, upper = _bits(p, pieces=pieces)
+    assert abs(bits - _literal_bits(p, pieces=pieces)) < 1e-10 and lower <= bits <= upper
+    # A single step between two groups is told by one motion, so it is as few bits without a look inside them.
+    assert bits <= _bits(p, within=False)[1] + 1e-10
+    assert np.log2(groups) + 1 < bits if length else bits < np.log2(groups) + 1
+    for count in (3, 13, 60):
+        low, _, high = _bits(p, count, pieces=pieces)
+        assert low - 1e-10 <= bits <= high + 1e-10
+
+
+def test_cells_far_out_in_both_views_count_less_than_a_branch():
+    """A few cells with more noise than all others are far out in either view, whatever the order of the rest. A branch is no such thing."""
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal((1500, 20)) * np.linspace(1.4, 1, 20)
+    far, branch, t = x.copy(), x.copy(), 12 * rng.random((15, 1))
+    far[:15] *= 1 + t
+    branch[:15] += t * rng.standard_normal(20)
+    even, loud, forked = (_evidence_inputs(project(y), "cpu")[2] for y in (x, far, branch))
+    assert loud < 0.05 and forked > 0.3 and even > 0.9
 
 
 def test_what_the_modes_left_out_can_add():
@@ -201,8 +233,7 @@ def test_shared_radius_does_not_preclude_order():
     p = project(x)
     result = certify(p, tree=_one_group(len(x)))
     assert result.active
-    exact = min(_literal_bits(p), np.log2(len(x)))          # n cells are not told apart by more
-    assert result.lower - 1e-10 <= exact <= result.upper + 1e-10
+    assert result.lower - 1e-10 <= _literal_bits(p) <= result.upper + 1e-10
 
 
 def test_spectrum_with_a_repeated_atom():

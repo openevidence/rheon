@@ -15,7 +15,7 @@ import numpy as np
 from scipy.spatial.distance import cdist
 from scipy.special import digamma, expit, gammaln, polygamma
 
-from .device import cuda_array, upload
+from .device import cuda_array, share, upload
 from .geometry import EPS, blocks, squared_norm
 
 
@@ -99,27 +99,56 @@ def _probabilities(p):
     return (p if live.all() else p[live]).T
 
 
+def _climb(step, centers, log_prior, n, xp=np):
+    """The state of a mixture from which the last step gained anything, and the log likelihood, by the EM algorithm.
+
+    Every step goes on along the one before, as far as Nesterov's rule has it. If that loses likelihood, the next one begins where the last one ended.
+    """
+    last, since, end, found = -np.inf, 0, (centers, log_prior), None
+    while True:
+        likelihood, *new = step(centers, log_prior)
+        good = bool(np.isfinite(float(likelihood))) and all(bool(xp.all(xp.isfinite(arr))) for arr in new)
+        if (not good or not (likelihood >= last)) and since:
+            (centers, log_prior), since = end, 0
+            continue
+        if not good:
+            return found if found is not None else (centers, log_prior), last if np.isfinite(float(last)) else likelihood
+        if likelihood - last <= np.sqrt(EPS) * (n + abs(likelihood)):
+            return found if found is not None else (centers, log_prior), likelihood
+        found, last = (centers, log_prior), likelihood
+        if since:
+            beta = since / (since + 3)
+            centers, log_prior = (b + beta * (b - a) for a, b in zip(end, new))
+        else:
+            centers, log_prior = new
+        if not (bool(xp.all(xp.isfinite(centers))) and bool(xp.all(xp.isfinite(log_prior)))):
+            centers, log_prior = new
+            since = 0
+        else:
+            since = since + 1
+        log_prior = log_prior - log_prior.max()
+        log_prior -= xp.log(xp.exp(log_prior).sum())
+        end = new
+
+
 def _fit_cuda(x, noise, centers, prior, xp):
-    """The same iteration as _fit, retaining both normalizations on the device."""
+    """The same iteration as _fit on the device."""
     def array(a):
         if hasattr(xp, "as_tensor"):
             return xp.as_tensor(a, dtype=xp.float64, device="cuda")
         return upload(xp, a)
 
-    y, means, log_prior = array(x), array(centers), xp.log(array(prior))
-    last = -np.inf
-    while True:
-        bias = -(means * means).sum(axis=1) / (2 * noise)
-        score, shift, a = _posterior(y, means / noise, bias, log_prior, xp=xp)
-        likelihood = score.item()
-        if likelihood - last <= np.sqrt(EPS) * (len(x) + abs(likelihood)):
-            break
-        last = likelihood
+    def table(means, log_prior):
+        return _posterior(y, means / noise, -(means * means).sum(axis=1) / (2 * noise), log_prior, xp=xp)
+
+    def step(means, log_prior):
+        likelihood, shift, a = table(means, log_prior)
         mass = a.sum(axis=1)
-        means = (a @ y) / mass[:, None]
-        log_prior = shift + xp.log(mass) - math.log(len(x))
-        saved = shift, a
-    shift, a = saved
+        return likelihood.item(), (a @ y) / mass[:, None], shift + xp.log(mass) - math.log(len(x))
+
+    y = array(x)
+    found, likelihood = _climb(step, array(centers), xp.log(array(prior)), len(x), xp)
+    _, shift, a = table(*found)
     a *= xp.exp(shift)[:, None]
     return _probabilities(a.get() if hasattr(a, "get") else a.cpu().numpy()), likelihood / len(x)
 
@@ -137,6 +166,11 @@ def _combine(left, right):
     a, b = np.exp(c - shift), np.exp(d - shift)
     return (ll + other, shift, a * mass + b * size,
             a[:, None] * moment + b[:, None] * total)
+
+
+def _pieces(n, k):
+    """Rows of a table of n cells and k centers, in pieces that are worth a thread."""
+    return list(blocks(n, 32 * k))
 
 
 def _fit(x, noise, centers, prior, *, device="cpu"):
@@ -158,28 +192,23 @@ def _fit(x, noise, centers, prior, *, device="cpu"):
             # Large membership tables need not fit on the GPU.
             pass
     n, k = len(x), len(centers)
-    log_prior = np.log(prior)
-    last = -np.inf
-    while True:
-        scaled = centers / noise
-        bias = -squared_norm(centers) / (2 * noise)
-        stats = None
-        for sl in blocks(n, k):
-            part = _statistics(x[sl], scaled, bias, log_prior)
+    pieces = _pieces(n, k)
+
+    def given(centers, log_prior):
+        return centers / noise, -squared_norm(centers) / (2 * noise), log_prior
+
+    def step(centers, log_prior):
+        state, stats = given(centers, log_prior), None
+        for part in share(lambda sl: _statistics(x[sl], *state), pieces):
             stats = part if stats is None else _combine(stats, part)
         likelihood, shift, mass, moment = stats
-        if likelihood - last <= np.sqrt(EPS) * (n + abs(likelihood)):
-            break
-        last = likelihood
-        saved = scaled, bias, log_prior
-        centers = moment / mass[:, None]
-        log_prior = shift + np.log(mass) - math.log(n)
+        return likelihood, moment / mass[:, None], shift + np.log(mass) - math.log(n)
 
-    # The posteriors from the last resolved step generated the fitted
-    # centers. Recompute them once, not an extra full table per step.
-    p = np.empty((k, n))
+    # Only the posteriors of the last state are written out, not a table at every step.
+    found, likelihood = _climb(step, centers, np.log(prior), n)
+    p, state = np.empty((k, n)), given(*found)
     for sl in blocks(n, k):
-        _, shift, a = _posterior(x[sl], *saved)
+        _, shift, a = _posterior(x[sl], *state)
         np.multiply(a, np.exp(shift)[:, None], out=p[:, sl])
     return _probabilities(p), likelihood / n
 
@@ -308,6 +337,23 @@ class Condition:
         return (1 - self.weight) * full + self.weight * within
 
 
+class Pieces(Condition):
+    """The groups of which a larger one is made. No cell is in more than one of them."""
+
+    @classmethod
+    def of(cls, label):
+        label = np.unique(label, return_inverse=True)[1]
+        table = np.zeros((len(label), label.max() + 1))
+        table[np.arange(len(label)), label] = 1.0
+        return cls(table, 1.0)
+
+    def average(self, full, within):
+        """Two views that both know the group of a cell share no more by that than the entropy of the groups, however far apart these are. All else that they
+        share is shared inside the groups."""
+        share = self.membership.mean(axis=0)
+        return min(full, within - float(share @ np.log2(share)))
+
+
 def condition(projection, *, device="cpu"):
     """Fit the most likely of the geometric and moment starts at fixed rank."""
     x, values = projection.scores, projection.values
@@ -317,8 +363,8 @@ def condition(projection, *, device="cpu"):
     rank, noise = _scale(values, n, len(projection.center))
     if not rank or rank + 1 >= n or noise <= 0:
         return None
-    p, first = _fit(x, noise, *_moments(x, values[:rank] - noise, noise), device=device)
-    q, second = _fit(x, noise, *_corners(x, rank), device=device)
+    starts = _moments(x, values[:rank] - noise, noise), _corners(x, rank)
+    (p, first), (q, second) = share(lambda start: _fit(x, noise, *start, device=device), starts, None if device == "cpu" else 1)
     # Break arithmetic ties in start order. A term l_i of the mixture
     # score is at most |x_i|^2 / (2 * noise), so the sum of the absolute
     # terms is at most sum(|x_i|^2 / noise - l_i), even with cancellation.

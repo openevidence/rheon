@@ -239,18 +239,49 @@ def velocity_evidence(
         f_use = field
         ord_use = projection.order
         s_use = projection.scores
-    field_norm = float(np.linalg.norm(f_use))
-    score_norm = max(1.0, float(np.linalg.norm(s_use)))
-    if field_norm <= np.sqrt(EPS) * score_norm:
-        return NEUTRAL
-    cross = np.empty((f_use.shape[1], d))
+    # Row-normalize tangent and velocity to unit vectors identically to _spatial_block_pvalue
+    # so high-norm outlier velocity cells cannot flip alignment sign (exact orthogonal invariance).
+    if weights is not None:
+        w_row = w_pos
+        f_raw = np.asarray(field[idx], dtype=np.float64)
+        # Check non-zero weighted tangent field
+        if float(np.linalg.norm(f_use)) <= np.sqrt(EPS) * max(1.0, float(np.linalg.norm(s_use))):
+            return NEUTRAL
+    else:
+        w_row = None
+        f_raw = f_use
+        if float(np.linalg.norm(f_use)) <= np.sqrt(EPS) * max(1.0, float(np.linalg.norm(s_use))):
+            return NEUTRAL
+    f_norms = np.sqrt(np.einsum("ij,ij->i", f_raw, f_raw))
+    v_sq = np.zeros(len(ord_use), dtype=np.float64)
     for sl in blocks(d, len(ord_use)):
-        cross[:, sl] = f_use.T @ dense(velocity[:, sl])[ord_use]
+        v_blk = dense(velocity[:, sl])[ord_use]
+        v_sq += np.einsum("ij,ij->i", v_blk, v_blk)
+    v_norms = np.sqrt(v_sq)
+    f_max = float(np.max(f_norms)) if len(f_norms) else 0.0
+    v_max = float(np.max(v_norms)) if len(v_norms) else 0.0
+    if f_max <= 0.0 or v_max <= 0.0:
+        return NEUTRAL
+    keep = (f_norms > np.sqrt(EPS) * max(1.0, f_max)) & (v_norms > np.sqrt(EPS) * max(1.0, v_max))
+    if w_row is not None:
+        keep &= w_row > 0.0
+    if not np.any(keep):
+        return NEUTRAL
+    f_unit = f_raw[keep] / f_norms[keep, None]
+    if w_row is not None:
+        f_unit = f_unit * w_row[keep, None]
+    ord_keep = ord_use[keep]
+    inv_v = 1.0 / v_norms[keep]
+    cross = np.empty((f_unit.shape[1], d))
+    for sl in blocks(d, len(ord_keep)):
+        v_blk = dense(velocity[:, sl])[ord_keep]
+        v_blk *= inv_v[:, None]
+        cross[:, sl] = f_unit.T @ v_blk
     alignment = float(np.einsum("ij,ji->", cross, projection.axes))
     triangular = np.linalg.qr(projection.axes, mode="r")
     singular = np.linalg.svd(triangular @ cross, compute_uv=False)
     total = float(singular.sum())
-    if total <= np.sqrt(EPS) * max(1.0, field_norm * max(1.0, float(np.linalg.norm(cross)))):
+    if total <= np.sqrt(EPS) * max(1.0, float(np.linalg.norm(f_unit)) * max(1.0, float(np.linalg.norm(cross)))):
         return NEUTRAL
     bound = _haar_bound(singular, alignment, d)
     sgn = float(np.sign(alignment))

@@ -20,9 +20,9 @@ def level(x):
     return p.noise * float(p.scale)**2
 
 
-@pytest.mark.parametrize("n, k", [(900, 8), (1200, 12), (3000, 30)])
+@pytest.mark.parametrize("n, k", [(900, 8), (1200, 12), (3000, 30), (6000, 12)])
 def test_axes_that_tell_clusters_apart_are_no_noise(n, k):
-    x, _ = clusters(n, k, 0)
+    x, _ = clusters(n, k, 0, sep=10.0)
     p = project(x)
     assert level(x) < 2.1
     assert tail_level(p.values, n) * float(p.scale)**2 > 2.2
@@ -53,7 +53,7 @@ def test_rows_count_by_their_weights():
     p, q = project(x), project(np.repeat(x, size, axis=0))
     once = replace(q, scores=q.transform(x))
     assert noise_level(once, share=size / size.sum()) == pytest.approx(q.noise, rel=1e-9)
-    assert np.all(unexplained(p.scores) < p.values * 1.2)
+    assert np.all(unexplained(p.scores, p.noise) < p.values * 1.2)
 
 
 @pytest.mark.parametrize("n, m", [(16, 3), (12, 5)])
@@ -89,6 +89,27 @@ def test_a_curve_without_noise_stays_in_one_piece(seed):
     t = np.random.default_rng(seed).uniform(0, 2 * np.pi, 370)
     x = np.column_stack((2 * np.cos(t), 2 * np.sin(t), np.sin(3 * t)))
     assert groups(project(x / np.linalg.norm(x, axis=1, keepdims=True))).likely().max() == 0
+
+
+def test_only_axes_that_hold_more_than_noise_tell_which_cells_are_near():
+    """What small axes have in common, as the rays of a few outlying genes do, makes them no signal."""
+    rng = np.random.default_rng(7)
+    s, group = rng.uniform(-1, 1, 3000), rng.integers(0, 40, 3000)
+    x = np.column_stack((10 * s, 10 * s**3, rng.standard_normal((40, 8))[group] + 0.1 * rng.standard_normal((3000, 8))))
+    x -= x.mean(axis=0)
+    all_tell, two_tell, variance = unexplained(x, 0.0), unexplained(x, 2.0), np.mean(x**2, axis=0)
+    assert np.all(two_tell[2:] > 0.95 * variance[2:]) and np.all(all_tell[2:] < 0.6 * variance[2:])
+    assert np.all(two_tell[:2] < 0.01 * variance[:2])
+
+
+def test_unified_zero_noise_start_recovers_curve_and_all_signal_clusters():
+    """One unified zero-noise starting iterate recovers both low-rank curves and full-rank separated clusters without a sample-size cutoff."""
+    rng = np.random.default_rng(8)
+    t, y = rng.uniform(0, 1, 2500), rng.standard_normal((2500, 24))
+    curve = np.column_stack((5 * np.cos(5 * t), 5 * np.sin(5 * t), 0.1 * y[:, 0], y[:, 1:]))
+    assert not hasattr(geometry, "MANY")
+    for x, noise in ((curve, 1.0), (clusters(2500, 12, 9, sep=12.0)[0], None)):
+        assert level(x) == pytest.approx(noise or 1.35, rel=0.05)
 
 
 @pytest.mark.parametrize("copies", [1, 3])

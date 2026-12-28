@@ -8,6 +8,7 @@ from scipy import sparse
 from rheon.device import DeviceCSR
 from rheon.geometry import EPS
 from rheon.graph import normalized
+from rheon.spectral import RESIDUAL
 
 
 @pytest.fixture
@@ -18,9 +19,9 @@ def cp():
     return cupy
 
 
-def _compare(op, stat, count, expected, result):
+def _compare(op, stat, count, expected, result, residual=0.0):
     n = op.shape[0]
-    tolerance = EPS * n
+    tolerance = max(EPS * n, 2 * residual)
     m = np.sum(expected >= expected[count-1]-tolerance)
     e, x = result.values, result.vectors.get()
     assert np.all(np.diff(e) <= 0) and len(e) == m
@@ -29,7 +30,7 @@ def _compare(op, stat, count, expected, result):
     if stat is not None:
         delta -= np.outer(stat, stat @ x)
     assert np.max(np.linalg.norm(delta, axis=0)) <= tolerance
-    assert np.linalg.norm(x.T @ x - np.eye(m), 2) <= tolerance
+    assert np.linalg.norm(x.T @ x - np.eye(m), 2) <= EPS * n
 
 
 def _cycle(n):
@@ -38,8 +39,9 @@ def _cycle(n):
     return a + a.T
 
 
+@pytest.mark.parametrize('residual', [0.0, RESIDUAL])
 @pytest.mark.parametrize('shape', [(23, 29), (39, 39), (20, 60)])
-def test_leading_torus(cp, shape):
+def test_leading_torus(cp, shape, residual):
     from rheon._cuda_modes import leading
 
     a, b = shape
@@ -50,9 +52,9 @@ def test_leading_torus(cp, shape):
     with cp.cuda.Stream(non_blocking=True):
         op = DeviceCSR(cp, g)
         for k in (3, 9):
-            result = leading(op, phi, k)
+            result = leading(op, phi, k, residual)
             assert result is not None
-            _compare(g, phi, k, levels, result)
+            _compare(g, phi, k, levels, result, residual)
 
 
 def test_shift_rejects_folded_spectrum():
@@ -86,7 +88,7 @@ def test_boundary_clusters(cp, multiplicity):
     d = np.r_[edge, np.linspace(.9, -1, n-len(edge))]
     a = sparse.diags(d, format='csr')
     count = 1 + multiplicity//2
-    result = leading(DeviceCSR(cp, a), None, count)
+    result = leading(DeviceCSR(cp, a), None, count, 0.0)
     # A 32-fold eigenspace needs a wider guard than one warp.
     if multiplicity < 32:
         assert result is not None
