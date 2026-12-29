@@ -533,3 +533,130 @@ def test_tree_entropy_telescopes_to_shannon_entropy_when_ways_are_open_and_vanis
     assert open_tree.entropy[-1] == pytest.approx(full_entropy, rel=1e-12)
     assert closed_tree.entropy[4] == pytest.approx(-((5 / 8) * np.log2(5 / 8) + (3 / 8) * np.log2(3 / 8)), rel=1e-12)
     assert closed_tree.entropy[-1] == pytest.approx(root_step, rel=1e-12)
+
+
+def test_subspace_refinement_resolves_masked_subclusters_strictly():
+    """Mutant-killing test: heteroscedastic inter-lineage spread masks 4 subclusters at depth 0; iterative subspace refinement resolves all 5 strictly (> single-level) with perm/rot/zero-pad/4x-copy invariance."""
+    from rheon import Rheon
+    from rheon.gaps import _groups_level
+
+    rng = np.random.default_rng(2026)
+    x_lin0 = rng.standard_normal((1200, 40)) * 8.0
+    x_lin0[:, 0] -= 80.0
+    sub_parts = []
+    for k in range(4):
+        xk = rng.standard_normal((80, 40)) * 0.25
+        xk[:, 0] += 80.0
+        xk[:, 1 + k] += 1.8
+        sub_parts.append(xk)
+    X = np.vstack([x_lin0, *sub_parts])
+
+    p = project(X)
+    g_single = _groups_level(p)
+    g_iter = groups(p)
+    assert g_single.likely().max() + 1 < 5
+    assert g_iter.likely().max() + 1 == 5
+    assert g_iter.leaves > g_single.leaves
+
+    # Verify strict ultrametric monotonicity & parent-after-children topological order
+    m_lf = g_iter.leaves
+    assert np.all(np.diff(g_iter.way) <= 0.0)
+    for q in range(len(g_iter.way)):
+        lu, ru = int(g_iter.left[q]), int(g_iter.right[q])
+        assert 0 <= lu < ru < m_lf + q
+        if lu >= m_lf:
+            assert g_iter.way[q] <= g_iter.way[lu - m_lf] + 1e-15
+        if ru >= m_lf:
+            assert g_iter.way[q] <= g_iter.way[ru - m_lf] + 1e-15
+
+    m = Rheon("cpu", random_state=0).fit(X)
+    assert m.abstained_ is True
+    assert m.support_["groups"] == 5
+
+    perm = rng.permutation(len(X))
+    q_orth, _ = np.linalg.qr(rng.standard_normal((40, 40)))
+    m_pr = Rheon("cpu", random_state=0).fit((X[perm]) @ q_orth)
+    assert m_pr.abstained_ is True
+    assert m_pr.support_["groups"] == 5
+    np.testing.assert_allclose(m_pr.evidence_, m.evidence_[perm], rtol=0, atol=1e-12)
+
+    m_pad = Rheon("cpu", random_state=0).fit(np.hstack([X, np.zeros((len(X), 16))]))
+    np.testing.assert_allclose(m_pad.evidence_, m.evidence_, rtol=0, atol=1e-12)
+
+    m_4x = Rheon("cpu", random_state=0).fit(np.repeat(X, 4, axis=0))
+    assert m_4x.abstained_ is True
+    np.testing.assert_allclose(m_4x.evidence_[::4], m.evidence_, rtol=0, atol=1e-12)
+
+
+def test_subspace_refinement_depth2_asymmetric_visits_alignment(monkeypatch):
+    """Mutant-killing test: at depth >= 2 with non-uniform visit multiplicities, visits stay exactly aligned to sub_p.order (no scrambling across sibling subclusters)."""
+    import rheon.gaps as gp
+    from rheon.locations import locations
+
+    rng = np.random.default_rng(42)
+    D = 40
+    X_A = rng.standard_normal((600, D)) * 8.0
+    X_A[:, 0] -= 80.0
+    X_B1 = rng.standard_normal((300, D)) * 2.5
+    X_B1[:, 0] += 80.0
+    X_B1[:, 1] -= 20.0
+    sub_b2 = []
+    for dx2, dx3 in [(1.8, 0.0), (-1.8, 0.0), (0.0, 1.8), (0.0, -1.8)]:
+        pts = rng.standard_normal((50, D)) * 0.25
+        pts[:, 0] = 80.0
+        pts[:, 1] = 20.0
+        pts[:, 2] += dx2
+        pts[:, 3] += dx3
+        sub_b2.append(pts)
+    X_u = np.vstack([*sub_b2, X_B1, X_A])
+    mult = np.ones(len(X_u), dtype=int)
+    mult[:50] = 5  # ONLY subcluster 0 (50 unique sites) carries visit multiplicity 5
+    X_exp = np.repeat(X_u, mult, axis=0)
+
+    n50_visits = []
+    orig_p = gp.project
+
+    def spy_project(x, *, visits=None, device="cpu"):
+        if len(x) == 50 and visits is not None:
+            n50_visits.append({int(k): int(v) for k, v in zip(*np.unique(visits, return_counts=True))})
+        return orig_p(x, visits=visits, device=device)
+
+    monkeypatch.setattr(gp, "project", spy_project)
+    pop = orig_p(X_exp)
+    pl, im, _ = locations(X_exp, pop)
+    g = gp.groups(pl, visits=np.bincount(im)[pl.order])
+    assert g.likely().max() + 1 >= 6
+    assert len(n50_visits) == 4
+    assert sorted(n50_visits, key=lambda d: sorted(d.items())) == [{1: 50}, {1: 50}, {1: 50}, {5: 50}]
+
+
+def test_subspace_refinement_preserves_connected_trajectory_beside_static_cluster():
+    """Mutant-killing test: maximal likely() subtree refinement never severs a connected (way >= 0.5) trajectory sitting beside a large static cluster."""
+    from rheon import Rheon
+
+    rng = np.random.default_rng(7)
+    D = 40
+    # 3,500-cell static niche at x0=-18
+    X_stat = rng.standard_normal((3500, D)) * 0.9
+    X_stat[:, 0] -= 18.0
+    # 1,240-cell curved trajectory (2 Gaussian density bumps + 240-cell bridge) at x0=+18 with an orthogonal 60-cell sub-state in bump 1
+    t_b1 = np.clip(rng.normal(0.15, 0.06, 500), 0.0, 1.0)
+    t_br = rng.uniform(0.18, 0.82, 240)
+    t_b2 = np.clip(rng.normal(0.85, 0.06, 500), 0.0, 1.0)
+    t_all = np.concatenate([t_b1, t_br, t_b2])
+    X_traj = rng.standard_normal((len(t_all), D)) * 0.35
+    X_traj[:, 0] += 18.0
+    X_traj[:, 1] += 8.0 * np.cos(np.pi * t_all)
+    X_traj[:, 2] += 8.0 * np.sin(np.pi * t_all)
+    X_traj[:60, 3] += 3.2
+    # 4 ambient doublet cells keep ncomp == 1
+    u_dbl = np.linspace(0.2, 0.8, 4)
+    X_dbl = rng.standard_normal((4, D)) * 0.2
+    X_dbl[:, 0] = -18.0 + 36.0 * u_dbl
+    X = np.vstack([X_stat, X_traj, X_dbl])
+
+    m = Rheon("cpu", random_state=0).fit(X)
+    assert m.abstained_ is False
+    assert float(m.support_["bits"]) > 2.5
+    traj_ev = m.evidence_[3500:3500 + len(t_all)]
+    assert float(np.mean(traj_ev >= 1.0)) > 0.90

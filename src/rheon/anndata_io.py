@@ -157,27 +157,50 @@ def embed_anndata(
       - `adata.obsm['rheon_velocity_umap']` (if `embedding_key` is in `adata.obsm`)
       - `adata.uns['rheon']` (HDF5-serializable topology summary including `orientation_identifiable` and `circulation_identifiable`, roots, terminals, branchpoints, branch graph)
     """
-    from ._pbx import PbxReader, _fit_pbx_pca, _gene_keys, _prepare_counts_for_null, is_pbx_source
+    from contextlib import nullcontext
+    from ._pbx import (
+        PbxReader,
+        _fit_pbx_pca,
+        _gene_keys,
+        _latent_basis_fingerprint,
+        _prepare_counts_for_null,
+        is_pbx_source,
+    )
 
     pbx_counts = None
+    _pbx_embed_state = None
     if is_pbx_source(adata):
-        with PbxReader(adata) as _pbx_r:
+        _pbx_ctx = nullcontext(adata) if isinstance(adata, PbxReader) else PbxReader(adata)
+        with _pbx_ctx as _pbx_r:
             ad = _pbx_r.to_anndata(load_counts=True)
             if use_rep == "X_pca" and "X_pca" not in ad.obsm and "X_latent" in ad.obsm:
                 use_rep = "X_latent"
-            _pbx_csr = _pbx_r.read_counts_csr()
-            if use_rep not in ad.obsm:
-                _X_pbx, _ = _fit_pbx_pca(
-                    _pbx_csr,
-                    _gene_keys(_pbx_r),
-                    is_counts=_pbx_r.has_counts_matrix,
-                    is_proteomics=(_pbx_r.modality == "proteomics"),
-                    random_state=random_state,
-                    gene_names=_pbx_r.gene_names(),
-                )
-                ad.obsm[use_rep] = _X_pbx
-            if _pbx_r.has_counts_matrix:
-                pbx_counts = _prepare_counts_for_null(_pbx_csr, has_counts=True)
+            if use_rep in ad.obsm and use_rep == "X_latent":
+                _lat_arr = np.asarray(ad.obsm[use_rep])
+                _pbx_embed_state = {
+                    "mode": "latent",
+                    "dim": int(_lat_arr.shape[1]),
+                    "latent_fingerprint": _latent_basis_fingerprint(_pbx_r),
+                }
+            if use_rep not in ad.obsm or _pbx_r.has_counts_matrix:
+                if _pbx_r.modality == "proteomics":
+                    _dense = np.asarray(ad.X, dtype=np.float32)
+                    _ri, _ci = np.nonzero(~np.isnan(_dense))
+                    _pbx_csr = sp.csr_matrix((_dense[_ri, _ci], (_ri, _ci)), shape=_dense.shape)
+                else:
+                    _pbx_csr = ad.X.tocsr() if sp.issparse(ad.X) else sp.csr_matrix(ad.X)
+                if use_rep not in ad.obsm:
+                    _X_pbx, _pbx_embed_state = _fit_pbx_pca(
+                        _pbx_csr,
+                        _gene_keys(_pbx_r),
+                        is_counts=_pbx_r.has_counts_matrix,
+                        is_proteomics=(_pbx_r.modality == "proteomics"),
+                        random_state=random_state,
+                        gene_names=_pbx_r.gene_names(),
+                    )
+                    ad.obsm[use_rep] = _X_pbx
+                if _pbx_r.has_counts_matrix:
+                    pbx_counts = _prepare_counts_for_null(_pbx_csr, has_counts=True)
     else:
         ad = adata.copy() if copy else adata
 
@@ -271,6 +294,8 @@ def embed_anndata(
         counts=counts,
         root=root_arg,
     )
+    if _pbx_embed_state is not None:
+        model._pbx_embed_ = _pbx_embed_state
 
     if getattr(ad, "isbacked", False) and getattr(ad.file, "_filemode", "r") == "r":
         return ad, model

@@ -272,7 +272,7 @@ def test_counts_null_and_resolved_audit_invariants():
     assert _is_depth_split_single_group(Z2, resolve_counts_matrix(sp.csr_matrix(C2_z), warn=False), row_group=y2) is False
 
 
-def test_v0180_rc2_resolved_od_rotation_and_bbp_c_left2_exact():
+def test_v0180_resolved_od_rotation_and_bbp_c_left2_exact():
     """Mutant-proof test for O(d)-invariant MP d_amb ([X, 0..0] @ Q) and true BBP left cell-score overlap c_left2."""
     from rheon.geometry import project
 
@@ -321,7 +321,7 @@ def test_v0180_rc2_resolved_od_rotation_and_bbp_c_left2_exact():
         assert abs(c_left_true - emp_u2) < 0.08
 
 
-def test_v0180_rc2_homogeneity_preserves_multitype_poisson_binary_and_uncoupled():
+def test_v0180_homogeneity_preserves_multitype_poisson_binary_and_uncoupled():
     """Mutant-proof test for SNR<1 compositional homogeneity (Poisson + binary_01) and chi2 Welch-Satterthwaite tail."""
     from scipy import sparse as _sp
     from sklearn.decomposition import PCA
@@ -370,7 +370,7 @@ def test_v0180_rc2_homogeneity_preserves_multitype_poisson_binary_and_uncoupled(
         assert float(np.max(np.abs(mu_wc.root_distance_ - mu_nc.root_distance_))) == 0.0
 
 
-def test_v0180_rc3_homogeneity_skipped_on_active_unrooted_and_binary_bounded_ram(monkeypatch):
+def test_v0180_homogeneity_skipped_on_active_unrooted_and_binary_bounded_ram(monkeypatch):
     """Mutant-proof test: 0 homogeneity calls on active/unrooted fits + <50 MB tracemalloc on 4000x3000 sparse binary CSR."""
     import tracemalloc
     from scipy import sparse as _sp
@@ -428,7 +428,7 @@ def test_v0180_rc3_homogeneity_skipped_on_active_unrooted_and_binary_bounded_ram
     assert peak < 50 * 1024 * 1024, f"Sparse binary homogeneity peak RAM too high: {peak / (1024 * 1024):.1f} MB"
 
 
-def test_v0180_rc3_sparse_marker_two_type_mixtures_never_whitened():
+def test_v0180_sparse_marker_two_type_mixtures_never_whitened():
     """Mutant-proof test: sparse-marker 2-cell-type mixtures (g=5k/20k, equal or unequal depth) keep AUROC >= 0.995 (rd_diff == 0 at equal depth)."""
     from scipy import sparse as _sp
     from sklearn.decomposition import PCA
@@ -621,14 +621,14 @@ def test_midpoint_and_offcenter_potency_stem_and_noise_neutral():
     assert m_nz.orientation_identifiable_ is False
 
 
-def test_v0190_rc2_single_type_4096_no_postselection_blowup_and_per_group_bio_guard():
+def test_v0190_multigroup_homogeneity_4096_and_per_group_bio_guard():
     """Mutant-proof P0-2 regressions: (a) post-selection shot-noise split on a single homogeneous Poisson cloud still whitens as 1 group; (b) genuine within-arm biological progression correlated with depth is preserved bit-for-bit."""
     from scipy import sparse as _sp
     from sklearn.metrics import roc_auc_score
     from rheon.counts_null import _whiten_multigroup_compositional_null, resolve_counts_matrix
 
     # (a) Single homogeneous 10x-depth-split Poisson cloud partitioned along its top shot-noise PCA axis
-    # (exact post-selection double-dipping that fractured _cochran_merge_static_groups on RC1!):
+    # (exact post-selection double-dipping that fractured _cochran_merge_static_groups without component-wide guard):
     rng = np.random.default_rng(4096)
     n, g = 1000, 120
     p = rng.dirichlet(np.full(g, 0.5))
@@ -650,7 +650,7 @@ def test_v0190_rc2_single_type_4096_no_postselection_blowup_and_per_group_bio_gu
     assert au <= 0.58, f"Post-selection split prevented single-group whitening: AUROC={au:.4f}"
 
     # (b) Two-arm mixture where arm 0 has genuine gene progression correlated with depth:
-    # per-group homogeneity guard must leave arm 0 bit-for-bit untouched (vs RC1 destroying it!).
+    # per-group homogeneity guard must leave arm 0 bit-for-bit untouched (preserving the arm!).
     rng2 = np.random.default_rng(771)
     g2, n_arm = 80, 160
     t_a = np.linspace(0.0, 1.0, n_arm)
@@ -665,12 +665,12 @@ def test_v0190_rc2_single_type_4096_no_postselection_blowup_and_per_group_bio_gu
     u2, s2, _ = np.linalg.svd(Xl2, full_matrices=False)
     Xp2 = u2[:, :12] * s2[:12]
     arm_grp = np.r_[np.zeros(n_arm, dtype=np.int64), np.ones(n_arm, dtype=np.int64)]
-    rc2 = resolve_counts_matrix(_sp.csr_matrix(C_ab), 2 * n_arm)
-    Xw2 = _whiten_multigroup_compositional_null(Xp2, rc2, arm_grp, device="cpu")
+    rc_ab = resolve_counts_matrix(_sp.csr_matrix(C_ab), 2 * n_arm)
+    Xw2 = _whiten_multigroup_compositional_null(Xp2, rc_ab, arm_grp, device="cpu")
     assert float(np.max(np.abs(Xw2[:n_arm] - Xp2[:n_arm]))) == 0.0, "Arm 0 biological progression was erroneously whitened!"
 
 
-def test_v0190_rc2_duplicate_row_multicomponent_whitener_basis_and_root_invariance():
+def test_v0190_duplicate_row_multicomponent_whitener_basis_and_root_invariance():
     """Mutant-proof P1-1 & P1-3 regressions: (a) duplicate rows in multi-component whitening keep exact basis; (b) root= NEVER mutates support_ or evidence_ or static_reason."""
     from scipy import sparse as _sp
 
@@ -716,7 +716,7 @@ def test_v0190_rc2_duplicate_row_multicomponent_whitener_basis_and_root_invarian
         p_glob = project(X, device="cpu")
         q_glob = p_glob.transform(X[:n0])
         q_w = w.transform_queries(q_glob)
-        # Re-whitened training points must stay tightly aligned with site_whitened (rel err < 0.12, vs 0.29 on RC1!)
+        # Re-whitened training points must stay tightly aligned with site_whitened (rel err < 0.12, without basis mismatch)
         # Match rows of X[:n0] to unique sites in m_rt._projection
         assert np.all(np.isfinite(q_w))
         # Also verify comp_centers[0] equals the deduplicated site mean of Z0 (NOT shifted toward dup_X!)
@@ -725,3 +725,29 @@ def test_v0190_rc2_duplicate_row_multicomponent_whitener_basis_and_root_invarian
         d_dedup = min(float(np.linalg.norm(cc - mean_dedup)) for cc in w.comp_centers)
         d_dups = min(float(np.linalg.norm(cc - mean_with_dups)) for cc in w.comp_centers)
         assert d_dedup < 1e-10 and d_dedup < d_dups
+
+
+def test_v0200_single_type_wide_depth_isotropic_rms_whitening():
+    """Mutant-killing test: single-type Poisson clouds across wide log-normal depth (dv=1.0) whiten cleanly (AUROC <= 0.56 on fitted & unseen transform, vs 0.73+ with cov_glob contamination)."""
+    from sklearn.metrics import roc_auc_score
+    import rheon
+
+    for sd in (9100, 9101, 9102):
+        r = np.random.default_rng(sd)
+        g = 600
+        base = r.normal(0.0, 1.0, g)
+        P = np.exp(base)
+        P /= P.sum()
+        X_cnt = r.poisson(P[None, :] * 2000.0 * np.exp(1.0 * r.standard_normal((1600, 1)))).astype(float)
+        X_cnt[X_cnt.sum(1) == 0, 0] = 1.0
+        d = X_cnt.sum(1)
+        L = np.log1p(X_cnt / d[:, None] * 1e4)
+        L -= L.mean(0)
+        u, s, _ = np.linalg.svd(L, full_matrices=False)
+        Z = u[:, :20] * s[:20]
+        m = rheon.Rheon(device="cpu", random_state=0).fit(Z[:1200], root=0, counts=X_cnt[:1200])
+        assert m.abstained_ is True
+        a_fit = roc_auc_score(d[:1200] > np.median(d[:1200]), m.root_distance_)
+        a_new = roc_auc_score(d[1200:] > np.median(d[1200:]), m.transform(Z[1200:])["root_distance"])
+        assert max(a_fit, 1.0 - a_fit) <= 0.56
+        assert max(a_new, 1.0 - a_new) <= 0.58

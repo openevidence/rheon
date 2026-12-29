@@ -63,7 +63,7 @@ def test_retained_cuts(pool, cp, monkeypatch):
 
     monkeypatch.setattr(_mesh, '_forest', reject)
     check()
-    assert seen == [len(x)]
+    assert seen and seen[0] == len(x) and all(0 < s <= len(x) for s in seen)
 
 
 @pytest.mark.parametrize('where', ['cpu', 'cuda'])

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -286,7 +287,9 @@ class PbxReader:
                 raise PbxError(f"Unsupported PBX version {self.version} (expected {VERSION})")
             if self.n_cells < 0 or self.n_genes < 0 or self.n_cells > _MAX_CSR_INDEX or self.n_genes > _MAX_CSR_INDEX:
                 raise PbxError(f"Invalid PBX matrix shape ({self.n_cells}, {self.n_genes})")
+            self._header_crc32 = int(h[13])
             dir_offset, dir_length, dir_raw, dir_crc = int(h[6]), int(h[7]), int(h[8]), int(h[9])
+            self._dir_crc32 = dir_crc
             self.data_offset, self.file_length, self.front_length = int(h[10]), int(h[11]), int(h[12])
             if self.file_length < HEADER_LENGTH or self.data_offset > self.file_length:
                 raise PbxError(f"Invalid PBX header offsets: data_offset={self.data_offset}, file_length={self.file_length}")
@@ -963,6 +966,25 @@ def _resolve_pbx_vector(reader: PbxReader, spec: Any, row_idx: np.ndarray | None
     raise ValueError(f"Column {spec!r} not found in .pbx cell blocks (available: {reader.cell_columns})")
 
 
+def _latent_basis_fingerprint(reader: PbxReader) -> str:
+    """Deterministic fingerprint of a `.pbx` file's `cell/latent` coordinate basis."""
+    blk = reader.blocks.get("latent") or reader.blocks.get("cell/latent") or {}
+    for key in ("basis_id", "latent_basis_id"):
+        val = blk.get(key) or reader.meta.get(key)
+        if val:
+            return f"basis:{val}"
+    payload = {
+        "header_crc32": getattr(reader, "_header_crc32", None),
+        "dir_crc32": getattr(reader, "_dir_crc32", None),
+        "n_cells": reader.n_cells,
+        "n_genes": reader.n_genes,
+        "block": blk,
+        "dataset_id": reader.meta.get("dataset_id") or reader.meta.get("accession"),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def extract_pbx_inputs(
     source: Any,
     *,
@@ -988,7 +1010,11 @@ def extract_pbx_inputs(
 
         if lat is not None:
             X = np.asarray(lat if row_idx is None else lat[row_idx], dtype=np.float64)
-            embed_state = {"mode": "latent", "dim": int(X.shape[1])}
+            embed_state = {
+                "mode": "latent",
+                "dim": int(X.shape[1]),
+                "latent_fingerprint": _latent_basis_fingerprint(reader),
+            }
         else:
             assert counts_csr is not None
             X, embed_state = _fit_pbx_pca(
@@ -1031,6 +1057,19 @@ def extract_pbx_query(
         if lat is None:
             raise ValueError(
                 "Query .pbx file has no `latent` block, while the fitted Rheon model expects latent coordinates."
+            )
+        if embed_state is None or mode != "latent" or not embed_state.get("latent_fingerprint"):
+            raise ValueError(
+                "Cannot map a `.pbx` file's `latent` embedding onto a model that was not fitted with a "
+                "verified `.pbx` latent basis fingerprint. Fit directly on a `.pbx` source (or gene-aligned counts) "
+                "so the query basis can be verified."
+            )
+        fit_fp = embed_state["latent_fingerprint"]
+        if _latent_basis_fingerprint(reader) != fit_fp:
+            raise ValueError(
+                "Query .pbx file carries an independent `latent` embedding from a different file "
+                "whose coordinate basis is not aligned with the fitted .pbx file's `latent` space. "
+                "Fit and transform from gene-aligned counts (or align both latent embeddings into a shared basis first)."
             )
         return np.asarray(lat if row_idx is None else lat[row_idx], dtype=np.float64)
     finally:

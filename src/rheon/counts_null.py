@@ -1669,7 +1669,7 @@ def _whiten_compositional_null(
     return_model: bool = False,
     alpha_gate: float = 0.001,
 ):
-    """Conditional mean and Trace-Scaled Ledoit-Wolf optimal-transport recoloring along observed log-exposure."""
+    """Conditional mean and isotropic within-depth residual RMS whitening along observed log-exposure."""
     X = np.asarray(X_sub, dtype=np.float64)
     n, d = X.shape
 
@@ -1760,7 +1760,6 @@ def _whiten_compositional_null(
     Xw0 = X0 * np.sqrt(w_mult)[:, None]
     m_dof = max(n_base - 1.0, 2.0)
     tr_x = float(np.sum(Xw0 * Xw0))
-    gx = Xw0.T @ Xw0
     if tr_x <= 1e-30 or m_dof <= 3.0:
         return _unchanged()
     sq_norm = np.sum(X0 * X0, axis=1)
@@ -1825,13 +1824,9 @@ def _whiten_compositional_null(
     knots_arr = np.asarray(knots, dtype=np.float64)
     m_knots = len(knots_arr)
 
-    cov_glob = 0.5 * (gx + gx.T) / max(1.0 - float(w_mult @ w_mult), tiny_f)
-    tr_glob = max(float(np.trace(cov_glob)), tiny_f)
-    evals_g, evecs_g = eigh(cov_glob)
-    sqrt_glob = (evecs_g * np.sqrt(np.maximum(evals_g, 0.0))[None, :]) @ evecs_g.T
-
     mus = np.empty((m_knots, d), dtype=np.float64)
-    inv_sqrts = np.empty((m_knots, d, d), dtype=np.float64)
+    w_knots = []
+    n_effs = np.empty(m_knots, dtype=np.float64)
     for k, g_val in enumerate(knots_arr):
         if 0 < k < m_knots - 1:
             local_gap = min(g_val - float(knots_arr[k - 1]), float(knots_arr[k + 1]) - g_val)
@@ -1845,21 +1840,9 @@ def _whiten_compositional_null(
         w_comb = w_mult * w_kern
         w_sum = float(np.sum(w_comb))
         w = w_comb / max(w_sum, tiny_f)
-        n_eff = (w_sum * w_sum) / max(float(np.dot(w_comb, w_comb)), tiny_f)
-        mu_k = w @ Xc
-        mus[k] = mu_k
-        dx = Xc - mu_k
-        cov_loc = (dx * w[:, None]).T @ dx
-        sh_tr = min(1.0, 1.0 / max(n_eff, 1.0))
-        tr_loc = (1.0 - sh_tr) * float(np.trace(cov_loc)) + sh_tr * tr_glob
-        scale_tr = max(tr_loc / tr_glob, 1e-6)
-        shrink = min(1.0, float(d) / max(n_eff, 1.0))
-        cov_k = (1.0 - shrink) * cov_loc + shrink * (scale_tr * cov_glob)
-        cov_k = 0.5 * (cov_k + cov_k.T)
-        evals, evecs = eigh(cov_k)
-        ev_floor = max(m_sites, d) * eps_f * max(float(evals[-1]), 0.0)
-        inv_s = np.where(evals > ev_floor, 1.0 / np.sqrt(np.maximum(evals, tiny_f)), 0.0)
-        inv_sqrts[k] = ((evecs * inv_s[None, :]) @ evecs.T) @ sqrt_glob
+        w_knots.append(w)
+        n_effs[k] = (w_sum * w_sum) / max(float(np.dot(w_comb, w_comb)), tiny_f)
+        mus[k] = w @ Xc
 
     idx1 = np.clip(np.searchsorted(knots_arr, ell, side="right"), 1, m_knots - 1)
     idx0 = idx1 - 1
@@ -1867,6 +1850,25 @@ def _whiten_compositional_null(
     frac_k = np.clip((ell - knots_arr[idx0]) / denom_k, 0.0, 1.0)[:, None]
     mu_i = (1.0 - frac_k) * mus[idx0] + frac_k * mus[idx1]
     dx_all = Xc - mu_i
+    tr_res = max(float(np.sum((dx_all * np.sqrt(w_mult)[:, None]) ** 2)), tiny_f)
+    rms_res = float(np.sqrt(tr_res / max(float(d), 1.0)))
+    eye_d = np.eye(d, dtype=np.float64)
+
+    inv_sqrts = np.empty((m_knots, d, d), dtype=np.float64)
+    for k in range(m_knots):
+        w = w_knots[k]
+        n_eff = float(n_effs[k])
+        dx = Xc - mus[k]
+        cov_loc = (dx * w[:, None]).T @ dx
+        sh_tr = min(1.0, 1.0 / max(n_eff, 1.0))
+        tr_loc = max((1.0 - sh_tr) * float(np.trace(cov_loc)) + sh_tr * tr_res, tiny_f)
+        shrink = min(1.0, float(d) / max(n_eff, 1.0))
+        cov_k = (1.0 - shrink) * cov_loc + shrink * ((tr_loc / max(float(d), 1.0)) * eye_d)
+        cov_k = 0.5 * (cov_k + cov_k.T)
+        evals, evecs = eigh(cov_k)
+        ev_floor = max(m_sites, d) * eps_f * max(float(evals[-1]), 0.0)
+        inv_s = np.where(evals > ev_floor, rms_res / np.sqrt(np.maximum(evals, tiny_f)), 0.0)
+        inv_sqrts[k] = (evecs * inv_s[None, :]) @ evecs.T
     out_c = np.empty_like(Xc)
     for k in range(m_knots - 1):
         sel = np.flatnonzero(idx0 == k)

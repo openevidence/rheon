@@ -1,5 +1,187 @@
 # Changelog
 
+## v0.20.0 (2026-12-29)
+
+### Added
+- **Zero-constant iterative subspace refinement in `groups()` (`src/rheon/gaps.py`, `src/rheon/model.py`, `src/rheon/support.py`):** Re-projects each maximal connected `likely()` (`way >= 0.5`) subtree into its own local subspace via `project()` whenever multiple lineages emerge, preserving unsplit `way >= 0.5` internal subtrees verbatim, aligning site visit multiplicities to `sub_p.order` at depth >= 2, and building/immediately releasing GPU `Contacts.shared` at depth >= 1 (`0` new floating-point or tuning constants).
+  - Eliminates `96,074 -> 0` false-active cells across mouse retina (P14) (`44.8k`: `42,339 -> 0`, `0.7612` bits, `1.48×` faster, `-33%` RAM) and adult fly brain (`56.9k`: `53,735 -> 0`, `0.9683` bits, `1.19×` faster) without `counts=`.
+  - Reduces adult `pbmc68k` active cells by `39%` (`50,895 -> 30,972`, `1.31×` faster; still active, `1.2355 -> 1.2791` bits), slashes `duo_zhengmix8eq` from `0.9851 -> 0.2726` bits (`1.77×` faster), and keeps `14/15` SRA developmental tissues active, ten of them unchanged.
+- **Exact isotropic within-depth RMS compositional whitening (`src/rheon/counts_null.py`):** Removes global depth-shift covariance `cov_glob` contamination in `_whiten_compositional_null()`, shrinking local depth covariances toward trace-scaled isotropic residuals and rescaling by pooled within-depth residual RMS.
+  - Fixes wide-depth single-type (`K = 1`: `dv = 0.3 / 0.6 / 1.0` fitted `0.5969 / 0.6190 / 0.7320 -> 0.5070 / 0.5061 / 0.5132`, unseen `0.8374 / 0.7159 / 0.5827 -> 0.5302 / 0.5250 / 0.5318`) and multi-type (`K = 2, 4, 8` `dv = 1.0`: `0.7756 / 0.8503 / 0.8871 -> 0.5108 / 0.5146 / 0.5216`) depth leakage.
+  - Cuts real single-type FACS unseen `transform()` max depth AUROC (`0.6460 -> 0.5849` CD19 B, `0.7187 -> 0.5766` Jurkat) and raises the lowest separation among `10` pairs of sorted blood types (`0.9967 -> 0.9978`).
+- **Deterministic `.pbx` `cell/latent` basis fingerprinting & `embed_anndata` cleanup (`src/rheon/_pbx.py`, `src/rheon/anndata_io.py`):** Persists a zero-pickle SHA-256 `latent_fingerprint` in `_pbx_embed_` and raises `ValueError` on unaligned cross-file `.pbx` `cell/latent` `transform()` (`12/12` cross-file real `.pbx` pairs refused; same-file and gene-aligned count `.pbx` transforms unchanged). `embed_anndata()` also accepts an already-open `PbxReader` without closing it and avoids reading counts twice.
+
+### Known tradeoffs
+- Iterative subspace refinement adds CPU runtime on active multi-lineage datasets (`*C. elegans* 89.7k` `145.99 -> 233.04 s` on 8 vCPU, `KMNIST 60k` `115.73 -> 148.63 s`, `Open-37` mean `0.69 -> 0.78 s`; GPU delta `+2.1–5.3 s` on H100/L4) and slightly shifts `dyn_syn_prosstt_tree_1` (`Open-38 pt 0.7207 -> 0.7199`, `n=13` 0.5-fill `0.9033 -> 0.8977`, exact fate counts unchanged).
+- Four of the `14` active developmental tissues lose cells and end states: crypt `SRR21615041` `11,521 -> 8,819` cells, `12 -> 8` end states; crypt `SRR37040450` `8,340 -> 8,231` cells, `6 -> 5` end states; testis `SRR35977013` `31,822 -> 30,861` cells, `15 -> 14` end states; thymus `SRR28773623` `11,125 -> 10,327` cells, `13 -> 10` end states.
+- In fitted single-type cells (`12` draws) the gain is smaller: Jurkat `0.5325 -> 0.5178` mean, `0.5687 -> 0.5434` max, while CD19 B cells rise slightly, `0.5338 -> 0.5368` mean, `0.5728 -> 0.5875` max. In 4-type mixes with a central root the fitted probe rises `0.6412 -> 0.6469`, and the lowest separation in simulated mixes of `2` to `8` types goes from `1.000` to `0.989`.
+- Adult blood still registers active variance: `pbmc68k` without `counts=` (`30,972` active), mature blood `ERR15405343` with `counts=` (`12,480` active), and `zheng_K3` with or without them (`1.921` bits).
+
+### Paired benchmarks (`v0.19.0` vs `v0.20.0`, matched hardware)
+
+### Scaling and memory (isolated subprocess per run, 3 alternating pairs unless noted)
+
+| Workload | v0.19.0 wall (s) | v0.20.0 wall (s) | Speedup | v0.19.0 Host / VRAM (GiB) | v0.20.0 Host / VRAM (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open-37 mean (CPU 4 vCPU) | 0.69 | 0.78 | 0.88× | 0.75 | 0.75 |
+| Open-37 median (CPU 4 vCPU) | 0.44 | 0.48 | 0.91× | 0.75 | 0.75 |
+| 100×100 lattice (CPU 4 vCPU) | 2.67 | 2.92 | 0.91× | 0.30 | 0.30 |
+| 30-cluster 50k (CPU 4 vCPU) | 15.21 | 14.47 | 1.05× | 0.70 | 0.71 |
+| C. elegans 89.7k (CPU 4 vCPU, 1 pair) | 188.73 | 300.26 | 0.63× | 2.09 | 2.25 |
+| 2k × 2k Poisson L=2000 (CPU 4 vCPU) | 0.47 | 0.44 | 1.05× | 0.52 | 0.52 |
+| 2k × 2k unlogged norm (CPU 4 vCPU) | 0.51 | 0.52 | 0.98× | 0.51 | 0.51 |
+| 10k × 1k thinning null (CPU 4 vCPU) | 2.67 | 2.74 | 0.98× | 0.69 | 0.69 |
+| 30k × 300 binary depth (CPU 4 vCPU) | 32.35 | 33.94 | 0.95× | 1.15 | 1.08 |
+| Eight sorted blood types 4.0k (CPU 4 vCPU) | 5.37 | 3.03 | 1.77× | 0.32 | 0.30 |
+| 20k helix (CPU 8 vCPU) | 12.19 | 12.37 | 0.98× | 0.46 | 0.46 |
+| 50k helix (CPU 8 vCPU) | 28.91 | 33.96 | 0.85× | 0.84 | 0.85 |
+| pbmc68k 68.6k × 50 (CPU 8 vCPU) | 143.04 | 109.44 | 1.31× | 1.58 | 1.90 |
+| davie57 56.9k × 50 (CPU 8 vCPU) | 148.93 | 124.82 | 1.19× | 1.64 | 1.67 |
+| kmnist 60k × 50 (CPU 8 vCPU) | 115.73 | 148.63 | 0.78× | 1.77 | 1.65 |
+| C. elegans 89.7k (CPU 8 vCPU) | 145.99 | 233.04 | 0.63× | 2.46 | 2.61 |
+| Retina 44.8k × 50 (CPU 8 vCPU) | 89.03 | 60.34 | 1.48× | 1.71 | 1.14 |
+| 200k helix (H100 CuPy) | 3.84 | 3.66 | 1.05× | 2.78 / 1.76 | 2.77 / 1.76 |
+| 1M helix (H100 CuPy) | 19.33 | 19.40 | 1.00× | 3.57 / 5.78 | 3.56 / 5.78 |
+| 2M helix (H100 CuPy) | 57.00 | 54.91 | 1.04× | 4.50 / 12.15 | 4.51 / 12.15 |
+| 200k fork (H100 CuPy) | 4.68 | 4.71 | 0.99× | 2.78 / 1.80 | 2.78 / 1.80 |
+| 1M fork (H100 CuPy) | 29.56 | 29.78 | 0.99× | 3.57 / 6.15 | 3.57 / 6.15 |
+| 300k disc null (H100 CuPy) | 4.39 | 4.33 | 1.01× | 2.65 / 2.30 | 2.64 / 2.30 |
+| C. elegans 89.7k (H100 CuPy) | 9.93 | 12.05 | 0.82× | 2.91 / 1.55 | 2.82 / 1.61 |
+| 200k helix (H100 PyTorch) | 8.00 | 7.87 | 1.02× | 5.79 / 2.29 | 5.79 / 2.29 |
+| 1M helix (H100 PyTorch) | 25.44 | 25.35 | 1.00× | 6.59 / 7.16 | 6.59 / 7.16 |
+| 2M helix (H100 PyTorch, 1 pair) | 63.43 | 56.67 | 1.12× | 7.57 / 14.46 | 7.63 / 14.46 |
+| 200k fork (H100 PyTorch) | 8.96 | 9.10 | 0.98× | 5.78 / 2.42 | 5.78 / 2.42 |
+| 1M fork (H100 PyTorch) | 34.90 | 34.41 | 1.01× | 6.60 / 7.64 | 6.61 / 7.64 |
+| 300k disc null (H100 PyTorch) | 8.70 | 8.85 | 0.98× | 5.67 / 3.11 | 5.67 / 3.11 |
+| C. elegans 89.7k (H100 PyTorch) | 19.08 | 21.65 | 0.88× | 5.89 / 1.90 | 5.88 / 1.99 |
+| C. elegans 89.7k (L4 CuPy) | 22.56 | 27.85 | 0.81× | 2.78 / 0.76 | 2.70 / 0.82 |
+| 300k disc + 1k outliers (L4 CuPy, VRAM not recorded) | 23.74 | 25.56 | 0.93× | 2.05 | 2.05 |
+| C. elegans 89.7k (L4 PyTorch) | 35.02 | 38.29 | 0.91× | 5.68 / 0.93 | 5.70 / 1.02 |
+
+### Accuracy and topology (Open-38 & synthetic trees)
+
+| Benchmark metric | v0.19.0 | v0.20.0 | Delta |
+| --- | ---: | ---: | ---: |
+| Open-38: pseudotime Spearman (0-fill) | 0.7207 | 0.7199 | -0.0008 |
+| Open-38 Real-20: pseudotime Spearman (0-fill) | 0.6472 | 0.6472 | 0.0000 |
+| Open-38 Syn-18: pseudotime Spearman (0-fill) | 0.8024 | 0.8007 | -0.0017 |
+| Open-38: root-distance Spearman (argmin) | 0.7755 | 0.7755 | 0.0000 |
+| Open-38 Real-20: root-distance Spearman (argmin) | 0.6721 | 0.6721 | 0.0000 |
+| Open-38 Syn-18: root-distance Spearman (argmin) | 0.8903 | 0.8903 | 0.0000 |
+| Open-38: root-distance Spearman (medoid) | 0.7937 | 0.7937 | 0.0000 |
+| Open-38: root-distance Spearman (5 random roots) | 0.7725 | 0.7725 | 0.0000 |
+| Open-38: pairwise distance correlation | 0.5758 | 0.5758 | 0.0000 |
+| Open-38: abstentions | 2/38 | 2/38 | 0 |
+| Open-38: open cycles recovered | 2/2 | 2/2 | 0 |
+| C. elegans 89.7k: pseudotime Spearman | 0.7821 | 0.7821 | 0.0000 |
+| C. elegans 89.7k: root-distance Spearman | 0.7822 | 0.7822 | 0.0000 |
+| C. elegans 89.7k: 37-type best fate AUROC | 0.9482 | 0.9482 | 0.0000 |
+| Multi-terminal 13 active: Hungarian AUROC (0.5-fill) | 0.9033 | 0.8977 | -0.0056 |
+| Multi-terminal 13 active: Hungarian AUROC (matched) | 0.9153 | 0.9097 | -0.0056 |
+| Multi-terminal 13 active: exact fate counts | 8/13 | 8/13 | 0 |
+| Multi-terminal 13 active: fate count MAE | 0.6923 | 0.6923 | 0.0000 |
+| Multi-terminal 13 active: Brier score | 0.0613 | 0.0627 | +0.0014 |
+| Multi-terminal all 17: Hungarian AUROC (0.5-fill) | 0.8489 | 0.8446 | -0.0043 |
+| Multi-terminal all 17: Hungarian AUROC (matched) | 0.8665 | 0.8622 | -0.0043 |
+| Multi-terminal all 17: exact fate counts | 8/17 | 8/17 | 0 |
+| Multi-terminal all 17: fate count MAE | 1.4706 | 1.4706 | 0.0000 |
+| Multi-terminal all 17: Brier score | 0.0699 | 0.0711 | +0.0012 |
+| All 25 fate datasets: Hungarian AUROC (0.5-fill) | 0.8256 | 0.8227 | -0.0029 |
+| All 25 fate datasets: Hungarian AUROC (matched) | 0.8318 | 0.8289 | -0.0029 |
+| All 25 fate datasets: exact fate counts | 9/25 | 9/25 | 0 |
+| All 25 fate datasets: fate count MAE | 1.4400 | 1.4400 | 0.0000 |
+| All 25 fate datasets: Brier score | 0.1531 | 0.1538 | +0.0007 |
+| Synthetic trees (12 multi-end): Hungarian AUROC | 0.9220 | 0.9220 | 0.0000 |
+| Synthetic trees (12 multi-end): exact count rate | 11/12 | 11/12 | 0 |
+| Synthetic trees (all 15): root-distance Spearman | 0.9460 | 0.9460 | 0.0000 |
+| Potency stem discovery (3-limb star, 10 seeds) | 8/10 | 8/10 | 0 |
+| Potency stem discovery: mean Spearman (10 seeds) | 0.8281 | 0.8281 | 0.0000 |
+| High-dimensional d > n 2-spike `Projection.resolved()` signal axes kept (full `fit()` declines 20/20) | 20/20 | 20/20 | 0 |
+| Potency midpoint path (`n=900`, 20 seeds): recovered (`rho > 0.65`) | 18/20 | 18/20 | 0 |
+| Potency midpoint path (`n=900`, 20 seeds): mean Spearman | 0.8764 | 0.8764 | 0.0000 |
+| Potency off-center `0.35` path (20 seeds): true start found (`rho > 0.9`) | 8/20 | 8/20 | 0 |
+| Potency 3-limb scRNA-seq star (20 seeds): recovered (`rho > 0.65`) | 19/20 | 19/20 | 0 |
+| Potency 4-limb scRNA-seq star (20 seeds): recovered (`rho > 0.65`) | 20/20 | 20/20 | 0 |
+| High-dimensional d > n 2-spike full `fit()` trajectories called | 0/20 | 0/20 | 0 |
+
+### Null calibration, invariances, and robustness
+
+| Stress test / null suite | Null class | v0.19.0 | v0.20.0 |
+| --- | --- | ---: | ---: |
+| 5-class core depth/shuffle/seed/swap/structureless | Classes 1–5 | 0/5 | 0/5 |
+| 3×-thinned CD19 B cells: `root_distance_` depth AUROC (max of 12 draws, lower is better) | Class 1 | 0.5728 | 0.5875 |
+| 3×-thinned CD19 B cells: `root_distance_` depth AUROC (mean of 12 draws, lower is better) | Class 1 | 0.5338 | 0.5368 |
+| 3×-thinned Jurkat cells: `root_distance_` depth AUROC (max of 12 draws, lower is better) | Class 1 | 0.5687 | 0.5434 |
+| 3×-thinned Jurkat cells: `root_distance_` depth AUROC (mean of 12 draws, lower is better) | Class 1 | 0.5325 | 0.5178 |
+| 3×-thinned CD19 B new cells via `transform()`: `root_distance_` depth AUROC (max, lower is better) | Class 1 | 0.6460 | 0.5849 |
+| 3×-thinned Jurkat new cells via `transform()`: `root_distance_` depth AUROC (max, lower is better) | Class 1 | 0.7187 | 0.5766 |
+| 3×-thinned 4-type mixed PBMCs: within-type exposed depth probe (5 seeds) | Class 1 | 0.6443 | 0.6374 |
+| 3×-thinned 4-type mixed PBMCs: within-type OOD `transform()` depth AUROC | Class 1 | 0.6735 | 0.6590 |
+| 3×-thinned 4-type mixed PBMCs: inter-type separation `>= 0.99` | Class 1 | 12/15 | 12/15 |
+| Uncoupled random Poisson counts: false whitening triggers (1,000 seeds) | Class 1 | 1/1000 | 1/1000 |
+| Uncoupled heavy-tailed Student-$t_3$: false whitening triggers (200 seeds) | Class 1 | 1/200 | 1/200 |
+| Pure CD14 monocytes (3 normalizations × unr/root) | Class 1 | 0/6 | 0/6 |
+| Real Jurkat & CD19 B binary 0/1 20× depth (no counts) | Class 1 | 0/10 | 0/10 |
+| Real Jurkat & CD19 B binary 0/1 20× depth (with counts) | Class 1 | 0/10 | 0/10 |
+| Multi-cluster 2,000-gene wide-depth Poisson mixtures (dv=1.0, with counts) | Class 1 | 0/12 | 0/12 |
+| Multi-cluster 2,000-gene wide-depth NB theta=25 mixtures (dv=1.0, with counts) | Class 1 | 7/12 | 7/12 |
+| Multi-cluster 2,000-gene wide-depth NB theta=10 mixtures (dv=1.0, with counts) | Class 1 | 12/12 | 12/12 |
+| Multi-cluster 2,000-gene wide-depth Poisson mixtures (dv=1.0, no counts) | Class 1 | 12/12 | 12/12 |
+| Multi-cluster sep=0.5 wide-depth Poisson mixtures (dv=1.0, with counts) | Class 1 | 0/12 | 0/12 |
+| Multi-cluster NB theta=25 mixtures (dv=0.8, with counts) | Class 1 | 0/10 | 0/10 |
+| Multi-cluster wide-depth mixtures (+1 duplicate / 4× copy, with counts) | Class 1 | 0/10 | 0/10 |
+| Depth-confounded mixtures, dv=0.75 (no counts / with counts) | Class 1 | 0/30 | 0/30 |
+| Depth-confounded mixtures, dv=1.0 (no counts) | Class 1 | 2/30 | 2/30 |
+| Depth-confounded mixtures, dv=1.0 (with counts) | Class 1 | 0/30 | 0/30 |
+| 50-draw geometric depth ramps (no counts) | Class 1 | 1/50 | 1/50 |
+| 50-draw equal-step depth ramps (no counts) | Class 1 | 12/50 | 12/50 |
+| 20-draw equal-step depth ramps (with counts) | Class 1 | 0/20 | 0/20 |
+| Zero-dof 30×29 & 45×44 binary depth ramps | Class 1 | 0/60 | 0/60 |
+| Sorted FACS blood mixtures with counts: min `root_distance_` AUROC (7 mixtures) | — | 0.9930 | 0.9918 |
+| Uncoupled random counts on static 2-subcluster: mean `root_distance_` AUROC (10 seeds) | — | 0.9282 | 0.9282 |
+| Duo ZhengMix discrete blood mixtures (4eq, 4uneq, 8eq) | Class 5 | 0/3 | 0/3 |
+| Sorted FACS blood mixtures (`zheng_K3` remains active) | Class 5 | 1/7 | 1/7 |
+| Sorted FACS blood mixtures with counts (`zheng_K3` remains active, 6 distinct matrices) | Class 5 | 1/7 | 1/7 |
+| Sorted FACS pure single blood types | Class 5 | 0/5 | 0/5 |
+| Isotropic 2–8 cluster clouds (4–12 SD) | Class 5 | 1/320 | 1/320 |
+| Sparse i.i.d. NB PCA (no counts, 40 fresh seeds) | Class 5 | 9/40 | 9/40 |
+| Sparse i.i.d. NB PCA (with counts, 40 fresh seeds) | Class 5 | 0/40 | 0/40 |
+| Sparse i.i.d. Bernoulli(0.05) PCA | Class 5 | 0/5 | 0/5 |
+| Sparse i.i.d. zero-inflated Gamma (30 fresh seeds) | Class 5 | 1/30 | 1/30 |
+| Sparse i.i.d. lognormal (20 fresh seeds) | Class 5 | 0/20 | 0/20 |
+| Symmetric potency null false orientations | Class 4 | 0/20 | 0/20 |
+| Rare 1% minority forks (20k & 50k cells) | — | 8/8 | 8/8 |
+| Rare 1% branch off a straight path (20k & 50k cells, second simulation) | — | 0/12 | 0/12 |
+| 95:5 density-uneven paths | — | 3/3 | 3/3 |
+| 30-cluster 50k ARI (abstained) | Class 5 | 1.0000 | 1.0000 |
+| Off-path static side-cloud beside 20k path | Class 5 | 0/1000 | 0/1000 |
+| Out-of-sample ring-hole OOD AUROC (`p_id`) | — | 1.0000 | 1.0000 |
+| Out-of-sample 70/30 tight/diffuse void OOD AUROC (`p_id`) | — | 0.8292 | 0.8292 |
+| Rare 1.5% subpopulation false rejection (`p_id < 0.05`) | — | 1.2% | 1.2% |
+| Exact copy of 80% duplicate mode mean `p_id` | — | 0.9521 | 0.9521 |
+| Rooted asymmetric V-fork short-branch deletions | — | 0/15 | 0/15 |
+| Rooted asymmetric V-fork pooled short-branch AUROC | — | 0.9994 | 0.9994 |
+| Multi-loop rings recovered (bridged & touching) | — | 2/2 | 2/2 |
+| 1- and 3-outlier curve resilience (500–5,000 cells, 10–100σ) | — | 0/35 | 0/35 |
+| Rare 5% moving component beside 95% static cluster | — | 5/5 | 5/5 |
+| Velocity direction certified under 3 extreme outliers | — | 5/5 | 5/5 |
+| Static cluster active fraction when root sits inside it | — | 0.24% | 0.24% |
+| Unequal branches: share of null pan-lineage genes called at q < 0.05 (`driver_table`) | — | 3.6% | 3.6% |
+| Unequal branches: share of null pan-lineage genes called at q < 0.05 (`score_switch_genes` linear) | — | 0.2% | 0.2% |
+| Appending 50 constant-zero columns max diff | Class 2 | 1.55e-15 | 1.55e-15 |
+| Exact-grid `+1e12` coordinate shift: max pseudotime diff (CPU) | Class 2 | 4.07e-12 | 4.07e-12 |
+| 150k × 20 Poisson row-permutation noise-level drift | Class 2 | 0.00e+00 | 0.00e+00 |
+| Mouse retina (P14) 44.8k (no counts): false-active cells | Class 5 | 42339 | 0 |
+| Adult fly brain 56.9k (no counts): false-active cells | Class 5 | 53735 | 0 |
+| Adult human PBMC 68.6k (no counts): active cells | Class 5 | 50895 | 30972 |
+| Duo ZhengMix8eq (no counts): support bits (`< 1` abstains) | Class 5 | 0.9851 | 0.2726 |
+| 15 SRA developmental tissues (with counts): active tissues | Safety | 14/15 | 14/15 |
+| Single-type wide depth (`dv=1.0`, 12 seeds): fitted / unseen AUROC | Class 1 | 0.7320 / 0.5827 | 0.5132 / 0.5318 |
+| Multi-type wide depth (`K=8`, `dv=1.0`, 10 seeds): within / unseen AUROC | Class 1 | 0.8871 / 0.7756 | 0.5216 / 0.5694 |
+| Simulated depth spread, 1 to 8 types (12 settings, with counts): false calls | Class 1 | 0/126 | 0/126 |
+| Simulated depth spread, 2 to 8 types: lowest type separation (9 settings) | — | 1.0000 | 0.9887 |
+| Unaligned cross-file `.pbx` `cell/latent` `transform()` refused (12 pairs) | Safety | 0/12 | 12/12 |
+
 ## v0.19.0 (2026-12-29)
 
 ### Added

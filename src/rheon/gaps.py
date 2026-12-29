@@ -20,8 +20,8 @@ from scipy.sparse.csgraph import connected_components
 from scipy.special import betainc, betaln, expit, log_ndtr, logsumexp
 
 from .device import pieces, share, upload
-from .geometry import EPS, SAME, blocks, squared_norm
-from .graph import _closest_pair, nearest, neighborhood
+from .geometry import EPS, SAME, blocks, project, squared_norm
+from .graph import Contacts, _closest_pair, nearest, neighborhood
 from .tables import argsort, beside, counting, host, norms, numbered, on_device, scaled, sums, take, whole
 
 WAY = 64                            # steps, at most, in which the density along the way between two groups is resolved
@@ -873,14 +873,8 @@ def _own_noise(projection):
     return 1 + sure * (energy / mean - 1)
 
 
-def groups(projection, *, device="cpu", near=None) -> Groups:
-    """Pieces of filled space, and how surely ways lead from one to the other.
-
-    Density peaks on the graph of log2 n neighbors are visited from the highest pass between two of them down. If a dip at the pass is less likely than
-    not, its two sides are one piece. Next to a gap a cell sees one side only, and in a path filled at random a gap outlasts k spacings with probability
-    2^-k, so this is the number of neighbors at which about one false cut is left in n cells. At every pass only the two pieces that meet there are
-    looked at: the space between them may run through a third. `near` holds the contacts of the cells in their metric if they are known.
-    """
+def _groups_level(projection, *, device="cpu", near=None) -> Groups:
+    """Single-level density peaks and pass probabilities in ``projection.metric()``."""
     n = len(projection.order)
     if n < 4 or not projection.concentration:
         return Groups(np.zeros(n, dtype=np.int64), *np.zeros((2, 0), dtype=np.int64), np.zeros(0), np.array([float(n)]))
@@ -936,6 +930,195 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
             ways.append(way[r])
             size.append(size[u] + size[v])
     return Groups(label, np.array(left, dtype=np.int64), np.array(right, dtype=np.int64), np.array(ways), np.array(size, dtype=float))
+
+
+@dataclass
+class _SubspaceFrame:
+    proj: object
+    visits: np.ndarray | None
+    g: Groups
+    r_cut: int
+    roots: list
+    next_grp: int
+    subs: list
+    parent: tuple | None = None
+
+
+def _likely_roots(g: Groups) -> tuple[int, list[int]]:
+    """Return ``(r_cut, roots)`` for the maximal connected ``way >= 0.5`` subtrees of ``g``."""
+    m = g.leaves
+    r_cut = m - (int(g.likely().max(initial=0)) + 1)
+    is_child = np.zeros(m + r_cut, dtype=bool)
+    for q in range(r_cut):
+        is_child[int(g.left[q])] = True
+        is_child[int(g.right[q])] = True
+    return r_cut, [int(v) for v in range(m + r_cut) if not is_child[v]]
+
+
+def _subtree_merges(g: Groups, root_v: int) -> list[int]:
+    """Return internal merge indices ``q`` strictly under ``root_v`` in bottom-up order."""
+    m = g.leaves
+    if root_v < m:
+        return []
+    stack, found = [root_v], []
+    while stack:
+        v = stack.pop()
+        if v >= m:
+            q = v - m
+            found.append(q)
+            stack.append(int(g.left[q]))
+            stack.append(int(g.right[q]))
+    found.sort()
+    return found
+
+
+def _splice_likely_subtrees(g0: Groups, r_cut: int, roots: list[int], sub_trees: list[tuple[np.ndarray, Groups | None]]) -> Groups:
+    """Splice refined ``likely()`` maximal subtrees into ``g0``, preserving unsplit ``way >= 0.5`` subtrees verbatim."""
+    n, m0 = len(g0.label), g0.leaves
+    new_label = np.empty(n, dtype=np.int64)
+    leaf_sizes: list[float] = []
+    cur_leaf = 0
+    leaf_map: dict[int, int] = {}
+    sub_leaf_off: list[int] = []
+    unsplit_merges: list[list[int]] = []
+
+    for k, root_v in enumerate(roots):
+        cells_k, st = sub_trees[k]
+        sub_leaf_off.append(cur_leaf)
+        if st is None:
+            orig_lvs = sorted(g0.pieces(root_v))
+            for ol in orig_lvs:
+                leaf_map[ol] = cur_leaf
+                new_label[g0.label == ol] = cur_leaf
+                leaf_sizes.append(float(g0.size[ol]))
+                cur_leaf += 1
+            unsplit_merges.append(_subtree_merges(g0, root_v))
+        else:
+            new_label[cells_k] = cur_leaf + st.label
+            for slf in range(st.leaves):
+                leaf_sizes.append(float(st.size[slf]))
+            cur_leaf += st.leaves
+            unsplit_merges.append([])
+
+    m_tot = cur_leaf
+    left_list: list[int] = []
+    right_list: list[int] = []
+    way_list: list[float] = []
+    inner_sizes: list[float] = []
+    root_rep: dict[int, int] = {}
+
+    for k, root_v in enumerate(roots):
+        _, st = sub_trees[k]
+        if st is None:
+            qs = unsplit_merges[k]
+            if not qs:
+                root_rep[root_v] = leaf_map[root_v]
+            else:
+                q_map: dict[int, int] = {}
+                for q in qs:
+                    lu, ru = int(g0.left[q]), int(g0.right[q])
+                    um = leaf_map[lu] if lu < m0 else q_map[lu - m0]
+                    vm = leaf_map[ru] if ru < m0 else q_map[ru - m0]
+                    node_id = m_tot + len(left_list)
+                    q_map[q] = node_id
+                    left_list.append(min(um, vm))
+                    right_list.append(max(um, vm))
+                    way_list.append(float(g0.way[q]))
+                    inner_sizes.append(float(g0.size[m0 + q]))
+                root_rep[root_v] = q_map[root_v - m0]
+        else:
+            off_l = sub_leaf_off[k]
+            off_in = m_tot + len(left_list)
+            for q in range(len(st.left)):
+                lu, ru = int(st.left[q]), int(st.right[q])
+                um = (off_l + lu) if lu < st.leaves else (off_in + (lu - st.leaves))
+                vm = (off_l + ru) if ru < st.leaves else (off_in + (ru - st.leaves))
+                left_list.append(min(um, vm))
+                right_list.append(max(um, vm))
+                way_list.append(float(st.way[q]))
+                inner_sizes.append(float(st.size[st.leaves + q]))
+            root_rep[root_v] = m_tot + len(left_list) - 1
+
+    outer_base = m_tot + len(left_list)
+    for q in range(r_cut, len(g0.left)):
+        lu, ru = int(g0.left[q]), int(g0.right[q])
+        um = root_rep[lu] if lu < m0 + r_cut else (outer_base + (lu - (m0 + r_cut)))
+        vm = root_rep[ru] if ru < m0 + r_cut else (outer_base + (ru - (m0 + r_cut)))
+        left_list.append(min(um, vm))
+        right_list.append(max(um, vm))
+        way_list.append(float(g0.way[q]))
+        inner_sizes.append(float(g0.size[m0 + q]))
+
+    left_arr = np.array(left_list, dtype=np.int64)
+    right_arr = np.array(right_list, dtype=np.int64)
+    way_arr = np.array(way_list, dtype=np.float64)
+    for q in range(len(way_arr)):
+        lu, ru = int(left_arr[q]), int(right_arr[q])
+        if lu >= m_tot:
+            way_arr[q] = min(way_arr[q], way_arr[lu - m_tot])
+        if ru >= m_tot:
+            way_arr[q] = min(way_arr[q], way_arr[ru - m_tot])
+    topo_ord = np.lexsort((np.arange(len(way_arr)), -way_arr))
+    old_to_new = np.arange(m_tot + len(way_arr), dtype=np.int64)
+    for new_q, old_q in enumerate(topo_ord):
+        old_to_new[m_tot + int(old_q)] = m_tot + new_q
+    new_left = np.empty_like(left_arr)
+    new_right = np.empty_like(right_arr)
+    new_way = way_arr[topo_ord]
+    new_inner_sizes = [inner_sizes[int(oq)] for oq in topo_ord]
+    for new_q, old_q in enumerate(topo_ord):
+        u_n = int(old_to_new[left_arr[int(old_q)]])
+        v_n = int(old_to_new[right_arr[int(old_q)]])
+        new_left[new_q] = min(u_n, v_n)
+        new_right[new_q] = max(u_n, v_n)
+    return Groups(new_label, new_left, new_right, new_way, np.array(leaf_sizes + new_inner_sizes, dtype=np.float64))
+
+
+def groups(projection, *, device="cpu", near=None, visits=None) -> Groups:
+    """Pieces of filled space, and how surely ways lead from one to the other.
+
+    Density peaks on the graph of log2 n neighbors are visited from the highest pass between two of them down. If a dip at the pass is less likely than
+    not, its two sides are one piece. Whenever multiple ``likely()`` pieces emerge, each maximal connected subtree is re-projected into its own local
+    subspace via ``project`` and refined iteratively whenever ``likely()`` resolves further separated sub-populations masked by inter-lineage variance.
+    """
+    g_root = _groups_level(projection, device=device, near=near)
+    if g_root.likely().max(initial=0) == 0:
+        return g_root
+
+    r_cut0, roots0 = _likely_roots(g_root)
+    stack = [_SubspaceFrame(projection, visits, g_root, r_cut0, roots0, 0, [None] * len(roots0), None)]
+    out_root = g_root
+    while stack:
+        fr = stack[-1]
+        if fr.next_grp < len(fr.roots):
+            k_idx = fr.next_grp
+            fr.next_grp = k_idx + 1
+            cells_k = fr.g.cells(fr.roots[k_idx])
+            vis_k = None if fr.visits is None else fr.visits[cells_k]
+            sub_p = project(take(fr.proj.scores, cells_k), visits=vis_k, device=device)
+            sub_near = (
+                Contacts.shared(sub_p.metric(), device=device)
+                if device == "cuda" and len(cells_k) >= 4 and sub_p.scores.shape[1] and sub_p.concentration
+                else None
+            )
+            sub_g = _groups_level(sub_p, device=device, near=sub_near)
+            del sub_near
+            if sub_g.likely().max(initial=0) > 0:
+                sub_vis = None if vis_k is None else vis_k[sub_p.order]
+                rc_s, rt_s = _likely_roots(sub_g)
+                stack.append(_SubspaceFrame(sub_p, sub_vis, sub_g, rc_s, rt_s, 0, [None] * len(rt_s), (fr, k_idx, cells_k, sub_p)))
+            else:
+                fr.subs[k_idx] = (cells_k, None)
+        else:
+            stack.pop()
+            assembled = _splice_likely_subtrees(fr.g, fr.r_cut, fr.roots, fr.subs) if any(st is not None for _, st in fr.subs) else fr.g
+            if fr.parent is None:
+                out_root = assembled
+            else:
+                p_fr, p_k, p_cells, sub_p = fr.parent
+                lbl_mapped = sub_p.inverse_rows(assembled.label)
+                p_fr.subs[p_k] = (p_cells, Groups(lbl_mapped, assembled.left, assembled.right, assembled.way, assembled.size))
+    return out_root
 
 
 def together(trees) -> Groups:

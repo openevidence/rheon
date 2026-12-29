@@ -993,7 +993,7 @@ class Rheon:
         for part in parts:
             if part is not whole:
                 part.meet(device)
-            part.tree = groups(part.places, device=device, near=part.near)
+            part.tree = groups(part.places, device=device, near=part.near, visits=part.visits)
         supports, *_ = _all_of([partial(certify_together, [(part.places, part.visits, part.tree) for part in parts], device=device),
                                 *(partial(part.close, device) for part in parts)], device == "cpu")
 

@@ -584,7 +584,7 @@ def _evidence_observations(projection: Projection, visits=None, *, device="cpu",
 
 def certify(projection: Projection, *, device="cpu", exact=False, visits=None, tree=None):
     """Evidence for an order at every cell of one data set. `tree` holds its groups, if they are known."""
-    return certify_together([(projection, visits, groups(projection, device=device) if tree is None else tree)], device=device, exact=exact)[0]
+    return certify_together([(projection, visits, groups(projection, device=device, visits=visits) if tree is None else tree)], device=device, exact=exact)[0]
 
 
 def certify_together(parts, *, device="cpu", exact=False):

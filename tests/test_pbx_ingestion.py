@@ -433,7 +433,7 @@ def test_pbx_whitener_and_center_lo_joint_save_load_zero_pickle(tmp_path):
     assert float(np.max(np.abs(tr1["root_distance"] - tr2["root_distance"]))) == 0.0
 
 
-def test_pbx_rc2_embed_anndata_contract_and_query_gene_name_fallback_and_cli_unrooted(tmp_path):
+def test_pbx_anndata_contract_and_query_gene_name_fallback_and_cli_unrooted(tmp_path):
     """Mutant-proof regressions for embed_anndata .pbx contract, gene_name fallback, OOB category PbxError, stray load attrs, and unrooted CLI transform."""
     rng = np.random.default_rng(1902)
     n, g = 90, 48
@@ -455,6 +455,11 @@ def test_pbx_rc2_embed_anndata_contract_and_query_gene_name_fallback_and_cli_unr
         ad_p, m_p = rheon.embed_anndata(str(p_prot), device="cpu", random_state=0)
         assert m_p.count_mode_ == "none"
         assert ad_p.n_obs == n
+        with PbxReader(str(p_prot)) as r_open:
+            ad_p2, m_p2 = rheon.embed_anndata(r_open, device="cpu", random_state=0)
+            assert m_p2.count_mode_ == "none"
+            assert ad_p2.n_obs == n
+            assert r_open.n_cells == n  # caller's open PbxReader stays open
 
         # (b) 3x-thinned EM-fractional RNA .pbx (small_frac <= 0.01) & spatial n_umis .pbx must both get raw_int in embed_anndata!
         p_gene = rng.dirichlet(np.ones(g))
@@ -531,3 +536,130 @@ def test_pbx_rc2_embed_anndata_contract_and_query_gene_name_fallback_and_cli_unr
         if has_anndata:
             with pytest.raises(PbxError):
                 r_bc.to_anndata(load_counts=False)
+
+
+def test_pbx_refuses_unaligned_cross_file_latent_transform_and_persists_fingerprint(tmp_path):
+    """Mutant-killing test: transform(other.pbx) raises ValueError when fitted and query .pbx files carry independent cell/latent bases (including after save/load), while same-file transform stays bit-exact."""
+    import rheon
+
+    rng = np.random.default_rng(2020)
+    n, g = 80, 40
+    t = np.linspace(0.0, 1.0, n)
+    lat_a = np.column_stack([np.cos(np.pi * t), np.sin(np.pi * t), rng.normal(0.0, 0.05, (n, 3))]).astype(np.float32)
+    q_rot, _ = np.linalg.qr(rng.normal(size=(5, 5)))
+    lat_b = (lat_a @ q_rot).astype(np.float32)
+    C_a = sparse.csr_matrix(rng.poisson(2.0, (n, g)).astype(np.float32))
+    C_b = sparse.csr_matrix(rng.poisson(2.0, (n, g)).astype(np.float32))
+
+    pa = tmp_path / "run_a.pbx"
+    pb = tmp_path / "run_b.pbx"
+    _write_synthetic_pbx(pa, C_a, latent=lat_a, meta={"modality": "rna", "dataset_id": "DS_A"})
+    _write_synthetic_pbx(pb, C_b, latent=lat_b, meta={"modality": "rna", "dataset_id": "DS_B"})
+
+    m = rheon.Rheon(device="cpu", random_state=0).fit(str(pa), root=0)
+    tr_same = m.transform(str(pa))
+    assert np.all(np.isfinite(tr_same["root_distance"]))
+    with pytest.raises(ValueError, match="coordinate basis is not aligned"):
+        m.transform(str(pb))
+
+    mp = tmp_path / "m_lat.npz"
+    m.save(str(mp))
+    m_ld = rheon.Rheon.load(str(mp))
+    tr_ld = m_ld.transform(str(pa))
+    np.testing.assert_allclose(tr_ld["root_distance"], tr_same["root_distance"], rtol=0, atol=1e-12)
+    with pytest.raises(ValueError, match="coordinate basis is not aligned"):
+        m_ld.transform(str(pb))
+
+
+def test_pbx_proteomics_explicit_zero_preserved_in_embed_anndata(tmp_path):
+    """Explicit measured 0.0 proteomics entries must stay 0.0 (never merged with NaN) in embed_anndata()."""
+    pytest.importorskip("anndata")
+    import rheon
+
+    rng = np.random.default_rng(20260)
+    n, g = 80, 30
+    vals = rng.normal(0.0, 1.5, (n, g)).astype(np.float32)
+    mask_nan = rng.random((n, g)) < 0.35
+    mask_zero = (~mask_nan) & (rng.random((n, g)) < 0.15)
+    vals[mask_zero] = 0.0
+    ri, ci = np.nonzero(~mask_nan)
+    C = sparse.csr_matrix((vals[ri, ci], (ri, ci)), shape=(n, g))
+    assert np.count_nonzero(C.data == 0.0) >= 50
+    p = tmp_path / "prot_zero.pbx"
+    _write_synthetic_pbx(
+        p,
+        C,
+        meta={"modality": "proteomics", "matrix": "protein intensity"},
+        gene_ids=[f"P{j:04d}" for j in range(g)],
+    )
+    m_fit = rheon.Rheon(device="cpu", random_state=0).fit(str(p), root=0)
+    _, m_ad = rheon.embed_anndata(str(p), device="cpu", random_state=0, root=0)
+    assert np.allclose(m_fit.evidence_, m_ad.evidence_, atol=0.0, rtol=0.0)
+    assert np.allclose(m_fit.root_distance_, m_ad.root_distance_, atol=0.0, rtol=0.0)
+
+
+def test_pbx_shared_block_basis_id_accepted(tmp_path):
+    """Two distinct .pbx files sharing an explicit block-level basis_id on `latent` must be accepted."""
+    import rheon
+
+    rng = np.random.default_rng(20261)
+    n, g = 80, 20
+    t = np.linspace(0.0, 1.0, n)
+    L1 = np.column_stack([t, np.sin(np.pi * t), rng.normal(0, 0.05, (n, 3))]).astype(np.float32)
+    L2 = np.column_stack([t[::-1], np.sin(np.pi * t[::-1]), rng.normal(0, 0.05, (n, 3))]).astype(np.float32)
+    C = sparse.csr_matrix(rng.poisson(2.0, (n, g)).astype(np.float32))
+    p1 = tmp_path / "shared_a.pbx"
+    p2 = tmp_path / "shared_b.pbx"
+    _write_synthetic_pbx(
+        p1,
+        C,
+        latent=None,
+        meta={"dataset_id": "DS_A"},
+        extra_blocks=[("latent", [("v", "f32", L1, None)], {"basis_id": "shared_universal_basis_v1"})],
+    )
+    _write_synthetic_pbx(
+        p2,
+        C,
+        latent=None,
+        meta={"dataset_id": "DS_B"},
+        extra_blocks=[("latent", [("v", "f32", L2, None)], {"basis_id": "shared_universal_basis_v1"})],
+    )
+
+    m = rheon.Rheon(device="cpu", random_state=0).fit(str(p1), root=0)
+    q = m.transform(str(p2))
+    assert q["pseudotime"].shape == (n,)
+    assert np.all(np.isfinite(q["pseudotime"]))
+
+
+def test_pbx_embed_anndata_and_numpy_fit_fail_closed_on_unaligned_latent_and_transform_counts_only(tmp_path):
+    """embed_anndata(pa) & Rheon().fit(X_np) must refuse unaligned pb.pbx latent; embed_anndata(counts_pbx) must transform itself."""
+    pytest.importorskip("anndata")
+    import rheon
+
+    rng = np.random.default_rng(20262)
+    n, g = 80, 24
+    t = np.linspace(0.0, 1.0, n)
+    L1 = np.column_stack([t, np.sin(np.pi * t), rng.normal(0, 0.05, (n, 3))]).astype(np.float32)
+    L2 = np.column_stack([np.cos(np.pi * t), t, rng.normal(0, 0.05, (n, 3))]).astype(np.float32)
+    C = sparse.csr_matrix(rng.poisson(3.0, (n, g)).astype(np.float32))
+    pa = tmp_path / "lat_a.pbx"
+    pb = tmp_path / "lat_b.pbx"
+    pc = tmp_path / "counts_only.pbx"
+    _write_synthetic_pbx(pa, C, latent=L1, meta={"dataset_id": "A"})
+    _write_synthetic_pbx(pb, C, latent=L2, meta={"dataset_id": "B"})
+    _write_synthetic_pbx(pc, C, latent=None, gene_ids=[f"G{j:03d}" for j in range(g)])
+
+    _, m_ad = rheon.embed_anndata(str(pa), device="cpu", random_state=0, root=0)
+    assert m_ad.transform(str(pa))["pseudotime"].shape == (n,)
+    with pytest.raises(ValueError, match="not aligned|basis"):
+        m_ad.transform(str(pb))
+
+    m_np = rheon.Rheon(device="cpu", random_state=0).fit(L1.astype(np.float64), root=0)
+    with pytest.raises(ValueError, match="verified|fingerprint|basis"):
+        m_np.transform(str(pb))
+
+    _, m_cnt = rheon.embed_anndata(str(pc), device="cpu", random_state=0, root=0)
+    q_self = m_cnt.transform(str(pc))
+    m_fit = rheon.Rheon(device="cpu", random_state=0).fit(str(pc), root=0)
+    q_ref = m_fit.transform(str(pc))
+    assert np.allclose(q_self["root_distance"], q_ref["root_distance"], atol=1e-12)

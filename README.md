@@ -5,7 +5,7 @@
 
 Rheon infers single-cell trajectories, cell cycles, and terminal fates, and abstains when the data shows no trajectory. You do not pick a neighbor count, bandwidth, diffusion scale, or abstention cutoff.
 
-![Rheon benchmark summary](docs/figures/fig0_v0190_benchmark.png)
+![Rheon benchmark summary](docs/figures/fig0_v0200_benchmark.png)
 
 ## Install
 
@@ -49,21 +49,21 @@ rheon transform rheon_model.npz query.pbx --out query_out.npz
 
 ## Highlights
 
-- **Refuses false trajectories:** Tests whether cells share reproducible low-dimensional flow before fitting a path, abstaining on pure noise, discrete clusters, and sequencing-depth ramps.
-- **Handles raw UMI counts and depth shifts:** Certifies compositional depth nulls directly when `counts=` is provided, and removes depth-driven drift from fallback root distances for both fitted cells and new `transform()` queries.
+- **Refuses false trajectories across whole organs:** Tests whether cells share reproducible low-dimensional flow and refines separated cell clusters inside their own local subspaces, abstaining on pure noise, discrete clusters, P14 mouse retina, and adult fly brain even without raw counts.
+- **Removes sequencing-depth drift cleanly:** Certifies compositional depth nulls when `counts=` is provided and removes depth-driven drift from fallback root distances across single and mixed populations for both fitted cells and new `transform()` queries.
 - **Finds starting states from potency scores:** Uses an optional `potency_prior` vector to locate progenitor states at branch hubs or along the interior of a path, while abstaining on noisy or tied scores.
-- **Maps new cells without drift:** Out-of-sample `transform()` keeps the fitted manifold fixed and returns a conformal in-distribution p-value (`p_id`) for every query cell.
-- **Scales across CPU and GPU:** Fits typical single-cell datasets in under a second on CPU, the 89,701-cell *C. elegans* embryo in about 14 seconds on an H100 GPU, and two million cells in under a minute on one GPU.
+- **Guards `.pbx` cross-file latent transforms:** Maps new cells without moving fitted coordinates, returns a conformal in-distribution p-value (`p_id`) per query cell, and refuses unaligned `.pbx` latent spaces from separate files.
+- **Scales across CPU and GPU:** Fits typical single-cell datasets in under a second on CPU, the 89,701-cell *C. elegans* embryo in about twelve seconds on an H100 GPU, and two million cells in under a minute on one GPU.
 
 ## How it works
 
-Rheon runs four stages with no dataset-specific tuning. First, it denoises the input embedding using its own singular-value spectrum and tests whether the cell neighborhood graph carries reproducible progression across random splits, declining to call a trajectory when the evidence falls below chance. Second, it solves a continuous-time diffusion arrival problem from the root (or an inferred high-potency region) to order cells smoothly along unequal branches, and checks persistent homology for genuine closed loops. Third, it identifies terminal attractors and solves absorption probabilities onto each fate, plus manifold flow vectors and lineage-specific driver genes. Fourth, it stores the fitted local geometry so new cells project cleanly onto the existing trajectory and can be saved or reloaded without Python pickling.
+Rheon runs four stages with no dataset-specific tuning. First, it denoises the input embedding using its own singular-value spectrum, refines separated cell populations inside their own local subspaces, and tests whether the cell neighborhood graph carries reproducible progression across random splits, declining to call a trajectory when the evidence falls below chance. Second, it solves a continuous-time diffusion arrival problem from the root (or an inferred high-potency region) to order cells smoothly along unequal branches, and checks persistent homology for genuine closed loops. Third, it identifies terminal attractors and solves absorption probabilities onto each fate, plus manifold flow vectors and lineage-specific driver genes. Fourth, it stores the fitted local geometry and any `.pbx` coordinate-basis fingerprint so new cells project cleanly onto the existing trajectory and can be saved or reloaded without Python pickling.
 
 ## Current limits
 
 - **Overdispersed count mixtures:** Multi-cluster count-null calibration is exact for Poisson noise; strong negative-binomial overdispersion in large gene panels can still trigger false trajectories.
-- **Unaligned `.pbx` latent embeddings:** Calling `fit("train.pbx")` and then `transform("other.pbx")` when both files hold independently computed latent spaces does not align their axes; use gene-aligned counts or align the latent spaces first.
-- **Single-type depth spread and sparse discrete mixes:** Wide depth spread in a single static cell type can still leak some depth signal into fallback root distances, and some discrete sorted-blood mixtures remain active without counts.
+- **Unimodal adult blood basins without counts:** Without raw counts, continuous unimodal basins in adult human PBMC (68.6k cells) and the three-type sorted-blood mixture (`zheng_K3`) still register active variance.
+- **Unaligned `.pbx` latent embeddings:** Calling `transform("other.pbx")` on a model fitted from a `.pbx` latent block raises a `ValueError` unless both files share a declared latent basis; use gene-aligned counts or align embeddings into a shared basis first.
 
 ## History, citation, and license
 
