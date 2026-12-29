@@ -294,7 +294,10 @@ def _responses(scores, energy, uncertainty, *, device="cpu"):
     if on_device(scores):
         from ._ordered import responses
 
-        return responses(scores, target)
+        out = responses(scores, target)
+        if out is not None:
+            return out
+        scores = host(scores)
 
     def axis(column):
         return float(np.sum(target * _direction(midrank(column, device=device))))

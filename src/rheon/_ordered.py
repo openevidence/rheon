@@ -108,6 +108,8 @@ def responses(x, direction):
         direction, parts = upload(cp, direction), cp.empty(((n + PIECE - 1) // PIECE, 3), cp.float64)
         for j in range(d):
             rank = _ranks(cp, scaled(x, columns=np.array([j])).reshape(n))
+            if rank is None:
+                return None
             kernels()('correlate', ((len(parts)+127)//128,), 128, rank, direction, parts, np.int32(n), np.float64((n + 1) / 2))
             # Both are taken from their means; the direction has mean zero.
             total, square, product = parts.get().sum(axis=0)

@@ -72,7 +72,7 @@ def test_one_search_serves_every_graph_of_the_metric(monkeypatch):
     # axes, and once among the means of tracts, where the arms are told apart.
     noise, others = asked[:-4], asked[-4:]
     assert all(rows == 2500 for rows, _ in asked) and len(noise) in (2, 4) and all(axes <= x.shape[1] // 2 for _, axes in noise)
-    assert others[0][1] == y.shape[1] == others[1][1] + others[2][1] == others[3][1]
+    assert others[0][1] == y.shape[1] == others[1][1] + others[2][1] and others[3][1] == project(x).resolved().shape[1]
 
 
 def test_apart_only_if_apart_in_both():

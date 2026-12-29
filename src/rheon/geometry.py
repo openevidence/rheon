@@ -149,6 +149,41 @@ class Projection:
         valid = np.flatnonzero(w > 0)
         return scaled(scores, np.sqrt(w[valid]), columns=valid)
 
+    def resolved(self):
+        """Coordinates shrunk by the O(d)-invariant Marchenko-Pastur left cell-score overlap (Gavish and Donoho)."""
+        v, sigma2 = self.values, float(self.noise)
+        if sigma2 <= 0.0 or not len(v) or not self.concentration:
+            return self.metric()
+        n = max(float(self.measured_sites if self.measured_sites is not None else len(self.order)), 1.0)
+        is_tall = len(v) < int(round(n)) - 1
+        if is_tall:
+            gamma = float(len(v)) / n
+        else:
+            # Self-consistent Marchenko-Pastur bulk dispersion: Var(v_bulk) / Mean(v_bulk)^2 = gamma = n / d_amb.
+            # Depends strictly on eigenvalues v (100% O(d)-rotation, zero-padding, and k-fold copy invariant).
+            gamma = 1.0
+            for _ in range(8):
+                vb = v[v <= sigma2 * (1.0 + np.sqrt(gamma)) ** 2]
+                if len(vb) < 4:
+                    break
+                mb = float(np.mean(vb))
+                if mb <= 0.0:
+                    break
+                gamma = float(np.clip(float(np.var(vb)) / max(mb * mb, 1e-30), 1e-6, 1.0))
+        above = v > sigma2 * (1.0 + np.sqrt(gamma)) ** 2
+        if not np.any(above):
+            return self.metric()
+        va = v[above]
+        b = va - sigma2 * (1.0 + gamma)
+        ell = 0.5 * (b + np.sqrt(np.maximum(b * b - 4.0 * gamma * sigma2 * sigma2, 0.0)))
+        ratio = sigma2 / np.maximum(ell, float(np.finfo(np.float64).tiny))
+        # Left (cell-score) singular-vector overlap: long side (1.0) when d <= n, short side (gamma) when d > n.
+        cell_ratio = (1.0 if is_tall else gamma) * ratio
+        c_left2 = np.maximum(0.0, 1.0 - gamma * ratio * ratio) / (1.0 + cell_ratio)
+        w_mmse = (ell / va) * c_left2
+        pos = w_mmse > 0.0
+        return scaled(self.scores, np.sqrt(w_mmse[pos]), columns=np.flatnonzero(above)[pos]) if np.any(pos) else self.metric()
+
     def transform(self, x):
         return self.standardize(x) @ self.axes
 
@@ -506,7 +541,7 @@ def project(x, *, visits=None, device="cpu") -> Projection:
         refined[group] = np.mean(refined[group])
     # Copies of a cell have its noise as well. They are no neighbors that tell its place.
     one = np.flatnonzero(copies)
-    p = Projection(center, mantissa, axes, refined.astype(float), scores, order, 0.0, None, exponent)
+    p = Projection(center, mantissa, axes, refined.astype(float), scores, order, 0.0, None, exponent, len(one))
     noise = noise_level(p if copies.all() else replace(p, scores=take(scores, one), order=order[one]), None if visits is None else visits[order][one],
                         None if copies.all() else copies[one] / n, device=device)
     return replace(p, noise=noise, excess=(refined - noise).astype(float))

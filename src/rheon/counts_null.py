@@ -5,7 +5,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import eigh
 from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator, eigsh
-from scipy.stats import norm
+from scipy.stats import chi2, norm
 
 from .drivers import _ResolvedCounts, resolve_counts_matrix
 
@@ -1200,3 +1200,612 @@ def _mp_tw_bulk_noise(values: np.ndarray, n_dof: int, d_cols: int) -> float:
     sp_ = float(np.sqrt(d_r))
     edge = (sm + sp_) ** 2 + 2.0234 * (sm + sp_) * ((1.0 / sm + 1.0 / sp_) ** (1.0 / 3.0))
     return float(s2 * edge)
+
+
+def _weighted_quantiles(values: np.ndarray, weights: np.ndarray, probs: np.ndarray) -> np.ndarray:
+    """Exact monotone weighted quantiles for sorted or unsorted 1D arrays."""
+    idx = np.argsort(values, kind="stable")
+    vs = values[idx]
+    ws = weights[idx]
+    cdf = np.cumsum(ws) - 0.5 * ws
+    cdf /= max(float(ws.sum()), float(np.finfo(np.float64).tiny))
+    return np.interp(probs, cdf, vs)
+
+
+def _is_depth_split_single_group(
+    X_sub: np.ndarray,
+    counts,
+    counts_idx: np.ndarray | None = None,
+    device: str = "cpu",
+    sites: np.ndarray | None = None,
+    row_group: np.ndarray | None = None,
+) -> bool:
+    """Return True iff a multi-group split in ``X_sub`` is driven by sequencing depth rather than raw gene composition."""
+    X = np.asarray(X_sub, dtype=np.float64)
+    n = int(X.shape[0])
+    if n < 8 or counts is None:
+        return False
+    c_idx = np.arange(n, dtype=np.int64) if counts_idx is None else np.asarray(counts_idx, dtype=np.int64)
+    is_binary = False
+    if isinstance(counts, _ResolvedCounts):
+        if counts.is_usable:
+            Cs = _read_rows_sparse_or_dense(counts.counts, c_idx)
+        elif counts.mode == "binary_01" and counts.binary_counts is not None:
+            is_binary = True
+            Cs = _read_rows_sparse_or_dense(counts.binary_counts, c_idx)
+        else:
+            return False
+    else:
+        Cs = _read_rows_sparse_or_dense(counts, c_idx)
+    is_sp = sp.issparse(Cs)
+    if is_sp:
+        Cs = Cs.tocsr(copy=True)
+        Cs.sum_duplicates()
+    grp_arr = None if row_group is None else np.asarray(row_group, dtype=np.int64)
+    prim = _primitive_rows(sites, Cs)
+    if prim is not None:
+        X = X[prim]
+        Cs = Cs[prim]
+        if grp_arr is not None:
+            grp_arr = grp_arr[prim]
+        n = int(X.shape[0])
+        if n < 8:
+            return False
+    if is_binary:
+        if is_sp:
+            Cs_b = Cs.tocsr(copy=True)
+            Cs_b.data = (Cs_b.data > 0.0).astype(np.float64)
+            rsum = np.asarray(Cs_b.sum(axis=1)).ravel()
+        else:
+            rsum = (np.asarray(Cs, dtype=np.float64) > 0.0).sum(axis=1).astype(np.float64)
+        g_dim = max(float(Cs.shape[1]), 1.0)
+        frac = np.clip(rsum / g_dim, 1.0 / (2.0 * g_dim), 1.0 - 1.0 / (2.0 * g_dim))
+        log_l = np.log(-np.log1p(-frac))
+    else:
+        L = np.asarray(Cs.astype(np.float64, copy=False).sum(axis=1)).ravel() if is_sp else np.asarray(Cs, dtype=np.float64).sum(axis=1)
+        log_l = np.log(np.maximum(L, 1.0))
+    std_l = float(np.std(log_l))
+    if std_l <= float(np.finfo(np.float64).eps) * max(1.0, float(np.max(np.abs(log_l)))):
+        return False
+    lz = (log_l - float(np.mean(log_l))) / std_l
+    bas = np.column_stack([np.ones(n), lz, lz * lz, lz * lz * lz])
+    qb, rb = np.linalg.qr(bas, mode="reduced")
+    dr = np.abs(np.diag(rb))
+    qb = qb[:, dr > 1e-10 * max(float(dr[0]), 1e-30)]
+
+    # Exact unbiased two-sample compositional homogeneity test across separated groups (or depth halves if 1 group).
+    # Works identically for integer counts (raw proportions C/L) and binary_01 (rank-1 cloglog residuals).
+    # Rejects whitening whenever between-group compositional squared signal exceeds within-group sampling variance (SNR >= 1).
+    keep_l = (rsum > 0.0) if is_binary else (L > 0.0)
+    if int(np.count_nonzero(keep_l)) >= 8:
+        Ck = Cs[keep_l]
+        if grp_arr is not None and len(grp_arr) == n:
+            ug, inv = np.unique(grp_arr[keep_l], return_inverse=True)
+            k_g = len(ug)
+        else:
+            k_g = 1
+        if k_g < 2:
+            lv = log_l[keep_l]
+            inv = (lv > float(np.median(lv))).astype(np.int64)
+            k_g = 2 if int(np.count_nonzero(inv == 0)) >= 2 and int(np.count_nonzero(inv == 1)) >= 2 else 1
+        if k_g >= 2:
+            cnt = np.bincount(inv, minlength=k_g).astype(np.float64)
+            if is_binary:
+                Ck_b = Ck.tocsr(copy=True) if is_sp else (np.asarray(Ck, dtype=np.float64) > 0.0).astype(np.float64)
+                if is_sp:
+                    Ck_b.data = (Ck_b.data > 0.0).astype(np.float64)
+                    csum_g = np.asarray(Ck_b.sum(axis=0)).ravel()
+                else:
+                    csum_g = Ck_b.sum(axis=0)
+                col_keep = np.flatnonzero(csum_g >= 5.0)
+                if len(col_keep):
+                    Cb_sub = Ck_b[:, col_keep]
+                    a_b, b_b = _fit_bernoulli_cloglog_rank1(Cb_sub)
+                    n_k, g_k = int(Cb_sub.shape[0]), len(col_keep)
+                    # Stream standardized Bernoulli residuals in bounded <= 16 MiB row blocks (zero dense n x g allocation).
+                    r_blk = max(1, (4 * 1024 * 1024) // max(g_k * 8, 1))
+                    s1 = np.zeros((k_g, g_k), dtype=np.float64)
+                    for r0 in range(0, n_k, r_blk):
+                        r1 = min(r0 + r_blk, n_k)
+                        mu_blk = np.outer(a_b[r0:r1], b_b)
+                        np.negative(mu_blk, out=mu_blk)
+                        np.expm1(mu_blk, out=mu_blk)
+                        np.negative(mu_blk, out=mu_blk)
+                        r_blk_arr = Cb_sub[r0:r1].toarray() if is_sp else np.array(Cb_sub[r0:r1], dtype=np.float64, copy=True)
+                        r_blk_arr -= mu_blk
+                        var_blk = 1.0 - mu_blk
+                        var_blk *= mu_blk
+                        np.maximum(var_blk, 1e-6, out=var_blk)
+                        np.sqrt(var_blk, out=var_blk)
+                        r_blk_arr /= var_blk
+                        del mu_blk, var_blk
+                        inv_blk = inv[r0:r1]
+                        for kk in range(k_g):
+                            if cnt[kk] >= 2.0:
+                                mask = inv_blk == kk
+                                if np.any(mask):
+                                    s1[kk] += r_blk_arr[mask].sum(axis=0)
+                    m_grp = np.zeros((k_g, g_k), dtype=np.float64)
+                    for kk in range(k_g):
+                        if cnt[kk] >= 2.0:
+                            m_grp[kk] = s1[kk] / cnt[kk]
+                    s2 = np.zeros((k_g, g_k), dtype=np.float64)
+                    for r0 in range(0, n_k, r_blk):
+                        r1 = min(r0 + r_blk, n_k)
+                        mu_blk = np.outer(a_b[r0:r1], b_b)
+                        np.negative(mu_blk, out=mu_blk)
+                        np.expm1(mu_blk, out=mu_blk)
+                        np.negative(mu_blk, out=mu_blk)
+                        r_blk_arr = Cb_sub[r0:r1].toarray() if is_sp else np.array(Cb_sub[r0:r1], dtype=np.float64, copy=True)
+                        r_blk_arr -= mu_blk
+                        var_blk = 1.0 - mu_blk
+                        var_blk *= mu_blk
+                        np.maximum(var_blk, 1e-6, out=var_blk)
+                        np.sqrt(var_blk, out=var_blk)
+                        r_blk_arr /= var_blk
+                        del mu_blk, var_blk
+                        inv_blk = inv[r0:r1]
+                        for kk in range(k_g):
+                            if cnt[kk] >= 2.0:
+                                mask = inv_blk == kk
+                                if np.any(mask):
+                                    diff_blk = r_blk_arr[mask] - m_grp[kk]
+                                    s2[kk] += np.einsum("ij,ij->j", diff_blk, diff_blk)
+                    v_grp = np.zeros((k_g, g_k), dtype=np.float64)
+                    for kk in range(k_g):
+                        if cnt[kk] >= 2.0:
+                            v_grp[kk] = s2[kk] / (cnt[kk] - 1.0)
+                    within_v = np.sum((np.maximum(cnt - 1.0, 0.0)[:, None]) * v_grp, axis=0) / max(float(np.sum(cnt)) - float(k_g), 1.0)
+                    good_g = within_v > 1e-18
+                    if np.any(good_g):
+                        inv_wv = 1.0 / within_v[good_g]
+                        for a_i in range(k_g):
+                            if cnt[a_i] < 2.0:
+                                continue
+                            for b_i in range(a_i + 1, k_g):
+                                if cnt[b_i] < 2.0:
+                                    continue
+                                diff2 = float(np.sum(((m_grp[a_i, good_g] - m_grp[b_i, good_g]) ** 2) * inv_wv))
+                                noise_ab = float(np.sum((v_grp[a_i, good_g] / cnt[a_i] + v_grp[b_i, good_g] / cnt[b_i]) * inv_wv))
+                                if diff2 >= 2.0 * max(noise_ab, 1e-18):
+                                    return False
+            else:
+                Lk = L[keep_l]
+                if is_sp:
+                    csum_g = np.asarray(Ck.astype(np.float64, copy=False).sum(axis=0)).ravel()
+                    col_keep = np.flatnonzero(csum_g >= 5.0)
+                    if len(col_keep):
+                        F = sp.diags(1.0 / Lk) @ Ck[:, col_keep].astype(np.float64, copy=False)
+                        F2 = F.copy()
+                        F2.data **= 2
+                        m_grp = np.zeros((k_g, len(col_keep)), dtype=np.float64)
+                        v_grp = np.zeros((k_g, len(col_keep)), dtype=np.float64)
+                        for kk in range(k_g):
+                            nk = cnt[kk]
+                            if nk >= 2.0:
+                                mk = inv == kk
+                                mu_k = np.asarray(F[mk].sum(axis=0)).ravel() / nk
+                                s2_k = np.asarray(F2[mk].sum(axis=0)).ravel()
+                                m_grp[kk] = mu_k
+                                v_grp[kk] = np.maximum((s2_k - nk * mu_k * mu_k) / (nk - 1.0), 0.0)
+                else:
+                    Ck_f = np.asarray(Ck, dtype=np.float64)
+                    csum_g = Ck_f.sum(axis=0)
+                    col_keep = np.flatnonzero(csum_g >= 5.0)
+                    if len(col_keep):
+                        F = Ck_f[:, col_keep] / Lk[:, None]
+                        m_grp = np.zeros((k_g, len(col_keep)), dtype=np.float64)
+                        v_grp = np.zeros((k_g, len(col_keep)), dtype=np.float64)
+                        for kk in range(k_g):
+                            if cnt[kk] >= 2.0:
+                                sub_f = F[inv == kk]
+                                m_grp[kk] = sub_f.mean(axis=0)
+                                v_grp[kk] = sub_f.var(axis=0, ddof=1)
+                if len(col_keep):
+                    within_v = np.sum((np.maximum(cnt - 1.0, 0.0)[:, None]) * v_grp, axis=0) / max(float(np.sum(cnt)) - float(k_g), 1.0)
+                    good_g = within_v > 1e-18
+                    if np.any(good_g):
+                        inv_wv = 1.0 / within_v[good_g]
+                        for a_i in range(k_g):
+                            if cnt[a_i] < 2.0:
+                                continue
+                            for b_i in range(a_i + 1, k_g):
+                                if cnt[b_i] < 2.0:
+                                    continue
+                                diff2 = float(np.sum(((m_grp[a_i, good_g] - m_grp[b_i, good_g]) ** 2) * inv_wv))
+                                noise_ab = float(np.sum((v_grp[a_i, good_g] / cnt[a_i] + v_grp[b_i, good_g] / cnt[b_i]) * inv_wv))
+                                if diff2 >= 2.0 * max(noise_ab, 1e-18):
+                                    return False
+
+    X_res = X - qb @ (qb.T @ X)
+    from .gaps import groups
+    from .geometry import project
+    tr_res = groups(project(X_res, device=device), device=device)
+    return bool(int(tr_res.likely().max(initial=0)) == 0)
+
+
+def _whiten_compositional_null(
+    X_sub: np.ndarray,
+    counts,
+    counts_idx: np.ndarray | None = None,
+    sites: np.ndarray | None = None,
+) -> np.ndarray:
+    """Conditional mean and covariance whitening along observed log-exposure for static single-group count-coupled populations."""
+    X = np.asarray(X_sub, dtype=np.float64)
+    n, d = X.shape
+    if n < 8 or d == 0 or counts is None:
+        return X
+
+    c_idx = np.arange(n, dtype=np.int64) if counts_idx is None else np.asarray(counts_idx, dtype=np.int64)
+    is_binary = False
+    if isinstance(counts, _ResolvedCounts):
+        if counts.is_usable:
+            Cs = _read_rows_sparse_or_dense(counts.counts, c_idx)
+        elif counts.mode == "binary_01" and counts.binary_counts is not None:
+            is_binary = True
+            Cs = _read_rows_sparse_or_dense(counts.binary_counts, c_idx)
+        else:
+            return X
+    else:
+        Cs = _read_rows_sparse_or_dense(counts, c_idx)
+
+    is_sp = sp.issparse(Cs)
+    if is_binary:
+        if is_sp:
+            Cs_b = Cs.tocsr(copy=True)
+            Cs_b.data = (Cs_b.data > 0.0).astype(np.float64)
+            rsum = np.asarray(Cs_b.sum(axis=1)).ravel()
+        else:
+            rsum = (np.asarray(Cs, dtype=np.float64) > 0.0).sum(axis=1).astype(np.float64)
+        g_dim = max(float(Cs.shape[1]), 1.0)
+        frac = np.clip(rsum / g_dim, 1.0 / (2.0 * g_dim), 1.0 - 1.0 / (2.0 * g_dim))
+        log_l = np.log(-np.log1p(-frac))
+    else:
+        L = np.asarray(Cs.astype(np.float64, copy=False).sum(axis=1)).ravel() if is_sp else np.asarray(Cs, dtype=np.float64).sum(axis=1)
+        log_l = np.log(np.maximum(L, 1.0))
+
+    eps_f = float(np.finfo(np.float64).eps)
+    tiny_f = float(np.finfo(np.float64).tiny)
+
+    if sites is not None:
+        _, site_inv = np.unique(np.asarray(sites, dtype=np.int64), return_inverse=True)
+    else:
+        lex_x = np.lexsort(X.T[::-1])
+        Xs_lex = X[lex_x]
+        diff_x = np.r_[True, np.any(Xs_lex[1:] != Xs_lex[:-1], axis=1)]
+        grp_lex = np.cumsum(diff_x) - 1
+        site_inv = np.empty(n, dtype=np.int64)
+        site_inv[lex_x] = grp_lex
+
+    cnt_s = np.bincount(site_inv).astype(np.float64)
+    m_sites = len(cnt_s)
+    if m_sites < 8:
+        return X
+
+    if m_sites < n:
+        X_site = np.zeros((m_sites, d), dtype=np.float64)
+        np.add.at(X_site, site_inv, X)
+        X_site /= cnt_s[:, None]
+        l_site = np.bincount(site_inv, weights=log_l, minlength=m_sites) / cnt_s
+    else:
+        X_site = X
+        l_site = log_l
+
+    canon = np.lexsort((*X_site.T[::-1], l_site))
+    Xc = X_site[canon]
+    lc = l_site[canon]
+    w_mult = cnt_s[canon] / float(n)
+    n_base = 1.0 / max(float(w_mult @ w_mult), tiny_f)
+    if n_base < 8.0:
+        return X
+
+    mean_l = float(w_mult @ lc)
+    var_l = float(w_mult @ ((lc - mean_l) ** 2))
+    std_l = float(np.sqrt(max(var_l, 0.0)))
+    if std_l <= eps_f * max(1.0, float(np.max(np.abs(lc)))):
+        return X
+    q25, q50, q75 = _weighted_quantiles(lc, w_mult, np.array([0.25, 0.50, 0.75]))
+    iqr_scale = float(q75 - q25) / 1.3489795003921634
+    scale_l = min(std_l, iqr_scale) if iqr_scale > eps_f * max(1.0, float(np.max(np.abs(lc)))) else std_l
+    ell = (lc - float(q50)) / scale_l
+
+    # Exact 2-DOF Weingarten Haar coupling gate
+    mu_x = w_mult @ Xc
+    X0 = Xc - mu_x
+    Xw0 = X0 * np.sqrt(w_mult)[:, None]
+    m_dof = max(n_base - 1.0, 2.0)
+    tr_x = float(np.sum(Xw0 * Xw0))
+    gx = Xw0.T @ Xw0
+    vx = max(float(np.sum(gx * gx)) - (tr_x * tr_x) / m_dof, 0.0)
+    if vx <= 1e-30 or m_dof <= 3.0:
+        return X
+    ell_c = ell - float(w_mult @ ell)
+    ell2 = ell_c * ell_c - float(w_mult @ (ell_c * ell_c))
+    b_raw = np.column_stack([ell_c, ell2]) * np.sqrt(w_mult)[:, None]
+    qb, rb = np.linalg.qr(b_raw, mode="reduced")
+    drb = np.abs(np.diag(rb))
+    qb = qb[:, drb > 1e-10 * max(float(drb[0]), 1e-30)]
+    q_rk = int(qb.shape[1])
+    if q_rk == 0 or m_dof <= float(q_rk) + 1.0:
+        return X
+    qt_x = qb.T @ Xw0
+    s_obs = float(np.sum(qt_x * qt_x))
+    e_s = (float(q_rk) / m_dof) * tr_x
+    var_s = (2.0 * float(q_rk) * (m_dof - float(q_rk)) / ((m_dof - 1.0) * m_dof * (m_dof + 2.0))) * vx
+    nu_s = max(2.0 * e_s * e_s / max(var_s, 1e-30), 1.0)
+    if s_obs <= e_s * float(chi2.isf(0.001, df=nu_s) / nu_s):
+        return X
+
+    bw = float(n_base ** (-0.2))
+    m_grid = min(64, max(4, int(np.ceil(4.0 / bw)) + 1))
+    raw_knots = _weighted_quantiles(ell, w_mult, np.linspace(0.0, 1.0, m_grid))
+    knots = [float(raw_knots[0])]
+    for kv in raw_knots[1:]:
+        if float(kv) - knots[-1] > 1e-8:
+            knots.append(float(kv))
+    if len(knots) < 2:
+        return X
+    knots_arr = np.asarray(knots, dtype=np.float64)
+    m_knots = len(knots_arr)
+
+    cov_glob = gx / max(1.0 - float(w_mult @ w_mult), tiny_f)
+
+    mus = np.empty((m_knots, d), dtype=np.float64)
+    inv_sqrts = np.empty((m_knots, d, d), dtype=np.float64)
+    for k, g_val in enumerate(knots_arr):
+        if 0 < k < m_knots - 1:
+            local_gap = min(g_val - float(knots_arr[k - 1]), float(knots_arr[k + 1]) - g_val)
+        elif k > 0:
+            local_gap = g_val - float(knots_arr[k - 1])
+        else:
+            local_gap = float(knots_arr[1]) - g_val
+        bw_k = max(bw, 0.5 * local_gap)
+        z = (ell - g_val) / max(bw_k, tiny_f)
+        w_kern = np.exp(-0.5 * np.minimum(z * z, 500.0))
+        w_comb = w_mult * w_kern
+        w_sum = float(np.sum(w_comb))
+        w = w_comb / max(w_sum, tiny_f)
+        n_eff = (w_sum * w_sum) / max(float(np.dot(w_comb, w_comb)), tiny_f)
+        mu_k = w @ Xc
+        mus[k] = mu_k
+        dx = Xc - mu_k
+        cov_loc = (dx * w[:, None]).T @ dx
+        shrink = min(1.0, float(d) / max(n_eff, 1.0))
+        cov_k = (1.0 - shrink) * cov_loc + shrink * cov_glob
+        cov_k = 0.5 * (cov_k + cov_k.T)
+        evals, evecs = eigh(cov_k)
+        ev_floor = max(m_sites, d) * eps_f * max(float(evals[-1]), 0.0)
+        inv_s = np.where(evals > ev_floor, 1.0 / np.sqrt(np.maximum(evals, tiny_f)), 0.0)
+        inv_sqrts[k] = (evecs * inv_s[None, :]) @ evecs.T
+
+    idx1 = np.clip(np.searchsorted(knots_arr, ell, side="right"), 1, m_knots - 1)
+    idx0 = idx1 - 1
+    denom_k = np.maximum(knots_arr[idx1] - knots_arr[idx0], tiny_f)
+    frac_k = np.clip((ell - knots_arr[idx0]) / denom_k, 0.0, 1.0)[:, None]
+    mu_i = (1.0 - frac_k) * mus[idx0] + frac_k * mus[idx1]
+    dx_all = Xc - mu_i
+    out_c = np.empty_like(Xc)
+    for k in range(m_knots - 1):
+        sel = np.flatnonzero(idx0 == k)
+        if len(sel):
+            fk = frac_k[sel]
+            out_c[sel] = (1.0 - fk) * (dx_all[sel] @ inv_sqrts[k]) + fk * (dx_all[sel] @ inv_sqrts[k + 1])
+    out_c -= (w_mult @ out_c)[None, :]
+    out_site = np.empty_like(X_site)
+    out_site[canon] = out_c
+    return out_site[site_inv] if m_sites < n else out_site
+
+
+def _is_piecewise_compositional_null(
+    X_sub: np.ndarray,
+    counts,
+    tree,
+    counts_idx: np.ndarray | None = None,
+    device: str = "cpu",
+    sites: np.ndarray | None = None,
+    row_group: np.ndarray | None = None,
+) -> dict:
+    """Exact group-wise Rank-K compositional Poisson/Bernoulli null test across separated clusters of ``tree``.
+
+    Certifies null iff:
+      1. ``part.tree.label`` (density-basin leaves, or explicit ``row_group``) resolves ``K >= 2`` clusters, every one of which has ``>= 16``
+         valid primitive count rows whose leading scaled residual singular value lies inside the exact
+         Bandeira-van Handel + Tracy-Widom TW1 99% upper bulk edge (``sv1 <= mp_hi``; zero untested leaves),
+      2. Centered ``X`` exhibits statistically significant global Weingarten Haar RV coupling (``z_rv > norm.isf(0.001)``)
+         with observed count depth/composition, and
+      3. Removing each separated cluster's centroid and ``[lz, lz^2, lz^3]`` exposure basis leaves ``X_r``
+         with zero certified manifold structure across all primitive cells.
+    """
+    n_sub = int(X_sub.shape[0])
+    if n_sub < 32 or counts is None or tree is None:
+        return {"is_null": False}
+
+    c_idx = np.arange(n_sub, dtype=np.int64) if counts_idx is None else np.asarray(counts_idx, dtype=np.int64)
+    is_binary = False
+    if isinstance(counts, _ResolvedCounts):
+        if counts.is_usable:
+            Cs_all = _read_rows_sparse_or_dense(counts.counts, c_idx)
+        elif counts.mode == "binary_01" and counts.binary_counts is not None:
+            is_binary = True
+            Cs_all = _read_rows_sparse_or_dense(counts.binary_counts, c_idx)
+        else:
+            return {"is_null": False}
+    else:
+        return {"is_null": False}
+
+    if row_group is None:
+        if len(tree.label) != n_sub:
+            return {"is_null": False}
+        row_grp_arr = np.asarray(tree.label, dtype=np.int64)
+    else:
+        row_grp_arr = np.asarray(row_group, dtype=np.int64)
+        if len(row_grp_arr) != n_sub:
+            return {"is_null": False}
+
+    is_sp = sp.issparse(Cs_all)
+    if is_sp:
+        Cs_all = Cs_all.tocsr(copy=True)
+        Cs_all.sum_duplicates()
+
+    prim_rows = _primitive_rows(sites, Cs_all)
+    if prim_rows is not None:
+        X_work = np.asarray(X_sub, dtype=np.float64)[prim_rows]
+        Cs_all = Cs_all[prim_rows]
+        row_grp_arr = row_grp_arr[prim_rows]
+        n_work = int(X_work.shape[0])
+        if n_work < 32:
+            return {"is_null": False}
+    else:
+        X_work = np.asarray(X_sub, dtype=np.float64)
+        n_work = n_sub
+
+    uniq_grps = np.unique(row_grp_arr)
+    if len(uniq_grps) < 2:
+        return {"is_null": False}
+
+    Xr_full = np.array(X_work, dtype=np.float64, copy=True)
+    d = int(Xr_full.shape[1])
+    total_removed_dof = 0
+    max_mp_ratio = 0.0
+
+    for g_val in uniq_grps:
+        idx_v = np.flatnonzero(row_grp_arr == g_val)
+        nv = int(len(idx_v))
+        if nv < 16:
+            return {"is_null": False}
+        Cv = Cs_all[idx_v]
+        Xv = Xr_full[idx_v]
+        if is_binary:
+            if is_sp:
+                Cv_b = Cv.tocsr(copy=True)
+                Cv_b.data = (Cv_b.data > 0.0).astype(np.float64)
+                Cv_b.eliminate_zeros()
+                rsum = np.asarray(Cv_b.sum(axis=1)).ravel()
+            else:
+                Cv_b = (np.asarray(Cv, dtype=np.float64) > 0.0).astype(np.float64)
+                rsum = Cv_b.sum(axis=1)
+            keep_r = (rsum > 0.0) & (rsum < float(Cv_b.shape[1]))
+            if int(np.count_nonzero(keep_r)) < 16:
+                return {"is_null": False}
+            Cv_k = Cv_b[keep_r] if not np.all(keep_r) else Cv_b
+            gsum = np.asarray(_sparse_col_sum_f64(Cv_k, Cv_k.shape[1])).ravel() if is_sp else Cv_k.sum(axis=0)
+            keep_c = (gsum > 0.0) & (gsum < float(Cv_k.shape[0]))
+            if int(np.count_nonzero(keep_c)) < 4:
+                return {"is_null": False}
+            Cv_nz = Cv_k[:, np.where(keep_c)[0]].tocsr() if is_sp else Cv_k[:, keep_c]
+            alpha, beta = _fit_bernoulli_cloglog_rank1(Cv_nz)
+            op_v = _BinaryResidualOp(Cv_nz, alpha, beta)
+            if op_v.max_v <= 1e-30:
+                return {"is_null": False}
+            g_tot_dim = max(float(Cv_b.shape[1]), 1.0)
+            frac_all = np.clip(rsum / g_tot_dim, 1.0 / (2.0 * g_tot_dim), 1.0 - 1.0 / (2.0 * g_tot_dim))
+            log_lv = np.log(-np.log1p(-frac_all))
+        else:
+            Lv = np.asarray(Cv.astype(np.float64, copy=False).sum(axis=1)).ravel() if is_sp else np.asarray(Cv, dtype=np.float64).sum(axis=1)
+            keep_r = Lv > 0.0
+            if int(np.count_nonzero(keep_r)) < 16:
+                return {"is_null": False}
+            Cv_k = Cv[keep_r] if not np.all(keep_r) else Cv
+            Lv_k = Lv[keep_r]
+            gsum = np.asarray(_sparse_col_sum_f64(Cv_k, Cv_k.shape[1])).ravel() if is_sp else np.asarray(Cv_k, dtype=np.float64).sum(axis=0)
+            nz = np.where(gsum > 0.0)[0]
+            if nz.size < 4:
+                return {"is_null": False}
+            Cv_nz = Cv_k[:, nz].tocsr() if is_sp else np.asarray(Cv_k, dtype=np.float64)[:, nz]
+            op_v = _PoissonResidualOp(Cv_nz, Lv_k, gsum[nz], float(np.sum(Lv_k)))
+            log_lv = np.log(np.maximum(Lv, 1.0))
+
+        sv1 = op_v.leading_sv()
+        sr = float(np.sqrt(max(float(np.max(op_v.row_vsum)), 1e-12)))
+        sc = float(np.sqrt(max(op_v.col_vmax, 1e-12)))
+        mp_var = sr + sc
+        sig_tw = mp_var * ((1.0 / sr + 1.0 / sc) ** (1.0 / 3.0))
+        mp_hi = float(np.sqrt(mp_var * mp_var + 2.0234 * sig_tw))
+        mp_ratio = sv1 / max(mp_hi, 1e-12)
+        max_mp_ratio = max(max_mp_ratio, mp_ratio)
+        if sv1 > mp_hi:
+            return {"is_null": False, "poisson_mp_ratio": max_mp_ratio}
+
+        std_lv = float(np.std(log_lv))
+        if std_lv > 1e-12:
+            lz = (log_lv - float(np.mean(log_lv))) / std_lv
+            bas = np.column_stack([np.ones(nv), lz, lz * lz, lz * lz * lz])
+        else:
+            bas = np.ones((nv, 1))
+        qb, rb = np.linalg.qr(bas, mode="reduced")
+        dr = np.abs(np.diag(rb))
+        qb = qb[:, dr > 1e-10 * max(float(dr[0]), 1e-30)]
+        Xv_res = Xv - qb @ (qb.T @ Xv)
+        if is_binary and len(op_v.row_vsum) > 0:
+            rv_mean = max(float(np.mean(op_v.row_vsum)), 1e-12)
+            rv_rel = np.ones(nv, dtype=np.float64)
+            rv_rel[keep_r] = np.maximum(op_v.row_vsum, 1e-12) / rv_mean
+            Xv_res = Xv_res / np.sqrt(rv_rel)[:, None]
+        Xr_full[idx_v] = Xv_res
+        total_removed_dof += int(qb.shape[1])
+
+    Xc0 = X_work - np.mean(X_work, axis=0, keepdims=True)
+    m_all = float(n_work - 1)
+    tr_x0 = float(np.sum(Xc0 * Xc0))
+    gx0 = Xc0.T @ Xc0
+    vx0 = max(float(np.sum(gx0 * gx0)) - (tr_x0 * tr_x0) / m_all, 0.0)
+    if vx0 <= 1e-30 or m_all < 4.0:
+        return {"is_null": False, "poisson_mp_ratio": max_mp_ratio}
+
+    if is_sp:
+        rsum_all = np.asarray(Cs_all.astype(np.float64, copy=False).sum(axis=1)).ravel()
+        g_tot = np.asarray(_sparse_col_sum_f64(Cs_all, Cs_all.shape[1])).ravel()
+        cp_dot = np.asarray(Cs_all @ (g_tot / max(float(n_work), 1.0)), dtype=np.float64).ravel()
+    else:
+        arr_c = np.asarray(Cs_all, dtype=np.float64)
+        rsum_all = arr_c.sum(axis=1)
+        g_tot = arr_c.sum(axis=0)
+        cp_dot = arr_c @ (g_tot / max(float(n_work), 1.0))
+
+    v_depth = np.log(np.maximum(rsum_all, 1.0))
+    v_depth -= float(np.mean(v_depth))
+    v_comp = cp_dot / np.maximum(rsum_all, 1.0)
+    v_comp -= float(np.mean(v_comp))
+
+    cols_c = [v / float(np.linalg.norm(v)) for v in (v_depth, v_comp) if float(np.linalg.norm(v)) > 1e-12]
+    if not cols_c:
+        return {"is_null": False, "poisson_mp_ratio": max_mp_ratio}
+    qc, rc_mat = np.linalg.qr(np.column_stack(cols_c), mode="reduced")
+    drc = np.abs(np.diag(rc_mat))
+    qc = qc[:, drc > 1e-10 * max(float(drc[0]), 1e-30)]
+    q_rank = int(qc.shape[1])
+    if q_rank == 0 or m_all <= float(q_rank) + 1.0:
+        return {"is_null": False, "poisson_mp_ratio": max_mp_ratio}
+
+    qt_x = qc.T @ Xc0
+    s_couple = float(np.sum(qt_x * qt_x))
+    e_couple = (float(q_rank) / m_all) * tr_x0
+    var_couple = (2.0 * float(q_rank) * (m_all - float(q_rank)) / ((m_all - 1.0) * m_all * (m_all + 2.0))) * vx0
+    nu_c = max(2.0 * e_couple * e_couple / max(var_couple, 1e-30), 1.0)
+    max_z_rv = (s_couple - e_couple) / float(np.sqrt(max(var_couple, 1e-30)))
+    if s_couple <= e_couple * float(chi2.isf(0.001, df=nu_c) / nu_c):
+        return {"is_null": False, "poisson_mp_ratio": max_mp_ratio, "counts_coupling_z": max_z_rv}
+
+    from .geometry import Projection, project
+    from .support import certify
+
+    m_dof = max(4, n_work - total_removed_dof)
+    pr = project(Xr_full, device=device)
+    tw_noise = _mp_tw_bulk_noise(pr.values, m_dof, d)
+    pr_exc = Projection(
+        center=pr.center,
+        mantissa=pr.mantissa,
+        axes=pr.axes,
+        values=pr.values,
+        scores=pr.scores,
+        order=pr.order,
+        noise=max(float(pr.noise), tw_noise),
+        exponent=pr.exponent,
+        measured_sites=pr.measured_sites,
+    )
+    sup_r = certify(pr_exc, device=device)
+    return {
+        "is_null": bool(not sup_r.active),
+        "poisson_mp_ratio": max_mp_ratio,
+        "counts_coupling_z": max_z_rv,
+    }

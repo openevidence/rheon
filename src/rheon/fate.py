@@ -149,7 +149,7 @@ def arms(rank: np.ndarray, weight, *, device="cpu") -> list[tuple[np.ndarray, fl
         if result is not None:
             return result
     level, first = np.unique(edges, return_index=True)
-    stop = np.append(first[1:], len(edges)).tolist()
+    stop = [*first[1:].tolist(), len(edges)]
     row, col = row.tolist(), col.tolist()
     del depth, edges
     parent, size, total = list(range(n)), [1] * n, height.tolist()

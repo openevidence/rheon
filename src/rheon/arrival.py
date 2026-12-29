@@ -11,7 +11,7 @@ from scipy.stats import t as student_t
 
 from .device import action, share
 from .geometry import EPS, blocks, midrank
-from .graph import Neighborhood, StagedTransfer, Transfer, mesh, tract_size
+from .graph import Neighborhood, StagedTransfer, Transfer, tract_size
 from .kinetic import Harmonics
 from .solve import positive_factor
 from .tables import cross, even, host, products, scaled, sums, take

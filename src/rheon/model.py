@@ -13,7 +13,7 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
 from .arrival import Axes, midrank, passages, unit_interval
-from .counts_null import _is_poisson_compositional_null, resolve_counts_matrix
+from .counts_null import _is_depth_split_single_group, _is_piecewise_compositional_null, _is_poisson_compositional_null, _whiten_compositional_null, resolve_counts_matrix
 from .device import action, cuda_array, one_thread_per_product, share, workspace
 from .drivers import rank_driver_genes, score_switch_genes
 from .fate import absorb, endpoint_sets, fronts, mobility
@@ -402,23 +402,44 @@ class Rheon:
 
         # Optional orthogonal count-matrix compositional depth-null certification
         poisson_meta: dict = {}
-        is_counts_null = False
+        Xw_c = None
         if loops is None and resolved_counts is not None and resolved_counts.mode != "non_count":
             X_sub_cn = host(pop_c.scores)
             c_idx = orig_idx[pop_c.order]
-            if is_active or (support.groups <= 1 and len(p.order) >= 8):
+            sites_cn = None if site_index_map is None else site_index_map[pop_c.order]
+            pw_used = False
+            if is_active or root_local is not None or (support.groups <= 1 and len(p.order) >= 8):
                 poisson_meta = _is_poisson_compositional_null(
                     X_sub_cn, resolved_counts, counts_idx=c_idx, seed=self.random_state, device=device,
-                    sites=None if site_index_map is None else site_index_map[pop_c.order],
+                    sites=sites_cn,
                 )
+                if not poisson_meta.get("is_null", False) and poisson_meta.get("poisson_mp_ratio", 0.0) > 1.0 and part.tree is not None and part.tree.leaves >= 2:
+                    site_grp = p.inverse_rows(part.tree.label)
+                    row_grp_cn = (site_grp if site_index_map is None else site_grp[site_index_map])[pop_c.order]
+                    pw_meta = _is_piecewise_compositional_null(
+                        X_sub_cn, resolved_counts, part.tree, counts_idx=c_idx, device=device, sites=sites_cn, row_group=row_grp_cn,
+                    )
+                    if pw_meta.get("is_null", False):
+                        poisson_meta = pw_meta
+                        pw_used = True
                 if poisson_meta.get("is_null", False):
-                    is_counts_null = True
                     is_active = False
                     live = np.zeros(len(p.order), dtype=bool)
                     n_cyc, rings = 0, []
                     cyc_phase = np.full(len(p.order), np.nan, dtype=np.float64)
                     loop_weight = np.zeros(len(p.order), dtype=np.float64)
                     static_reason = "poisson_compositional_null"
+            if not is_active and root_local is not None and not pw_used and not keep_local_for_align:
+                likely_grp_cn = None
+                if part.tree is not None and part.tree.leaves >= 2:
+                    site_lk = p.inverse_rows(part.tree.likely())
+                    likely_grp_cn = (site_lk if site_index_map is None else site_lk[site_index_map])[pop_c.order]
+                if _is_depth_split_single_group(
+                    X_sub_cn, resolved_counts, counts_idx=c_idx, device=device, sites=sites_cn, row_group=likely_grp_cn
+                ):
+                    Xw_ord = _whiten_compositional_null(X_sub_cn, resolved_counts, counts_idx=c_idx, sites=sites_cn)
+                    if not np.array_equal(Xw_ord, X_sub_cn):
+                        Xw_c = pop_c.inverse_rows(Xw_ord)
 
         n_sites = len(p.order)
 
@@ -449,6 +470,8 @@ class Rheon:
             is_active=is_active,
             static_reason=static_reason,
             poisson_meta=poisson_meta,
+            whitened_scores=Xw_c,
+            comp_projection=pop_c,
             is_static=~_expand(p.inverse_rows(live)),
             evidence=np.zeros(n_c) if support.evidence is None else _expand(p.inverse_rows(support.evidence)),
             pseudotime=np.full(n_c, np.nan, dtype=np.float64),
@@ -485,7 +508,7 @@ class Rheon:
             together = device == "cpu" and n_sites <= 16384
             jobs = [lambda: harmonics(graph, graph.degree, graph.life), lambda: passages(graph, local, anchor_list, device=device)]
             if together:
-                jobs.append(partial(fronts, local, y, device))
+                jobs.append(partial(fronts, local, p.resolved(), device))
             del y
             modes, walk, *beside = _all_of(jobs, together)
             graph.symmetric = None
@@ -573,7 +596,7 @@ class Rheon:
             kinetic_rank = int(modes.rank)
             del modes, axes
             y_end = p.metric()
-            batch = endpoint_sets(walk, clock, beside[0] if beside else fronts(local, y_end, device), anchor_list or stem_anchor, rank, clock_oriented, x=y_end)
+            batch = endpoint_sets(walk, clock, beside[0] if beside else fronts(local, p.resolved(), device), anchor_list or stem_anchor, rank, clock_oriented, x=y_end)
             del jobs, beside, y_end
             walk_alpha, walk_scale = walk.alpha, walk.scale
             del walk, rank
@@ -1176,7 +1199,23 @@ class Rheon:
                 for phase in c["rings"]:
                     rings.append(np.full(n, np.nan))
                     rings[-1][c["orig_idx"]] = phase
-            root_distance = _root_distance(X, population, root_list, device, whole.near, rings)
+            if any(c["whitened_scores"] is not None for c in comp_results):
+                if len(comp_results) == 1:
+                    X_rd = comp_results[0]["whitened_scores"]
+                else:
+                    X_rd = np.array(host(population.inverse_rows(population.scores)), dtype=np.float64, copy=True)
+                    for c in comp_results:
+                        if c["whitened_scores"] is not None:
+                            cw = c["whitened_scores"]
+                            pc = c["comp_projection"]
+                            orig_sq = float(np.mean(np.sum(np.asarray(host(pc.scores), dtype=np.float64) ** 2, axis=1)))
+                            whit_sq = float(np.mean(np.sum(cw * cw, axis=1)))
+                            rms_s = float(np.sqrt(orig_sq / max(whit_sq, float(np.finfo(np.float64).tiny)))) if whit_sq > 0.0 else 1.0
+                            Xw_amb = pc.center + float(pc.scale) * ((cw * rms_s) @ pc.axes.T)
+                            X_rd[c["orig_idx"]] = population.transform(Xw_amb)
+                root_distance = _root_distance(X_rd, project(X_rd, device=device), root_list, device, None, rings)
+            else:
+                root_distance = _root_distance(X, population, root_list, device, whole.near, rings)
 
         sites_out = np.concatenate(fate_sites_list) if fate_sites_list else np.empty(0, dtype=np.int64)
         support_out = np.concatenate(fate_support_list) if fate_support_list else np.empty(0, dtype=np.float64)
