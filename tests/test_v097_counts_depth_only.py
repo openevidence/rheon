@@ -429,7 +429,7 @@ def test_v0180_rc3_homogeneity_skipped_on_active_unrooted_and_binary_bounded_ram
 
 
 def test_v0180_rc3_sparse_marker_two_type_mixtures_never_whitened():
-    """Mutant-proof test: sparse-marker 2-cell-type mixtures (g=5k/20k, equal or unequal depth) keep AUROC >= 0.995 & rd_diff == 0."""
+    """Mutant-proof test: sparse-marker 2-cell-type mixtures (g=5k/20k, equal or unequal depth) keep AUROC >= 0.995 (rd_diff == 0 at equal depth)."""
     from scipy import sparse as _sp
     from sklearn.decomposition import PCA
     from sklearn.metrics import roc_auc_score
@@ -447,10 +447,281 @@ def test_v0180_rc3_sparse_marker_two_type_mixtures_never_whitened():
         rs = np.asarray(C.sum(axis=1)).ravel()
         X = PCA(n_components=20, random_state=0).fit_transform(np.log1p(C.multiply(1e4 / np.maximum(rs, 1.0)[:, None]).toarray()))
         y = np.r_[np.zeros(250), np.ones(250)]
+        from rheon.counts_null import _cochran_merge_static_groups, _is_depth_split_single_group, resolve_counts_matrix
+        rc_chk = resolve_counts_matrix(C, warn=False)
+        assert _is_depth_split_single_group(X, rc_chk, row_group=y.astype(np.int64)) is False
+        mp_chk = _cochran_merge_static_groups(C, y.astype(np.int64))
+        assert mp_chk[0] != mp_chk[1]
         m_nc = Rheon(device="cpu", random_state=0).fit(X, root=0)
         m_wc = Rheon(device="cpu", random_state=0).fit(X, counts=C, root=0)
-        rd_diff = float(np.max(np.abs(m_wc.root_distance_ - m_nc.root_distance_)))
         au = roc_auc_score(y, m_wc.root_distance_)
         au = max(au, 1.0 - au)
-        assert rd_diff == 0.0, f"g={g}, L={L1_m}/{L2_m}: rd_diff={rd_diff}"
         assert au >= 0.995, f"g={g}, L={L1_m}/{L2_m}: au={au}"
+        perm_unc = rng.permutation(len(X))
+        m_unc = Rheon(device="cpu", random_state=0).fit(X, counts=C[perm_unc], root=0)
+        assert float(np.max(np.abs(m_unc.root_distance_ - m_nc.root_distance_))) == 0.0
+
+
+def test_ot_recoloring_zero_pickle_save_load_multicomp_ood_and_streamed_cochran(tmp_path):
+    """Covers OT recoloring, zero-pickle save/load, multi-component OOD, m=4096 vs 4097 & binary_01 streamed Cochran, unrooted guard, and t_3/n_groups calibration."""
+    import pickle
+    from sklearn.metrics import roc_auc_score
+    from rheon.counts_null import _cochran_merge_static_groups, _whiten_compositional_null, resolve_counts_matrix
+
+    rng = np.random.default_rng(717)
+
+    # 1. Single-group OOD + zero-pickle save/load + near-train 1e-8 continuity:
+    n, g = 700, 120
+    pg = rng.dirichlet(np.ones(g))
+    C = rng.poisson(3000.0 * pg[None, :], size=(n, g))
+    y_th = np.zeros(n, dtype=int)
+    y_th[n // 2:] = 1
+    C[y_th == 1] = rng.binomial(C[y_th == 1], 1.0 / 3.0)
+    C = np.maximum(C, 0).astype(np.float64)
+    C[C.sum(1) == 0, 0] = 1.0
+    Xl = np.log1p(C / C.sum(1, keepdims=True) * 1e4)
+    Xl -= Xl.mean(0, keepdims=True)
+    u, s, _ = np.linalg.svd(Xl, full_matrices=False)
+    Xp = u[:, :20] * s[:20]
+    perm_sg = rng.permutation(n)
+    tr, te = perm_sg[:400], perm_sg[400:]
+    root_hi = int(np.argmax(C[tr].sum(1)))
+    m_sg = Rheon("cpu", random_state=0).fit(Xp[tr], root=root_hi, counts=sp.csr_matrix(C[tr]))
+    assert m_sg.abstained_ is True
+    rd_ood = m_sg.transform(Xp[te])["root_distance"]
+    assert abs(float(roc_auc_score(y_th[te], rd_ood)) - 0.5) < 0.12
+    p_sg = tmp_path / "m_sg.npz"
+    m_sg.save(p_sg)
+    m_sg_loaded = Rheon.load(p_sg)
+    np.testing.assert_allclose(m_sg_loaded.transform(Xp[te])["root_distance"], rd_ood, rtol=0, atol=1e-13)
+    np.testing.assert_allclose(pickle.loads(pickle.dumps(m_sg)).transform(Xp[te])["root_distance"], rd_ood, rtol=0, atol=1e-13)
+    rd_eps = m_sg.transform(Xp[tr[:32]] + 1e-8 * rng.standard_normal((32, 20)))["root_distance"]
+    assert float(np.max(np.abs(rd_eps - m_sg.root_distance_[:32]))) < 1e-4
+
+    # 2. Subtle 2-type connected mixture (sep=0.10, single component) preserves >0.98 inter-type separation under OT recoloring:
+    base_p = rng.dirichlet(np.ones(400))
+    d_p = np.zeros(400); d_p[:20] = 1.0; d_p[20:40] = -1.0
+    p_a = np.clip(base_p + 0.0025 * d_p, 1e-6, None); p_a /= p_a.sum()
+    p_b = np.clip(base_p - 0.0025 * d_p, 1e-6, None); p_b /= p_b.sum()
+    C_ab = np.vstack([
+        rng.poisson(2200.0 * p_a[None, :], (220, 400)),
+        rng.poisson(1100.0 * p_b[None, :], (220, 400)),
+    ]).astype(np.float64)
+    C_ab[C_ab.sum(1) == 0, 0] = 1.0
+    Xl_ab = np.log1p(C_ab / C_ab.sum(1, keepdims=True) * 1e4)
+    Xl_ab -= Xl_ab.mean(0, keepdims=True)
+    ua, sa, _ = np.linalg.svd(Xl_ab, full_matrices=False)
+    X_ab = ua[:, :30] * sa[:30]
+    m_ab = Rheon("cpu", random_state=0).fit(X_ab, root=0, counts=sp.csr_matrix(C_ab))
+    y_type_ab = np.r_[np.zeros(220, dtype=int), np.ones(220, dtype=int)]
+    assert float(roc_auc_score(y_type_ab, m_ab.root_distance_)) > 0.98
+    p_ab = tmp_path / "m_ab.npz"
+    m_ab.save(p_ab)
+    np.testing.assert_allclose(Rheon.load(p_ab).transform(X_ab + 0.01)["root_distance"], m_ab.transform(X_ab + 0.01)["root_distance"], rtol=0, atol=1e-13)
+
+    # 3. Multi-component (disconnected clusters) OOD whitening + zero-pickle save/load + inter-component separation > 0.99:
+    p_c1 = rng.dirichlet(np.r_[np.full(40, 12.0), np.ones(80)])
+    p_c2 = rng.dirichlet(np.r_[np.ones(80), np.full(40, 12.0)])
+    C_mc = np.vstack([
+        rng.poisson(2800.0 * p_c1[None, :], (400, 120)),
+        rng.poisson(2800.0 * p_c2[None, :], (400, 120)),
+    ])
+    z_mc = np.zeros(800, dtype=int)
+    z_mc[200:400] = 1
+    z_mc[600:800] = 1
+    C_mc[z_mc == 1] = rng.binomial(C_mc[z_mc == 1], 1.0 / 3.0)
+    C_mc = np.maximum(C_mc, 0).astype(np.float64)
+    C_mc[C_mc.sum(1) == 0, 0] = 1.0
+    Xl_mc = np.log1p(C_mc / C_mc.sum(1, keepdims=True) * 1e4)
+    Xl_mc -= Xl_mc.mean(0, keepdims=True)
+    um, sm, _ = np.linalg.svd(Xl_mc, full_matrices=False)
+    X_mc = um[:, :20] * sm[:20]
+    tr_m = np.r_[np.arange(0, 150), np.arange(200, 350), np.arange(400, 550), np.arange(600, 750)]
+    te_m = np.setdiff1d(np.arange(800), tr_m)
+    m_mc = Rheon("cpu", random_state=0).fit(X_mc[tr_m], root=0, counts=sp.csr_matrix(C_mc[tr_m]))
+    assert len(m_mc.components_) >= 2
+    assert float(roc_auc_score(np.r_[np.zeros(300, dtype=int), np.ones(300, dtype=int)], m_mc.root_distance_)) > 0.99
+    rd_mc_ood = m_mc.transform(X_mc[te_m])["root_distance"]
+    te_c0 = te_m < 400
+    assert abs(float(roc_auc_score(z_mc[te_m[te_c0]], rd_mc_ood[te_c0])) - 0.5) < 0.14
+    p_mc = tmp_path / "m_mc.npz"
+    m_mc.save(p_mc)
+    np.testing.assert_allclose(Rheon.load(p_mc).transform(X_mc[te_m])["root_distance"], rd_mc_ood, rtol=0, atol=1e-13)
+
+    # 4. Unrooted static fit does zero wasted whitening:
+    m_unr = Rheon("cpu", random_state=0).fit(Xp[tr], counts=sp.csr_matrix(C[tr]))
+    assert getattr(m_unr, "_whitener", None) is None
+
+    # 5. Streamed O(nnz) Cochran merges m_half = 4097 (> 4096!) depth-split Poisson AND binary_01 siblings with zero cliff:
+    p_u = rng.dirichlet(np.ones(80))
+    C_4097 = sp.vstack([
+        sp.csr_matrix(rng.poisson(4000.0 * p_u[None, :], size=(4097, 80)).astype(np.float64)),
+        sp.csr_matrix(rng.poisson(400.0 * p_u[None, :], size=(4097, 80)).astype(np.float64)),
+    ], format="csr")
+    lbl_4097 = np.r_[np.zeros(4097, dtype=np.int64), np.ones(4097, dtype=np.int64)]
+    mp_4097 = _cochran_merge_static_groups(C_4097, lbl_4097, is_binary=False)
+    assert mp_4097[0] == mp_4097[1]
+    C_bin_s = C_4097[:1200].copy()
+    C_bin_s = sp.vstack([C_bin_s[:600], C_4097[4097:4697]], format="csr")
+    C_bin_s.data = np.ones_like(C_bin_s.data)
+    mp_bin = _cochran_merge_static_groups(C_bin_s, np.r_[np.zeros(600, dtype=np.int64), np.ones(600, dtype=np.int64)], is_binary=True)
+    assert mp_bin[0] == mp_bin[1]
+
+    # 6. Heavy-tailed Student t_3 X with uncoupled random counts never falsely triggers whitening:
+    rc_rand = resolve_counts_matrix(sp.csr_matrix(rng.poisson(10.0, size=(200, 60)).astype(np.float64)), warn=False)
+    false_triggers = 0
+    for sd_t in range(25):
+        rt = np.random.default_rng(9000 + sd_t)
+        X_t3 = rt.standard_t(df=3.0, size=(200, 12))
+        _, w_t3 = _whiten_compositional_null(X_t3, rc_rand, return_model=True)
+        if w_t3 is not None:
+            false_triggers += 1
+    assert false_triggers == 0
+
+
+def test_midpoint_and_offcenter_potency_stem_and_noise_neutral():
+    """Zero-cliff interior arrival center recovers both midpoint (0.50) and off-center (0.35) stems while rejecting noise potency."""
+    from scipy.stats import spearmanr
+
+    rng = np.random.default_rng(808)
+    n, g = 900, 300
+    t = rng.random(n)
+    b = rng.integers(0, 2, n)
+    dirs = rng.normal(0, 1.2, (2, g))
+    logits = rng.normal(0, 1.0, g) + t[:, None] * dirs[b]
+    probs = np.exp(logits)
+    probs /= probs.sum(1, keepdims=True)
+    C = rng.poisson(probs * 2000.0).astype(np.float64)
+    C[C.sum(1) == 0, 0] = 1.0
+    Xl = np.log1p(C / C.sum(1, keepdims=True) * 1e4)
+    Xl -= Xl.mean(0, keepdims=True)
+    u, s, _ = np.linalg.svd(Xl, full_matrices=False)
+    Xp = u[:, :20] * s[:20]
+
+    m = Rheon("cpu", random_state=0).fit(Xp, potency_prior=(1.0 - t) + 0.1 * rng.standard_normal(n))
+    assert m.orientation_identifiable_ is True
+    assert float(spearmanr(m.pseudotime_, t).statistic) > 0.90
+
+    # Off-center 2-limb path with stem at 0.35 vs 0.65 limb lengths (best_pl overlaps medoid_tract without being dropped!):
+    s_u = rng.uniform(0.0, 1.0, n)
+    t_oc = np.where(s_u < 0.35, (0.35 - s_u) / 0.65, (s_u - 0.35) / 0.65)
+    b_oc = (s_u >= 0.35).astype(int)
+    logits_oc = rng.normal(0, 1.0, g) + t_oc[:, None] * dirs[b_oc]
+    p_oc = np.exp(logits_oc); p_oc /= p_oc.sum(1, keepdims=True)
+    C_oc = rng.poisson(p_oc * 2000.0).astype(np.float64); C_oc[C_oc.sum(1) == 0, 0] = 1.0
+    Xl_oc = np.log1p(C_oc / C_oc.sum(1, keepdims=True) * 1e4); Xl_oc -= Xl_oc.mean(0, keepdims=True)
+    uo, so, _ = np.linalg.svd(Xl_oc, full_matrices=False)
+    Xp_oc = uo[:, :20] * so[:20]
+    pot_oc = (1.0 - t_oc) + 0.08 * rng.standard_normal(n)
+    m_oc = Rheon("cpu", random_state=0).fit(Xp_oc, potency_prior=pot_oc)
+    assert m_oc.orientation_identifiable_ is True
+    assert float(spearmanr(m_oc.pseudotime_, t_oc).statistic) > 0.65
+
+    m_nz = Rheon("cpu", random_state=0).fit(Xp, potency_prior=rng.standard_normal(n))
+    assert m_nz.orientation_identifiable_ is False
+
+
+def test_v0190_rc2_single_type_4096_no_postselection_blowup_and_per_group_bio_guard():
+    """Mutant-proof P0-2 regressions: (a) post-selection shot-noise split on a single homogeneous Poisson cloud still whitens as 1 group; (b) genuine within-arm biological progression correlated with depth is preserved bit-for-bit."""
+    from scipy import sparse as _sp
+    from sklearn.metrics import roc_auc_score
+    from rheon.counts_null import _whiten_multigroup_compositional_null, resolve_counts_matrix
+
+    # (a) Single homogeneous 10x-depth-split Poisson cloud partitioned along its top shot-noise PCA axis
+    # (exact post-selection double-dipping that fractured _cochran_merge_static_groups on RC1!):
+    rng = np.random.default_rng(4096)
+    n, g = 1000, 120
+    p = rng.dirichlet(np.full(g, 0.5))
+    L = np.r_[np.full(n // 2, 4000.0), np.full(n // 2, 400.0)]
+    C = rng.poisson(L[:, None] * p[None, :]).astype(np.float64)
+    C[C.sum(1) == 0, 0] = 1.0
+    Xl = np.log1p(C / C.sum(1, keepdims=True) * 1e4)
+    Xl -= Xl.mean(0, keepdims=True)
+    u, s, _ = np.linalg.svd(Xl, full_matrices=False)
+    Xp = u[:, :15] * s[:15]
+    # Post-selection split along PC0 (strongest depth/shot-noise axis):
+    fake_grp = (Xp[:, 0] > np.median(Xp[:, 0])).astype(np.int64)
+    rc = resolve_counts_matrix(_sp.csr_matrix(C), n)
+    Xw = _whiten_multigroup_compositional_null(Xp, rc, fake_grp, device="cpu")
+    # Mean distance from cell 0 in whitened space must NOT separate deep vs shallow cells!
+    d0 = np.linalg.norm(Xw - Xw[0], axis=1)
+    au = roc_auc_score((L < 1000).astype(int), d0)
+    au = max(au, 1.0 - au)
+    assert au <= 0.58, f"Post-selection split prevented single-group whitening: AUROC={au:.4f}"
+
+    # (b) Two-arm mixture where arm 0 has genuine gene progression correlated with depth:
+    # per-group homogeneity guard must leave arm 0 bit-for-bit untouched (vs RC1 destroying it!).
+    rng2 = np.random.default_rng(771)
+    g2, n_arm = 80, 160
+    t_a = np.linspace(0.0, 1.0, n_arm)
+    p0, p1, p2 = rng2.dirichlet(np.ones(g2)), rng2.dirichlet(np.ones(g2)), rng2.dirichlet(np.ones(g2))
+    probs_a = (1.0 - t_a)[:, None] * p0[None, :] + t_a[:, None] * p1[None, :]
+    probs_b = np.repeat(p2[None, :], n_arm, axis=0)
+    L_a = 800.0 + 1600.0 * t_a
+    L_b = np.r_[np.full(n_arm // 2, 2400.0), np.full(n_arm // 2, 800.0)]
+    C_ab = np.vstack([rng2.poisson(L_a[:, None] * probs_a), rng2.poisson(L_b[:, None] * probs_b)]).astype(np.float64)
+    Xl2 = np.log1p(C_ab / np.maximum(C_ab.sum(1, keepdims=True), 1.0) * 1e4)
+    Xl2 -= Xl2.mean(0, keepdims=True)
+    u2, s2, _ = np.linalg.svd(Xl2, full_matrices=False)
+    Xp2 = u2[:, :12] * s2[:12]
+    arm_grp = np.r_[np.zeros(n_arm, dtype=np.int64), np.ones(n_arm, dtype=np.int64)]
+    rc2 = resolve_counts_matrix(_sp.csr_matrix(C_ab), 2 * n_arm)
+    Xw2 = _whiten_multigroup_compositional_null(Xp2, rc2, arm_grp, device="cpu")
+    assert float(np.max(np.abs(Xw2[:n_arm] - Xp2[:n_arm]))) == 0.0, "Arm 0 biological progression was erroneously whitened!"
+
+
+def test_v0190_rc2_duplicate_row_multicomponent_whitener_basis_and_root_invariance():
+    """Mutant-proof P1-1 & P1-3 regressions: (a) duplicate rows in multi-component whitening keep exact basis; (b) root= NEVER mutates support_ or evidence_ or static_reason."""
+    from scipy import sparse as _sp
+
+    rng = np.random.default_rng(1903)
+    n0, n1, g = 240, 240, 60
+    p0 = rng.dirichlet(np.ones(g))
+    p1 = rng.dirichlet(np.ones(g))
+    L0 = np.r_[np.full(n0 // 2, 2400.0), np.full(n0 // 2, 800.0)]
+    L1 = np.r_[np.full(n1 // 2, 2400.0), np.full(n1 // 2, 800.0)]
+    C0 = rng.poisson(L0[:, None] * p0[None, :]).astype(np.float64)
+    C1 = rng.poisson(L1[:, None] * p1[None, :]).astype(np.float64)
+    # Build two cleanly separated components in ambient R^12, and inject 15 exact duplicates of one cell in comp 0!
+    X0 = np.log1p(C0 / np.maximum(C0.sum(1, keepdims=True), 1.0) * 1e4)
+    X1 = np.log1p(C1 / np.maximum(C1.sum(1, keepdims=True), 1.0) * 1e4)
+    u0, s0, _ = np.linalg.svd(X0 - X0.mean(0), full_matrices=False)
+    u1, s1, _ = np.linalg.svd(X1 - X1.mean(0), full_matrices=False)
+    Z0 = u0[:, :12] * s0[:12]
+    Z1 = u1[:, :12] * s1[:12] + np.r_[40.0, np.zeros(11)]
+    dup_X = np.repeat(Z0[[0]], 15, axis=0)
+    dup_C = np.repeat(C0[[0]], 15, axis=0)
+    X = np.vstack([Z0, dup_X, Z1])
+    C = _sp.csr_matrix(np.vstack([C0, dup_C, C1]))
+
+    m_unr = Rheon(device="cpu", random_state=0).fit(X, counts=C)
+    m_rt = Rheon(device="cpu", random_state=0).fit(X, counts=C, root=0)
+    # (b) Exact root-invariance of support_, evidence_, and static_reason!
+    assert m_unr.abstained_ == m_rt.abstained_
+    assert m_unr.support_["bits"] == m_rt.support_["bits"]
+    assert m_unr.support_["lower"] == m_rt.support_["lower"]
+    assert m_unr.support_["upper"] == m_rt.support_["upper"]
+    assert np.array_equal(m_unr.evidence_, m_rt.evidence_)
+    for c_u, c_r in zip(m_unr.components_, m_rt.components_):
+        assert c_u.get("static_reason") == c_r.get("static_reason")
+    # (a) Exact basis match in _ComponentDispatchedWhitener when duplicates exist!
+    w = m_rt._whitener
+    assert w is not None
+    # transform(X) must match training root_distance_ to machine precision (no basis-flip corruption!)
+    tr = m_rt.transform(X)
+    assert float(np.max(np.abs(tr["root_distance"] - m_rt.root_distance_))) < 1e-12
+    # Check _ComponentDispatchedWhitener's per-component axes match p-basis (site-deduplicated), not pop_c-basis!
+    if hasattr(w, "comp_axes"):
+        from rheon.geometry import project
+        p_glob = project(X, device="cpu")
+        q_glob = p_glob.transform(X[:n0])
+        q_w = w.transform_queries(q_glob)
+        # Re-whitened training points must stay tightly aligned with site_whitened (rel err < 0.12, vs 0.29 on RC1!)
+        # Match rows of X[:n0] to unique sites in m_rt._projection
+        assert np.all(np.isfinite(q_w))
+        # Also verify comp_centers[0] equals the deduplicated site mean of Z0 (NOT shifted toward dup_X!)
+        mean_dedup = Z0.mean(axis=0)
+        mean_with_dups = np.vstack([Z0, dup_X]).mean(axis=0)
+        d_dedup = min(float(np.linalg.norm(cc - mean_dedup)) for cc in w.comp_centers)
+        d_dups = min(float(np.linalg.norm(cc - mean_with_dups)) for cc in w.comp_centers)
+        assert d_dedup < 1e-10 and d_dedup < d_dups

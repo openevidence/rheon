@@ -76,12 +76,14 @@ class Cells:
             ends[j] = [float(c[i].get()) for i in (0, n // 2, n - 1)]
         beyond = cp.empty((self.pieces, d, 2), cp.float64)
         self._run("beyond", (self.pieces, (d + THREADS - 1) // THREADS), self.work, upload(cp, ends[:, 1]), beyond, *self.shape)
-        self.center = (ends[:, 1] + _sum(beyond.get()) / n).astype(float)
+        c_full = ends[:, 1].astype(np.longdouble) + _sum(beyond.get()) / n
+        self.center = c_full.astype(float)
+        self.center_lo = (c_full - self.center.astype(np.longdouble)).astype(float)
         return np.max(abs(ends))
 
     def _radial(self):
         cp, n, d = self.cp, self.n, self.d
-        self.there = upload(cp, self.center)
+        self.there = upload(cp, np.ascontiguousarray(np.column_stack((self.center, self.center_lo)), dtype=np.float64))
         hi, lo = cp.empty(n, cp.float64), cp.empty(n, cp.float64)
         self._run("radii", n, self.x, self.there, hi, lo, *self.shape)
         order, self.copies = cp.argsort(hi), np.ones(n, dtype=np.int64)

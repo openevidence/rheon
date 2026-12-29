@@ -105,6 +105,7 @@ class Projection:
     excess: np.ndarray | None = None
     exponent: int = 0
     measured_sites: int | None = None
+    center_lo: np.ndarray | None = None
 
     @property
     def scale(self):
@@ -112,7 +113,7 @@ class Projection:
         return np.ldexp(np.longdouble(self.mantissa), self.exponent)
 
     def standardize(self, x):
-        return _scaled(dense(x), self.center, self.scale)
+        return _scaled(dense(x), self.center, self.scale, self.center_lo)
 
     @property
     def reliability(self):
@@ -197,11 +198,13 @@ class Projection:
         return out
 
 
-def _scaled(x, center, scale):
+def _scaled(x, center, scale, center_lo=None):
     # Centering before rescaling avoids throwing away variation in a
     # small feature paired with a large but constant background.
     panel = x.astype(np.longdouble)
     panel -= center
+    if center_lo is not None:
+        panel -= center_lo
     panel /= scale
     return panel.astype(float)
 
@@ -231,7 +234,7 @@ def _spectrum(core, n, d):
     return u, variance, vt, precision, keep
 
 
-def _reduction(x, center, scale, order):
+def _reduction(x, center, scale, order, center_lo=None):
     """Reduce the longer side by Householder QR without squaring condition.
 
     For each panel A=Q R, only R enters the parent factor. On the dual
@@ -247,8 +250,8 @@ def _reduction(x, center, scale, order):
     def panel(sl):
         if dual:
             raw = dense(x[:, sl])[order]
-            return _scaled(raw, center[sl], scale).T
-        return _scaled(_ordered(x, order[sl]), center, scale)
+            return _scaled(raw, center[sl], scale, None if center_lo is None else center_lo[sl]).T
+        return _scaled(_ordered(x, order[sl]), center, scale, center_lo)
 
     def factor(start, end):
         if end - start <= height:
@@ -443,24 +446,27 @@ class _Cells:
         # A fixed reduction order makes the mean independent of the order
         # in which visits collapse to sites. Centering on an observed value
         # also makes a constant feature exactly zero before any squares.
-        center = np.empty(d)
+        center_full = np.empty(d, dtype=np.longdouble)
 
         def center_panel(sl):
             columns = np.sort(dense(x[:, sl]), axis=0).astype(np.longdouble)
             offset = columns[n // 2].copy()
             columns -= offset
-            center[sl] = offset + columns.mean(axis=0)
+            center_full[sl] = offset + columns.mean(axis=0)
 
         _slices(x, blocks(d, n, item_bytes=unit), center_panel)
+        center = center_full.astype(float)
+        center_lo = (center_full - center.astype(np.longdouble)).astype(float)
         radii = np.empty(n, dtype=np.longdouble)
 
         def radius_panel(sl):
             centered = dense(x[sl]).astype(np.longdouble)
             centered -= center
+            centered -= center_lo
             radii[sl] = squared_norm(centered)
 
         _slices(x, blocks(n, d, item_bytes=unit), radius_panel)
-        self.x, self.center, self.order = x, center, np.argsort(radii, kind="stable")
+        self.x, self.center, self.center_lo, self.order = x, center, center_lo, np.argsort(radii, kind="stable")
         self.size, self.power = np.frexp(np.sqrt(np.mean(radii[self.order])))
         self.scale = np.ldexp(np.longdouble(float(self.size)), self.power)
         if not np.isfinite(self.scale):
@@ -482,11 +488,11 @@ class _Cells:
 
     def reduced(self):
         """The variances along the principal axes, the axes, and what of a variance is rounding."""
-        return _reduction(self.x, self.center, self.scale, self.order)
+        return _reduction(self.x, self.center, self.scale, self.order, self.center_lo)
 
     def turned(self, axes, *, record=True):
         """The coordinates of all cells along these axes, and the sums of their squares."""
-        x, order, center, scale = self.x, self.order, self.center, self.scale
+        x, order, center, center_lo, scale = self.x, self.order, self.center, self.center_lo, self.scale
         n, d = x.shape
         scores = np.empty((n, axes.shape[1])) if record else None
 
@@ -496,6 +502,7 @@ class _Cells:
             # at most its sign under registration, leaving its square intact.
             raw = _ordered(x, order[sl]).astype(np.longdouble)
             raw -= center
+            raw -= center_lo
             raw /= scale
             hi = raw.astype(float)
             raw -= hi
@@ -513,7 +520,7 @@ class _Cells:
         if record:
             # A copy has the same coordinates to the last bit, wherever in a block of rows it is multiplied.
             for i in np.flatnonzero(self.copies > 1):
-                scores[i:i + self.copies[i]] = _scaled(_ordered(x, order[i:i + 1]), center, scale) @ axes
+                scores[i:i + self.copies[i]] = _scaled(_ordered(x, order[i:i + 1]), center, scale, center_lo) @ axes
         return scores, power
 
 
@@ -526,14 +533,14 @@ def project(x, *, visits=None, device="cpu") -> Projection:
     cells = Cells.of(x, device) or _Cells(host(x))
     order, mantissa, exponent = cells.order, float(cells.size), int(cells.power)
     if not cells.scale:
-        return Projection(cells.center, 1.0, np.empty((d, 0)), np.empty(0), np.empty((n, 0)), order, 0.0)
+        return Projection(cells.center, 1.0, np.empty((d, 0)), np.empty(0), np.empty((n, 0)), order, 0.0, center_lo=cells.center_lo)
     values, axes, precision = cells.reduced()
     scores, power = cells.turned(axes)
     scores = _canonical_axes(scores, axes, values, precision, None if visits is None else visits[order])
     # Recompute the quotients after a rotation within a multiple eigenspace.
     if np.any(np.diff(values) == 0):
         power = cells.turned(axes, record=False)[1]
-    center, copies = cells.center, cells.copies
+    center, center_lo, copies = cells.center, cells.center_lo, cells.copies
     del cells
     refined = power / (np.sum(axes.astype(np.longdouble) * axes, axis=0) * n)
     groups = np.flatnonzero(np.diff(values)) + 1
@@ -541,7 +548,7 @@ def project(x, *, visits=None, device="cpu") -> Projection:
         refined[group] = np.mean(refined[group])
     # Copies of a cell have its noise as well. They are no neighbors that tell its place.
     one = np.flatnonzero(copies)
-    p = Projection(center, mantissa, axes, refined.astype(float), scores, order, 0.0, None, exponent, len(one))
+    p = Projection(center, mantissa, axes, refined.astype(float), scores, order, 0.0, None, exponent, len(one), center_lo)
     noise = noise_level(p if copies.all() else replace(p, scores=take(scores, one), order=order[one]), None if visits is None else visits[order][one],
                         None if copies.all() else copies[one] / n, device=device)
     return replace(p, noise=noise, excess=(refined - noise).astype(float))

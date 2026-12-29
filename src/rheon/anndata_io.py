@@ -11,7 +11,7 @@ from .field import Velocity
 from .model import Rheon, _is_lazy_matrix
 from .orientation import circular_step_stats, circular_tangent, tangent
 
-_OBS_TOTAL_COUNT_KEYS = ("total_counts", "n_counts", "nCount_RNA", "n_umi", "total_umis")
+_OBS_TOTAL_COUNT_KEYS = ("total_counts", "n_counts", "nCount_RNA", "n_umi", "n_umis", "total_umis")
 
 
 def _obs_to_float64(col) -> np.ndarray:
@@ -157,7 +157,29 @@ def embed_anndata(
       - `adata.obsm['rheon_velocity_umap']` (if `embedding_key` is in `adata.obsm`)
       - `adata.uns['rheon']` (HDF5-serializable topology summary including `orientation_identifiable` and `circulation_identifiable`, roots, terminals, branchpoints, branch graph)
     """
-    ad = adata.copy() if copy else adata
+    from ._pbx import PbxReader, _fit_pbx_pca, _gene_keys, _prepare_counts_for_null, is_pbx_source
+
+    pbx_counts = None
+    if is_pbx_source(adata):
+        with PbxReader(adata) as _pbx_r:
+            ad = _pbx_r.to_anndata(load_counts=True)
+            if use_rep == "X_pca" and "X_pca" not in ad.obsm and "X_latent" in ad.obsm:
+                use_rep = "X_latent"
+            _pbx_csr = _pbx_r.read_counts_csr()
+            if use_rep not in ad.obsm:
+                _X_pbx, _ = _fit_pbx_pca(
+                    _pbx_csr,
+                    _gene_keys(_pbx_r),
+                    is_counts=_pbx_r.has_counts_matrix,
+                    is_proteomics=(_pbx_r.modality == "proteomics"),
+                    random_state=random_state,
+                    gene_names=_pbx_r.gene_names(),
+                )
+                ad.obsm[use_rep] = _X_pbx
+            if _pbx_r.has_counts_matrix:
+                pbx_counts = _prepare_counts_for_null(_pbx_csr, has_counts=True)
+    else:
+        ad = adata.copy() if copy else adata
 
     if use_rep in ad.obsm:
         X = ad.obsm[use_rep]
@@ -224,10 +246,13 @@ def embed_anndata(
     elif "counts" in ad.layers:
         counts = ad.layers["counts"]
         counts_source = "layers['counts']"
+    elif pbx_counts is not None:
+        counts = pbx_counts
+        counts_source = "pbx_counts"
     elif getattr(ad, "raw", None) is not None and ad.raw.X is not None and ad.raw.X.shape[0] == ad.n_obs:
         counts = ad.raw.X
         counts_source = "raw.X"
-    else:
+    elif not is_pbx_source(adata):
         for _ck in _OBS_TOTAL_COUNT_KEYS:
             if _ck in ad.obs:
                 _col = ad.obs[_ck]

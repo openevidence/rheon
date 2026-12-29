@@ -13,7 +13,7 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
 from .arrival import Axes, midrank, passages, unit_interval
-from .counts_null import _is_depth_split_single_group, _is_piecewise_compositional_null, _is_poisson_compositional_null, _whiten_compositional_null, resolve_counts_matrix
+from .counts_null import _ComponentDispatchedWhitener, _is_depth_split_single_group, _is_piecewise_compositional_null, _is_poisson_compositional_null, _whiten_compositional_null, _whiten_multigroup_compositional_null, dump_whitener_state, load_whitener_state, resolve_counts_matrix
 from .device import action, cuda_array, one_thread_per_product, share, workspace
 from .drivers import rank_driver_genes, score_switch_genes
 from .fate import absorb, endpoint_sets, fronts, mobility
@@ -24,6 +24,7 @@ from .graph import Contacts, Transfer, mesh, nearest, neighborhood, tract_size, 
 from .kinetic import harmonics
 from .locations import locations
 from .online import Calibration, interpolation, projected_queries, shares
+from ._pbx import extract_pbx_inputs, extract_pbx_query, is_pbx_source
 from .orientation import Evidence, circular_flow, flow, orientation
 from .support import Support, certify_together
 from .tables import host, take
@@ -368,6 +369,7 @@ class Rheon:
         loops: tuple[int, np.ndarray, np.ndarray, list[np.ndarray]] | None = None,
         factored_velocity: bool | None = None,
         keep_local_for_align: bool = False,
+        has_any_root: bool = False,
     ) -> dict:
         """Solve the active cells of a component.
 
@@ -403,12 +405,13 @@ class Rheon:
         # Optional orthogonal count-matrix compositional depth-null certification
         poisson_meta: dict = {}
         Xw_c = None
+        whitener_c = None
         if loops is None and resolved_counts is not None and resolved_counts.mode != "non_count":
             X_sub_cn = host(pop_c.scores)
             c_idx = orig_idx[pop_c.order]
             sites_cn = None if site_index_map is None else site_index_map[pop_c.order]
-            pw_used = False
-            if is_active or root_local is not None or (support.groups <= 1 and len(p.order) >= 8):
+            want_whiten = has_any_root or root_local is not None
+            if is_active:
                 poisson_meta = _is_poisson_compositional_null(
                     X_sub_cn, resolved_counts, counts_idx=c_idx, seed=self.random_state, device=device,
                     sites=sites_cn,
@@ -421,7 +424,6 @@ class Rheon:
                     )
                     if pw_meta.get("is_null", False):
                         poisson_meta = pw_meta
-                        pw_used = True
                 if poisson_meta.get("is_null", False):
                     is_active = False
                     live = np.zeros(len(p.order), dtype=bool)
@@ -429,17 +431,53 @@ class Rheon:
                     cyc_phase = np.full(len(p.order), np.nan, dtype=np.float64)
                     loop_weight = np.zeros(len(p.order), dtype=np.float64)
                     static_reason = "poisson_compositional_null"
-            if not is_active and root_local is not None and not pw_used and not keep_local_for_align:
-                likely_grp_cn = None
-                if part.tree is not None and part.tree.leaves >= 2:
-                    site_lk = p.inverse_rows(part.tree.likely())
-                    likely_grp_cn = (site_lk if site_index_map is None else site_lk[site_index_map])[pop_c.order]
-                if _is_depth_split_single_group(
-                    X_sub_cn, resolved_counts, counts_idx=c_idx, device=device, sites=sites_cn, row_group=likely_grp_cn
-                ):
-                    Xw_ord = _whiten_compositional_null(X_sub_cn, resolved_counts, counts_idx=c_idx, sites=sites_cn)
-                    if not np.array_equal(Xw_ord, X_sub_cn):
-                        Xw_c = pop_c.inverse_rows(Xw_ord)
+                    support = replace(
+                        support,
+                        bits=0.0,
+                        lower=0.0,
+                        upper=0.0,
+                        evidence=np.zeros(len(p.order), dtype=np.float64),
+                    )
+            if not is_active and want_whiten and len(p.order) >= 8:
+                if site_index_map is None:
+                    if part.tree is None or part.tree.leaves < 2:
+                        if _is_depth_split_single_group(
+                            X_sub_cn, resolved_counts, counts_idx=c_idx, device=device, sites=None,
+                        ):
+                            Xw_ord, whitener_c = _whiten_compositional_null(
+                                X_sub_cn, resolved_counts, counts_idx=c_idx, return_model=True,
+                            )
+                            if whitener_c is not None:
+                                Xw_c = pop_c.inverse_rows(Xw_ord)
+                    else:
+                        site_grp_w = p.inverse_rows(part.tree.label)
+                        row_grp_w = site_grp_w[pop_c.order]
+                        Xw_ord, whitener_c = _whiten_multigroup_compositional_null(
+                            X_sub_cn, resolved_counts, row_grp_w, counts_idx=c_idx, return_model=True, device=device,
+                        )
+                        if whitener_c is not None:
+                            Xw_c = pop_c.inverse_rows(Xw_ord)
+                else:
+                    # Single-pass site-deduplicated whitening (zero redundant SVD/GCV on duplicate rows):
+                    visits_p = np.bincount(site_index_map, minlength=len(p.order))[p.order]
+                    rows_p = p.order if representatives is None else representatives[p.order]
+                    X_p_host = host(p.scores)
+                    if part.tree is None or part.tree.leaves < 2:
+                        if _is_depth_split_single_group(
+                            X_sub_cn, resolved_counts, counts_idx=c_idx, device=device, sites=sites_cn,
+                        ):
+                            Xw_sites, whitener_c = _whiten_compositional_null(
+                                X_p_host, resolved_counts, counts_idx=orig_idx[rows_p], row_weights=visits_p, return_model=True,
+                            )
+                            if whitener_c is not None:
+                                Xw_c = p.inverse_rows(Xw_sites)[site_index_map]
+                    else:
+                        Xw_sites, whitener_c = _whiten_multigroup_compositional_null(
+                            X_p_host, resolved_counts, part.tree.label, counts_idx=orig_idx[rows_p], row_weights=visits_p, return_model=True, device=device,
+                        )
+                        if whitener_c is not None:
+                            Xw_c = p.inverse_rows(Xw_sites)[site_index_map]
+
 
         n_sites = len(p.order)
 
@@ -471,6 +509,7 @@ class Rheon:
             static_reason=static_reason,
             poisson_meta=poisson_meta,
             whitened_scores=Xw_c,
+            whitener=whitener_c,
             comp_projection=pop_c,
             is_static=~_expand(p.inverse_rows(live)),
             evidence=np.zeros(n_c) if support.evidence is None else _expand(p.inverse_rows(support.evidence)),
@@ -766,6 +805,7 @@ class Rheon:
                 ),
                 factored_velocity=factored_velocity,
                 keep_local_for_align=keep_local_for_align,
+                has_any_root=has_any_root,
             )
             for name in ("pseudotime", "fate_entropy", "cyclic_phase", "growth_rate"):
                 comp_out[name][cells] = solved[name]
@@ -803,6 +843,16 @@ class Rheon:
         """Fit the certified manifold flow model directly from observations X."""
         self._site_visits = None
         self._driver_clock_ = None
+        self._pbx_embed_ = None
+        if is_pbx_source(X):
+            X, counts, root, time_labels, potency_prior, self._pbx_embed_ = extract_pbx_inputs(
+                X,
+                counts=counts,
+                root=root,
+                time_labels=time_labels,
+                potency_prior=potency_prior,
+                random_state=self.random_state,
+            )
         X = observations(X)
         n, d = X.shape
         if velocity_prior is not None:
@@ -864,6 +914,7 @@ class Rheon:
             )
             self._projection = p_empty
             self._calibration = None
+            self._whitener = None
             self._site_visits = None
             self._driver_clock_ = None
             self._graph = None
@@ -983,6 +1034,7 @@ class Rheon:
                 support=supports[cid],
                 factored_velocity=(n * d * 8 > BLOCK_BYTES),
                 keep_local_for_align=(len(comp_indices) > 1),
+                has_any_root=(root_list is not None),
             )
             if r_loc is not None and np.all(c_out["is_static"][r_loc]):
                 rooted_static_warn = True
@@ -1200,19 +1252,19 @@ class Rheon:
                     rings.append(np.full(n, np.nan))
                     rings[-1][c["orig_idx"]] = phase
             if any(c["whitened_scores"] is not None for c in comp_results):
-                if len(comp_results) == 1:
-                    X_rd = comp_results[0]["whitened_scores"]
-                else:
-                    X_rd = np.array(host(population.inverse_rows(population.scores)), dtype=np.float64, copy=True)
-                    for c in comp_results:
-                        if c["whitened_scores"] is not None:
-                            cw = c["whitened_scores"]
-                            pc = c["comp_projection"]
-                            orig_sq = float(np.mean(np.sum(np.asarray(host(pc.scores), dtype=np.float64) ** 2, axis=1)))
-                            whit_sq = float(np.mean(np.sum(cw * cw, axis=1)))
-                            rms_s = float(np.sqrt(orig_sq / max(whit_sq, float(np.finfo(np.float64).tiny)))) if whit_sq > 0.0 else 1.0
-                            Xw_amb = pc.center + float(pc.scale) * ((cw * rms_s) @ pc.axes.T)
-                            X_rd[c["orig_idx"]] = population.transform(Xw_amb)
+                X_rd = np.array(host(population.inverse_rows(population.scores)), dtype=np.float64, copy=True)
+                for c in comp_results:
+                    if c["whitened_scores"] is not None:
+                        cw = c["whitened_scores"]
+                        pc = c["projection"]
+                        sim_c = c["site_index_map"]
+                        sc_c = np.asarray(host(pc.scores), dtype=np.float64)
+                        sc_rows = sc_c if sim_c is None else np.asarray(pc.inverse_rows(sc_c), dtype=np.float64)[sim_c]
+                        orig_sq = float(np.mean(np.sum(sc_rows * sc_rows, axis=1)))
+                        whit_sq = float(np.mean(np.sum(cw * cw, axis=1)))
+                        rms_s = float(np.sqrt(orig_sq / max(whit_sq, float(np.finfo(np.float64).tiny)))) if whit_sq > 0.0 else 1.0
+                        Xw_amb = pc.center + float(pc.scale) * ((cw * rms_s) @ pc.axes.T)
+                        X_rd[c["orig_idx"]] = population.transform(Xw_amb)
                 root_distance = _root_distance(X_rd, project(X_rd, device=device), root_list, device, None, rings)
             else:
                 root_distance = _root_distance(X, population, root_list, device, whole.near, rings)
@@ -1257,6 +1309,48 @@ class Rheon:
 
         self._vel_graphs = vel_graphs
         self._calibration = None
+        if len(comp_results) == 1:
+            self._whitener = comp_results[0]["whitener"] if root_list is not None else None
+        elif root_list is not None and any(c["whitener"] is not None for c in comp_results):
+            orig_rows_glob = p_glob.order if rep_glob is None else rep_glob[p_glob.order]
+            X_rd_amb = np.array(dense(X), dtype=np.float64, copy=True)
+            c_centroids_glob, c_centers, c_scales, c_axes, c_rms, c_whs = [], [], [], [], [], []
+            for c in comp_results:
+                pc = c["projection"]
+                sim_c = c["site_index_map"]
+                cw = c["whitened_scores"]
+                c_centers.append(np.asarray(pc.center, dtype=np.float64))
+                c_scales.append(float(pc.scale))
+                c_axes.append(np.asarray(pc.axes, dtype=np.float64))
+                c_centroids_glob.append(np.asarray(p_glob.transform(pc.center[None, :])[0], dtype=np.float64))
+                if cw is not None and c["whitener"] is not None:
+                    sc_c = np.asarray(host(pc.scores), dtype=np.float64)
+                    sc_rows = sc_c if sim_c is None else np.asarray(pc.inverse_rows(sc_c), dtype=np.float64)[sim_c]
+                    orig_sq = float(np.mean(np.sum(sc_rows * sc_rows, axis=1)))
+                    whit_sq = float(np.mean(np.sum(cw * cw, axis=1)))
+                    rms_s = float(np.sqrt(orig_sq / max(whit_sq, float(np.finfo(np.float64).tiny)))) if whit_sq > 0.0 else 1.0
+                    Xw_amb = pc.center + float(pc.scale) * ((cw * rms_s) @ pc.axes.T)
+                    X_rd_amb[c["orig_idx"]] = Xw_amb
+                    c_rms.append(rms_s)
+                    c_whs.append(c["whitener"])
+                else:
+                    c_rms.append(1.0)
+                    c_whs.append(None)
+            sw_glob = np.asarray(p_glob.transform(X_rd_amb[orig_rows_glob]), dtype=np.float64)
+            self._whitener = _ComponentDispatchedWhitener(
+                glob_center=np.asarray(p_glob.center, dtype=np.float64),
+                glob_scale=float(p_glob.scale),
+                glob_axes=np.asarray(p_glob.axes, dtype=np.float64),
+                comp_centroids_glob=np.asarray(c_centroids_glob, dtype=np.float64),
+                comp_centers=c_centers,
+                comp_scales=c_scales,
+                comp_axes=c_axes,
+                comp_rms_scales=c_rms,
+                comp_whiteners=c_whs,
+                site_whitened=sw_glob,
+            )
+        else:
+            self._whitener = None
 
         self.__dict__.update(
             is_fitted_=True,
@@ -1316,6 +1410,8 @@ class Rheon:
     def transform(self, X_new) -> dict:
         """Independently extend fitted fields and compute leave-one-out local distance-ratio conformal support p_id."""
         p = self._fitted()
+        if is_pbx_source(X_new):
+            X_new = extract_pbx_query(X_new, getattr(self, "_pbx_embed_", None))
         scores, residual = projected_queries(p, X_new)
         n = len(scores)
         if self.n_features_in_ == 0:
@@ -1411,6 +1507,31 @@ class Rheon:
                 for row, near, mass in interpolation(metric, queries[rest]):
                     row = rest[row]
                     mean[row], closest[row], share[row] = mass @ table[near], near[int(np.argmax(mass))], float(mass.max())
+        whitener = getattr(self, "_whitener", None)
+        if whitener is not None and self.root_distance_ is not None and len(rows) >= 4:
+            unseen = np.flatnonzero(share < 1.0)
+            if len(unseen):
+                q_host = host(scores)
+                Xw_raw = whitener.transform_queries(q_host[unseen])
+                Xw_ref = whitener.site_whitened
+                alpha_c = (np.clip(share[unseen], 0.0, 1.0) ** 4)[:, None]
+                Xw_q = (1.0 - alpha_c) * Xw_raw + alpha_c * Xw_ref[closest[unseen]]
+                Mw_ref = host(self._projection.metric(Xw_ref))
+                Mw_q = host(self._projection.metric(Xw_q))
+                tab_rd = table[:, :2]
+                mn_rd = np.zeros((len(unseen), 2), dtype=np.float64)
+                for sl_u, idx_u, wt_u in shares(Mw_ref, Mw_q, device="cpu"):
+                    sz_u = idx_u.shape[1]
+                    clr_u = np.isfinite(wt_u[:, 0])
+                    sums_u = sparse.csr_matrix(
+                        (np.where(clr_u[:, None], wt_u, 0.0).ravel(), idx_u.ravel(), np.arange(0, idx_u.size + 1, sz_u)),
+                        shape=(len(idx_u), len(rows)),
+                    )
+                    mn_rd[sl_u] = action(sums_u) @ tab_rd
+                    rst_u = sl_u.start + np.flatnonzero(~clr_u)
+                    for rw_u, nr_u, ms_u in interpolation(Mw_ref, Mw_q[rst_u]):
+                        mn_rd[rst_u[rw_u]] = ms_u @ tab_rd[nr_u]
+                mean[unseen, :2] = mn_rd
         static = self.is_static_[rows[closest]]
         with np.errstate(divide="ignore", invalid="ignore"):
             root_distance = mean[:, 1] / mean[:, 0]
@@ -1494,12 +1615,19 @@ class Rheon:
     def save(self, path) -> None:
         """Write fitted numeric arrays (including velocity transition graphs) and JSON metadata without pickling."""
         projection = self._fitted()
-        skip = {"_projection", "_calibration", "_graph", "_clock", "_beta", "_vel_graphs"}
+        skip = {"_projection", "_calibration", "_graph", "_clock", "_beta", "_vel_graphs", "_whitener"}
         values = {k: v for k, v in vars(self).items() if k not in skip and not k.startswith("_")}
         if getattr(self, "_site_visits", None) is not None:
             values["_site_visits"] = np.asarray(self._site_visits, dtype=np.int64)
         if getattr(self, "_driver_clock_", None) is not None:
             values["_driver_clock_"] = np.asarray(self._driver_clock_, dtype=np.float64)
+        pbx_emb = getattr(self, "_pbx_embed_", None)
+        if isinstance(pbx_emb, dict):
+            meta_pbx = {k: v for k, v in pbx_emb.items() if not isinstance(v, np.ndarray)}
+            values["_pbx_embed_meta"] = meta_pbx
+            for k, v in pbx_emb.items():
+                if isinstance(v, np.ndarray):
+                    values[f"_pbx_embed_{k}"] = np.asarray(v, dtype=np.float64)
         values.update({"map_" + k: v for k, v in vars(projection).items()})
         if isinstance(self.velocity_, Velocity):
             v_field = values.pop("velocity_")
@@ -1543,6 +1671,10 @@ class Rheon:
                 "is_circular": bool(vg.get("is_circular", False)),
             })
         meta["_vg_meta"] = vg_meta
+        wh_meta, wh_arrs = dump_whitener_state(getattr(self, "_whitener", None))
+        if wh_meta is not None:
+            meta["_whitener_meta"] = wh_meta
+            arrays.update(wh_arrs)
 
         with open(path, "wb") as stream:
             np.savez(stream, metadata=json.dumps(meta, default=lambda z: z.item()), **arrays)
@@ -1553,6 +1685,8 @@ class Rheon:
         with np.load(path, allow_pickle=False) as record:
             state = json.loads(str(record["metadata"]))
             arrs = {key: record[key] for key in record.files if key != "metadata"}
+        wh_meta = state.pop("_whitener_meta", None)
+        whitener_restored = load_whitener_state(wh_meta, arrs)
         vg_meta = state.pop("_vg_meta", [])
         vel_graphs = []
         for idx_g, vm in enumerate(vg_meta):
@@ -1582,13 +1716,22 @@ class Rheon:
                 v_right = mapping["axes"][:, :v_left.shape[1]]
             v_rows = state.pop("velocity_rows", None)
             state["velocity_"] = Velocity(v_left, v_right, v_rows)
+        pbx_meta = state.pop("_pbx_embed_meta", None)
+        pbx_extra = {k[len("_pbx_embed_"):]: state.pop(k) for k in list(state) if k.startswith("_pbx_embed_")}
         obj = cls(device=state.get("device", "auto"), random_state=state.get("random_state", 0))
         obj.__dict__.update(state)
         obj.__dict__.setdefault("circulation_identifiable_", False)
         obj.__dict__.setdefault("_site_visits", None)
         obj.__dict__.setdefault("_driver_clock_", None)
+        if isinstance(pbx_meta, dict):
+            pbx_emb = dict(pbx_meta)
+            pbx_emb.update(pbx_extra)
+            obj._pbx_embed_ = pbx_emb
+        else:
+            obj._pbx_embed_ = None
         obj._projection = Projection(**mapping)
         obj._calibration = None
+        obj._whitener = whitener_restored
         obj._vel_graphs = vel_graphs
         if len(vel_graphs) == 1 and len(getattr(obj, "components_", [])) <= 1:
             obj._graph = Transfer(None, vel_graphs[0]["p"], None, None, None)

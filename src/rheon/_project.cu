@@ -57,10 +57,10 @@ extern "C" __global__ void beyond(const double *c, const double *middle, Two *ou
     out[(long long)blockIdx.x * d + j] = s;
 }
 
-extern "C" __global__ void radii(const T *x, const double *center, double *hi, double *lo, long long n, int d) {
+extern "C" __global__ void radii(const T *x, const Two *center, double *hi, double *lo, long long n, int d) {
     EACH(n)
     Two s = {0., 0.};
-    for (int c = 0; c < d; ++c) s = s + square(sum(double(x[at * d + c]), -center[c]));
+    for (int c = 0; c < d; ++c) s = s + square(sum(double(x[at * d + c]), -center[c].hi) + Two{-center[c].lo, 0.});
     hi[at] = s.hi;
     lo[at] = s.lo;
 }
@@ -101,21 +101,21 @@ extern "C" __global__ void total(const double *hi, const double *lo, const long 
 }
 
 // The coordinates in units of the scale, a column at a time.
-extern "C" __global__ void standard(const T *x, const long long *order, const double *center, double scale, double *c, long long n, int d) {
+extern "C" __global__ void standard(const T *x, const long long *order, const Two *center, double scale, double *c, long long n, int d) {
     EACH(n * d)
     int j = at / n;
-    c[at] = (sum(double(x[order[at % n] * d + j]), -center[j]) / scale).hi;
+    c[at] = ((sum(double(x[order[at % n] * d + j]), -center[j].hi) + Two{-center[j].lo, 0.}) / scale).hi;
 }
 
 // Their products with the axes, and the sums of the squares of these over a piece of rows.
-extern "C" __global__ void turn(const T *x, const long long *order, const double *center, double scale, const double *axes,
+extern "C" __global__ void turn(const T *x, const long long *order, const Two *center, double scale, const double *axes,
                      double *scores, Two *power, long long n, int d, int m) {
     __shared__ Two row[128];
     int t = threadIdx.x;
     Two s = {0., 0.};
     long long first = (long long)blockIdx.x * PIECE, last = min(n, first + PIECE);
     for (long long i = first; i < last; ++i) {
-        if (t < d) row[t] = sum(double(x[order[i] * d + t]), -center[t]) / scale;
+        if (t < d) row[t] = (sum(double(x[order[i] * d + t]), -center[t].hi) + Two{-center[t].lo, 0.}) / scale;
         __syncthreads();
         if (t < m) {
             Two z = {0., 0.};

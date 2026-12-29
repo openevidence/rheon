@@ -288,7 +288,7 @@ class Axes:
         return y
 
     def stem(self, potency: np.ndarray) -> tuple[int, float] | None:
-        """Among three or more slow-axis boundary places and the arrival medoid, the unique place where potency is highest and falls radially across Voronoi blocks."""
+        """Among slow-axis boundary places and interior arrival centers, the unique place where potency is highest and falls radially across Voronoi blocks."""
         self.multilimb_ = False
         n = len(self.charts)
         if len(self.span) < 3 or n < 16:
@@ -297,90 +297,128 @@ class Axes:
         charts = host(self.charts)
         part = products(scaled(self.charts, less=sums(self.charts) / n), turn * np.sqrt(np.maximum(values, 0.0)))
         eig, vec = np.linalg.eigh(cross(part, part))
-        eig_pos = np.maximum(eig, 0.0)
-        d_eff = float(eig_pos.sum() ** 2 / max(float(eig_pos @ eig_pos), EPS)) if eig_pos.any() else 0.0
         keep = np.flatnonzero(eig > float(eig.mean()))
-        if len(keep) < 2 or d_eff < 1.5:
+        if not len(keep):
             return None
         modes = host(products(part, vec[:, keep[::-1]]))
         k_tr = min(tract_size(n), max(8, n // 4))
-        candidates = []
+        boundary = []
         for col in range(modes.shape[1]):
             u = modes[:, col]
             for cell in (int(np.argmin(u)), int(np.argmax(u))):
                 near = int(np.argmin(charts[cell]))
                 tract = np.argsort(charts[:, near])[:k_tr]
-                if not any(np.isin(tract, prev).any() for _, prev in candidates):
-                    candidates.append((near, tract))
-        if len(candidates) < 3:
+                if not any(np.isin(tract, prev).any() for _, prev in boundary):
+                    boundary.append((near, tract))
+        n_boundary = len(boundary)
+        if n_boundary < 2:
             return None
         self.multilimb_ = True
-        medoid = int(np.argmin(charts.mean(axis=0)))
-        medoid_tract = np.argsort(charts[:, medoid])[:k_tr]
-        if not any(np.isin(medoid_tract, prev).any() for _, prev in candidates):
-            candidates.append((medoid, medoid_tract))
-        means = np.full(len(candidates), np.nan)
-        for j, (_, tract) in enumerate(candidates):
-            v = potency[tract]
-            v = v[np.isfinite(v)]
-            if len(v) >= 4:
-                means[j] = float(np.mean(v))
-        fin = [j for j in range(len(candidates)) if np.isfinite(means[j])]
-        if len(fin) < 3:
-            return None
-        best = max(fin, key=lambda j: means[j])
+
         ok = np.isfinite(potency)
         if int(ok.sum()) < 12:
             return None
-        # Data-driven spatial-block regression on the Voronoi partition of `self.charts`:
-        # captures spatial autocorrelation directly from block means with zero tuned inflation constants.
         pl_lbl = np.argmin(charts[ok], axis=1)
         valid_pl = [pl for pl in range(charts.shape[1]) if int(np.sum(pl_lbl == pl)) >= 4]
         n_blk = len(valid_pl)
         if n_blk < 4:
             return None
         pot_ok = potency[ok]
-        ch_ok = charts[ok, candidates[best][0]]
         bp = np.array([float(np.mean(pot_ok[pl_lbl == pl])) for pl in valid_pl])
-        bd = np.array([float(np.mean(ch_ok[pl_lbl == pl])) for pl in valid_pl])
-        bc, dc = bp - float(np.mean(bp)), bd - float(np.mean(bd))
-        denom = float(np.sqrt(max(float(bc @ bc) * float(dc @ dc), 0.0)))
-        if denom <= 0.0:
-            return None
-        r_blk = float(-(bc @ dc) / denom)
-        if r_blk <= 0.0:
+        bc = bp - float(np.mean(bp))
+        bc_norm2 = float(bc @ bc)
+        if bc_norm2 <= 0.0:
             return None
         df_blk = float(n_blk - 2)
-        t_rad = r_blk * float(np.sqrt(df_blk / max(1.0 - r_blk * r_blk, EPS)))
-        p_rad = float(2.0 * student_t.sf(t_rad, df=df_blk) * len(fin))
-        beta = float((bc @ dc) / max(float(dc @ dc), EPS))
-        res_blk = bc - beta * dc
-        blk_var = float((res_blk @ res_blk) / df_blk)
-        # Intersection-union uniqueness test: `best` must exceed EVERY rival candidate `j != best`.
-        pairs = len(fin) * (len(fin) - 1) / 2.0
-        pvalue = p_rad
-        for j in fin:
-            if j == best:
+
+        def _certify(cands: list[tuple[int, np.ndarray]], target: int, rivals: list[int], mult_rad: float, pairs: float) -> tuple[int, float] | None:
+            pl_best, tr_best = cands[target]
+            ch_ok = charts[ok, pl_best]
+            bd = np.array([float(np.mean(ch_ok[pl_lbl == pl])) for pl in valid_pl])
+            dc = bd - float(np.mean(bd))
+            dc_norm2 = float(dc @ dc)
+            denom = float(np.sqrt(max(bc_norm2 * dc_norm2, 0.0)))
+            if denom <= 0.0:
+                return None
+            r_blk = float(-(bc @ dc) / denom)
+            if r_blk <= 0.0:
+                return None
+            t_rad = r_blk * float(np.sqrt(df_blk / max(1.0 - r_blk * r_blk, EPS)))
+            pvalue = float(2.0 * student_t.sf(t_rad, df=df_blk) * mult_rad)
+            beta = float((bc @ dc) / max(dc_norm2, EPS))
+            res_blk = bc - beta * dc
+            blk_var = float((res_blk @ res_blk) / df_blk)
+            for j in rivals:
+                cb = np.setdiff1d(tr_best, cands[j][1])
+                cj = np.setdiff1d(cands[j][1], tr_best)
+                vb = potency[cb]; vb = vb[np.isfinite(vb)]
+                vj = potency[cj]; vj = vj[np.isfinite(vj)]
+                if len(vb) < 4 or len(vj) < 4:
+                    return None
+                diff = float(np.mean(vb) - np.mean(vj))
+                if diff <= 0.0:
+                    return None
+                se2_iid = float(np.var(vb, ddof=1) / len(vb) + np.var(vj, ddof=1) / len(vj))
+                se2 = max(se2_iid, 2.0 * blk_var)
+                if se2 <= 0.0:
+                    return None
+                p_j = float(2.0 * student_t.sf(diff / np.sqrt(se2), df=df_blk) * pairs)
+                pvalue = max(pvalue, p_j)
+            if (n / tract_size(n)) * pvalue < 1.0:
+                return pl_best, pvalue
+            return None
+
+        # Stage 1: Canonical geometric landmarks (slow-axis boundary places + arrival medoid; zero data-snooping).
+        landmarks = list(boundary)
+        medoid = int(np.argmin(charts.mean(axis=0)))
+        medoid_tract = np.argsort(charts[:, medoid])[:k_tr]
+        if not any(np.isin(medoid_tract, prev).any() for _, prev in boundary):
+            landmarks.append((medoid, medoid_tract))
+        means_lm = np.full(len(landmarks), np.nan)
+        for j, (_, tract) in enumerate(landmarks):
+            v = potency[tract]; v = v[np.isfinite(v)]
+            if len(v) >= 4:
+                means_lm[j] = float(np.mean(v))
+        fin_lm = [j for j in range(len(landmarks)) if np.isfinite(means_lm[j])]
+        if len(fin_lm) >= 3:
+            best_lm = max(fin_lm, key=lambda j: means_lm[j])
+            res_lm = _certify(
+                landmarks,
+                best_lm,
+                [j for j in fin_lm if j != best_lm],
+                float(len(fin_lm)),
+                float(len(fin_lm) * (len(fin_lm) - 1) / 2.0),
+            )
+            if res_lm is not None:
+                return res_lm
+
+        # Stage 2: General off-medoid interior arrival center disjoint from boundary places (charged exact n_interior_pool search multiplicity).
+        fin_bnd = [j for j in range(n_boundary) if j in fin_lm]
+        if len(fin_bnd) < 2:
+            return None
+        n_interior_pool = 0
+        best_pl = None
+        best_pl_mean = -np.inf
+        for pl in range(charts.shape[1]):
+            tr_p = np.argsort(charts[:, pl])[:k_tr]
+            if any(np.isin(tr_p, prev).any() for _, prev in boundary):
                 continue
-            cb = np.setdiff1d(candidates[best][1], candidates[j][1])
-            cj = np.setdiff1d(candidates[j][1], candidates[best][1])
-            vb = potency[cb]; vb = vb[np.isfinite(vb)]
-            vj = potency[cj]; vj = vj[np.isfinite(vj)]
-            if len(vb) < 4 or len(vj) < 4:
-                return None
-            diff = float(np.mean(vb) - np.mean(vj))
-            if diff <= 0.0:
-                return None
-            se2_iid = float(np.var(vb, ddof=1) / len(vb) + np.var(vj, ddof=1) / len(vj))
-            se2 = max(se2_iid, 2.0 * blk_var)
-            if se2 <= 0.0:
-                return None
-            p_j = float(2.0 * student_t.sf(diff / np.sqrt(se2), df=df_blk) * pairs)
-            pvalue = max(pvalue, p_j)
-        # Family-wise budget across all n / tract_size(n) tracts of the component.
-        if (n / tract_size(n)) * pvalue < 1.0:
-            return candidates[best][0], pvalue
-        return None
+            vp = potency[tr_p]; vp = vp[np.isfinite(vp)]
+            if len(vp) >= 4:
+                n_interior_pool += 1
+                mp = float(np.mean(vp))
+                if mp > best_pl_mean:
+                    best_pl_mean, best_pl = mp, pl
+        if best_pl is None or n_interior_pool < 1:
+            return None
+        aug = list(boundary) + [(best_pl, np.argsort(charts[:, best_pl])[:k_tr])]
+        return _certify(
+            aug,
+            n_boundary,
+            fin_bnd,
+            float(max(len(fin_bnd) + 1, n_interior_pool)),
+            float(len(fin_bnd) * max(len(fin_bnd), n_interior_pool)),
+        )
 
     def main_block_significant(self, axis: np.ndarray, potency: np.ndarray) -> bool:
         """Exact Voronoi-block correlation check of `potency` along `axis` (guards multi-limb 1D fallback against spatial autocorrelation and symmetric ties)."""

@@ -477,3 +477,61 @@ def test_cuda_tables_peaks_propagates_nan_and_underflow_bottleneck(cp):
     assert np.all(np.isfinite(d_cpu))
     assert np.all(np.isfinite(d_gpu)), f"GPU Passages._depths produced {int(np.isnan(d_gpu).sum())} NaNs"
     np.testing.assert_allclose(d_gpu, d_cpu, rtol=1e-4, atol=1e-4)
+
+
+def test_float64_shift_anchor_1e12_exact_invariance(tmp_path):
+    """Mutant-proof shift-anchor test: double-double center_lo holds X + 1e12 drift <= 1e-10 (0 fate flips, save/load exact)."""
+    import numpy as np
+    import rheon
+
+    rng = np.random.default_rng(7)
+    n = 500
+    ts = rng.uniform(0.0, 1.0, n)
+    Xs = np.column_stack([
+        np.where(ts < 0.5, 4.0 * ts, 2.0 + 4.0 * (ts - 0.5)),
+        np.where(ts < 0.5, 0.0, np.where(np.arange(n) % 2 == 0, 3.0 * (ts - 0.5), -3.0 * (ts - 0.5))),
+        rng.normal(0.0, 0.15, (n, 6)),
+    ])
+    Xg = np.round(Xs * 1024.0) / 1024.0
+    Xg12 = Xg + 1e12
+    m0 = rheon.Rheon(device="cpu", random_state=0).fit(Xg, root=0)
+    m12 = rheon.Rheon(device="cpu", random_state=0).fit(Xg12, root=0)
+    assert m0.n_fates_ == m12.n_fates_
+    assert float(np.max(np.abs(m12.pseudotime_ - m0.pseudotime_))) < 1e-10
+    assert float(np.max(np.abs(m12.root_distance_ - m0.root_distance_))) < 1e-12
+
+    mp = tmp_path / "m12.npz"
+    m12.save(mp)
+    m12_ld = rheon.Rheon.load(mp)
+    tr0 = m0.transform(Xg[:40])
+    tr12 = m12_ld.transform(Xg12[:40])
+    assert float(np.max(np.abs(tr12["pseudotime"] - tr0["pseudotime"]))) < 1e-10
+    assert float(np.max(np.abs(tr12["root_distance"] - tr0["root_distance"]))) < 1e-12
+
+
+def test_float64_shift_anchor_1e12_gpu_large_kernel():
+    """Verify _project.cu (>= 8 MiB LARGE path) preserves exact (center, center_lo) +1e12 shift invariance on GPU."""
+    from rheon.device import cuda_array
+    if cuda_array("cuda") is None:
+        pytest.skip("CUDA unavailable")
+    from rheon.geometry import project
+    from rheon._project import Cells
+
+    rng = np.random.default_rng(1904)
+    # 22,000 x 50 float64 = 8.8 MiB > LARGE (8 MiB), guaranteed to execute _project.cu!
+    # Exact integer column scales (1..50) on dyadic 1/8-grid entries give zero float64 shift rounding
+    # and 50 cleanly non-degenerate singular values!
+    scales = np.arange(1.0, 51.0, dtype=np.float64)[None, :]
+    Xg = (np.round(rng.uniform(-4.0, 4.0, (22000, 50)) * 8.0) / 8.0) * scales
+    assert Cells.of(Xg, "cuda") is not None
+    p_cpu = project(Xg, device="cpu")
+    p_gpu = project(Xg, device="cuda")
+    p_gpu_sh = project(Xg + 1e12, device="cuda")
+    from rheon.tables import host
+    s_cpu = np.asarray(p_cpu.inverse_rows(host(p_cpu.scores)), dtype=np.float64)
+    s_gpu = np.asarray(p_gpu.inverse_rows(host(p_gpu.scores)), dtype=np.float64)
+    s_sh = np.asarray(p_gpu_sh.inverse_rows(host(p_gpu_sh.scores)), dtype=np.float64)
+    assert float(np.max(np.abs(p_gpu.values - p_cpu.values))) < 1e-10
+    assert float(np.max(np.abs(p_gpu_sh.values - p_gpu.values))) < 1e-10
+    assert float(np.max(np.abs(np.abs(s_gpu) - np.abs(s_cpu)))) < 1e-9
+    assert float(np.max(np.abs(np.abs(s_sh) - np.abs(s_gpu)))) < 1e-9

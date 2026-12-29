@@ -1,11 +1,13 @@
 """Exact all-row Poisson and Bernoulli-saturation compositional depth-null certification when counts are supplied."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import eigh
 from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator, eigsh
-from scipy.stats import chi2, norm
+from scipy.stats import chi2, norm, t as student_t
 
 from .drivers import _ResolvedCounts, resolve_counts_matrix
 
@@ -1424,17 +1426,258 @@ def _is_depth_split_single_group(
     return bool(int(tr_res.likely().max(initial=0)) == 0)
 
 
+@dataclass
+class _CompositionalWhitener:
+    """Frozen out-of-sample conditional exposure optimal-transport whitener for unseen ``transform(X_new)`` queries."""
+
+    knots: np.ndarray
+    mus: np.ndarray
+    inv_sqrts: np.ndarray
+    out_shift: np.ndarray
+    mu_x: np.ndarray
+    rms_x: float
+    eps_r: float
+    lr_mean: float
+    lr_std: float
+    ell_mean: float
+    beta_ell: np.ndarray
+    site_whitened: np.ndarray
+
+    def transform_queries(self, X_query: np.ndarray) -> np.ndarray:
+        Xq = np.asarray(X_query, dtype=np.float64)
+        if len(Xq) == 0:
+            return np.empty((0, self.site_whitened.shape[1]), dtype=np.float64)
+        dx_q = Xq - self.mu_x[None, :]
+        n2_q = np.sum(dx_q * dx_q, axis=1)
+        lr_q = (np.log(n2_q + self.eps_r) - self.lr_mean) / self.lr_std
+        phi_q = np.column_stack([dx_q / self.rms_x, lr_q])
+        ell_q = np.clip(self.ell_mean + phi_q @ self.beta_ell, float(self.knots[0]), float(self.knots[-1]))
+        m_knots = len(self.knots)
+        idx1 = np.clip(np.searchsorted(self.knots, ell_q, side="right"), 1, m_knots - 1)
+        idx0 = idx1 - 1
+        denom = np.maximum(self.knots[idx1] - self.knots[idx0], float(np.finfo(np.float64).tiny))
+        fk = np.clip((ell_q - self.knots[idx0]) / denom, 0.0, 1.0)[:, None]
+        mu_i = (1.0 - fk) * self.mus[idx0] + fk * self.mus[idx1]
+        res_q = Xq - mu_i
+        out_q = np.empty_like(Xq)
+        for k in range(m_knots - 1):
+            sel = np.flatnonzero(idx0 == k)
+            if len(sel):
+                f_s = fk[sel]
+                out_q[sel] = (1.0 - f_s) * (res_q[sel] @ self.inv_sqrts[k]) + f_s * (res_q[sel] @ self.inv_sqrts[k + 1])
+        return out_q - self.out_shift[None, :]
+
+
+@dataclass
+class _MultiGroupCompositionalWhitener:
+    """Centroid-preserving multi-group out-of-sample conditional optimal-transport whitener."""
+
+    centroids: np.ndarray
+    whiteners: list[_CompositionalWhitener | None]
+    site_whitened: np.ndarray
+
+    def transform_queries(self, X_query: np.ndarray) -> np.ndarray:
+        Xq = np.asarray(X_query, dtype=np.float64)
+        if len(Xq) == 0:
+            return np.empty((0, self.site_whitened.shape[1]), dtype=np.float64)
+        c_mat = self.centroids
+        d2 = np.sum(Xq * Xq, axis=1)[:, None] + np.sum(c_mat * c_mat, axis=1)[None, :] - 2.0 * (Xq @ c_mat.T)
+        g_assign = np.argmin(d2, axis=1)
+        out_q = Xq.copy()
+        for g_idx, w_g in enumerate(self.whiteners):
+            if w_g is None:
+                continue
+            sel = np.flatnonzero(g_assign == g_idx)
+            if len(sel):
+                c_g = c_mat[g_idx]
+                out_q[sel] = c_g[None, :] + w_g.transform_queries(Xq[sel] - c_g[None, :])
+        return out_q
+
+
+@dataclass
+class _ComponentDispatchedWhitener:
+    """Global multi-component out-of-sample whitener dispatching queries across disconnected components."""
+
+    glob_center: np.ndarray
+    glob_scale: float
+    glob_axes: np.ndarray
+    comp_centroids_glob: np.ndarray
+    comp_centers: list[np.ndarray]
+    comp_scales: list[float]
+    comp_axes: list[np.ndarray]
+    comp_rms_scales: list[float]
+    comp_whiteners: list[_CompositionalWhitener | _MultiGroupCompositionalWhitener | None]
+    site_whitened: np.ndarray
+
+    def transform_queries(self, X_query_glob: np.ndarray) -> np.ndarray:
+        Xq = np.asarray(X_query_glob, dtype=np.float64)
+        if len(Xq) == 0:
+            return np.empty((0, self.site_whitened.shape[1]), dtype=np.float64)
+        c_mat = self.comp_centroids_glob
+        d2 = np.sum(Xq * Xq, axis=1)[:, None] + np.sum(c_mat * c_mat, axis=1)[None, :] - 2.0 * (Xq @ c_mat.T)
+        c_assign = np.argmin(d2, axis=1)
+        out_q = Xq.copy()
+        for k_idx, w_c in enumerate(self.comp_whiteners):
+            if w_c is None:
+                continue
+            sel = np.flatnonzero(c_assign == k_idx)
+            if not len(sel):
+                continue
+            x_amb = self.glob_center[None, :] + self.glob_scale * (Xq[sel] @ self.glob_axes.T)
+            c_sc = max(self.comp_scales[k_idx], float(np.finfo(np.float64).tiny))
+            q_loc = ((x_amb - self.comp_centers[k_idx][None, :]) / c_sc) @ self.comp_axes[k_idx]
+            qw_loc = w_c.transform_queries(q_loc) * self.comp_rms_scales[k_idx]
+            xw_amb = self.comp_centers[k_idx][None, :] + self.comp_scales[k_idx] * (qw_loc @ self.comp_axes[k_idx].T)
+            g_sc = max(self.glob_scale, float(np.finfo(np.float64).tiny))
+            out_q[sel] = ((xw_amb - self.glob_center[None, :]) / g_sc) @ self.glob_axes
+        return out_q
+
+
+def dump_whitener_state(whitener) -> tuple[dict | None, dict[str, np.ndarray]]:
+    """Serialize any compositional whitener into JSON metadata and pure numeric arrays (zero pickling)."""
+    if whitener is None:
+        return None, {}
+    arrs: dict[str, np.ndarray] = {}
+
+    def _put_single(pref: str, w: _CompositionalWhitener, include_sites: bool) -> dict:
+        arrs[pref + "knots"] = np.asarray(w.knots, dtype=np.float64)
+        arrs[pref + "mus"] = np.asarray(w.mus, dtype=np.float64)
+        arrs[pref + "inv_sqrts"] = np.asarray(w.inv_sqrts, dtype=np.float64)
+        arrs[pref + "out_shift"] = np.asarray(w.out_shift, dtype=np.float64)
+        arrs[pref + "mu_x"] = np.asarray(w.mu_x, dtype=np.float64)
+        arrs[pref + "beta_ell"] = np.asarray(w.beta_ell, dtype=np.float64)
+        if include_sites:
+            arrs[pref + "site_whitened"] = np.asarray(w.site_whitened, dtype=np.float64)
+        return {
+            "kind": "single",
+            "rms_x": float(w.rms_x),
+            "eps_r": float(w.eps_r),
+            "lr_mean": float(w.lr_mean),
+            "lr_std": float(w.lr_std),
+            "ell_mean": float(w.ell_mean),
+            "has_sites": include_sites,
+        }
+
+    def _put_mg(pref: str, w: _MultiGroupCompositionalWhitener, include_sites: bool) -> dict:
+        arrs[pref + "centroids"] = np.asarray(w.centroids, dtype=np.float64)
+        if include_sites:
+            arrs[pref + "site_whitened"] = np.asarray(w.site_whitened, dtype=np.float64)
+        subs = [None if wg is None else _put_single(f"{pref}g{idx_g}_", wg, False) for idx_g, wg in enumerate(w.whiteners)]
+        return {"kind": "multigroup", "subs": subs, "has_sites": include_sites}
+
+    if isinstance(whitener, _CompositionalWhitener):
+        return _put_single("_wh_", whitener, True), arrs
+    if isinstance(whitener, _MultiGroupCompositionalWhitener):
+        return _put_mg("_wh_", whitener, True), arrs
+    if isinstance(whitener, _ComponentDispatchedWhitener):
+        arrs["_wh_glob_center"] = np.asarray(whitener.glob_center, dtype=np.float64)
+        arrs["_wh_glob_axes"] = np.asarray(whitener.glob_axes, dtype=np.float64)
+        arrs["_wh_comp_centroids_glob"] = np.asarray(whitener.comp_centroids_glob, dtype=np.float64)
+        arrs["_wh_site_whitened"] = np.asarray(whitener.site_whitened, dtype=np.float64)
+        comps_meta = []
+        for k_i, wc in enumerate(whitener.comp_whiteners):
+            cpref = f"_wh_c{k_i}_"
+            arrs[cpref + "center"] = np.asarray(whitener.comp_centers[k_i], dtype=np.float64)
+            arrs[cpref + "axes"] = np.asarray(whitener.comp_axes[k_i], dtype=np.float64)
+            sub_m = None
+            if isinstance(wc, _CompositionalWhitener):
+                sub_m = _put_single(cpref + "w_", wc, False)
+            elif isinstance(wc, _MultiGroupCompositionalWhitener):
+                sub_m = _put_mg(cpref + "w_", wc, False)
+            comps_meta.append({
+                "scale": float(whitener.comp_scales[k_i]),
+                "rms_scale": float(whitener.comp_rms_scales[k_i]),
+                "whitener": sub_m,
+            })
+        return {"kind": "multicomp", "glob_scale": float(whitener.glob_scale), "comps": comps_meta}, arrs
+    return None, {}
+
+
+def load_whitener_state(meta: dict | None, arrs: dict[str, np.ndarray]):
+    """Reconstruct compositional whitener from zero-pickle arrays and JSON metadata."""
+    if not meta:
+        return None
+
+    def _get_single(pref: str, m: dict) -> _CompositionalWhitener:
+        sw = arrs.pop(pref + "site_whitened") if m.get("has_sites") else np.empty((0, len(arrs[pref + "mu_x"])), dtype=np.float64)
+        return _CompositionalWhitener(
+            knots=arrs.pop(pref + "knots"),
+            mus=arrs.pop(pref + "mus"),
+            inv_sqrts=arrs.pop(pref + "inv_sqrts"),
+            out_shift=arrs.pop(pref + "out_shift"),
+            mu_x=arrs.pop(pref + "mu_x"),
+            rms_x=float(m["rms_x"]),
+            eps_r=float(m["eps_r"]),
+            lr_mean=float(m["lr_mean"]),
+            lr_std=float(m["lr_std"]),
+            ell_mean=float(m["ell_mean"]),
+            beta_ell=arrs.pop(pref + "beta_ell"),
+            site_whitened=sw,
+        )
+
+    def _get_mg(pref: str, m: dict) -> _MultiGroupCompositionalWhitener:
+        cents = arrs.pop(pref + "centroids")
+        sw = arrs.pop(pref + "site_whitened") if m.get("has_sites") else np.empty((0, cents.shape[1]), dtype=np.float64)
+        subs = [None if sm is None else _get_single(f"{pref}g{idx_g}_", sm) for idx_g, sm in enumerate(m["subs"])]
+        return _MultiGroupCompositionalWhitener(centroids=cents, whiteners=subs, site_whitened=sw)
+
+    kind = meta.get("kind")
+    if kind == "single":
+        return _get_single("_wh_", meta)
+    if kind == "multigroup":
+        return _get_mg("_wh_", meta)
+    if kind == "multicomp":
+        g_cent = arrs.pop("_wh_glob_center")
+        g_axes = arrs.pop("_wh_glob_axes")
+        c_glob = arrs.pop("_wh_comp_centroids_glob")
+        sw_all = arrs.pop("_wh_site_whitened")
+        c_centers, c_scales, c_axes, c_rms, c_whs = [], [], [], [], []
+        for k_i, cm in enumerate(meta["comps"]):
+            cpref = f"_wh_c{k_i}_"
+            c_centers.append(arrs.pop(cpref + "center"))
+            c_axes.append(arrs.pop(cpref + "axes"))
+            c_scales.append(float(cm["scale"]))
+            c_rms.append(float(cm["rms_scale"]))
+            wm = cm.get("whitener")
+            if wm is None:
+                c_whs.append(None)
+            elif wm.get("kind") == "single":
+                c_whs.append(_get_single(cpref + "w_", wm))
+            else:
+                c_whs.append(_get_mg(cpref + "w_", wm))
+        return _ComponentDispatchedWhitener(
+            glob_center=g_cent,
+            glob_scale=float(meta["glob_scale"]),
+            glob_axes=g_axes,
+            comp_centroids_glob=c_glob,
+            comp_centers=c_centers,
+            comp_scales=c_scales,
+            comp_axes=c_axes,
+            comp_rms_scales=c_rms,
+            comp_whiteners=c_whs,
+            site_whitened=sw_all,
+        )
+    return None
+
+
 def _whiten_compositional_null(
     X_sub: np.ndarray,
     counts,
     counts_idx: np.ndarray | None = None,
     sites: np.ndarray | None = None,
-) -> np.ndarray:
-    """Conditional mean and covariance whitening along observed log-exposure for static single-group count-coupled populations."""
+    row_weights: np.ndarray | None = None,
+    return_model: bool = False,
+    alpha_gate: float = 0.001,
+):
+    """Conditional mean and Trace-Scaled Ledoit-Wolf optimal-transport recoloring along observed log-exposure."""
     X = np.asarray(X_sub, dtype=np.float64)
     n, d = X.shape
+
+    def _unchanged():
+        return (X, None) if return_model else X
+
     if n < 8 or d == 0 or counts is None:
-        return X
+        return _unchanged()
 
     c_idx = np.arange(n, dtype=np.int64) if counts_idx is None else np.asarray(counts_idx, dtype=np.int64)
     is_binary = False
@@ -1445,7 +1688,7 @@ def _whiten_compositional_null(
             is_binary = True
             Cs = _read_rows_sparse_or_dense(counts.binary_counts, c_idx)
         else:
-            return X
+            return _unchanged()
     else:
         Cs = _read_rows_sparse_or_dense(counts, c_idx)
 
@@ -1477,16 +1720,18 @@ def _whiten_compositional_null(
         site_inv = np.empty(n, dtype=np.int64)
         site_inv[lex_x] = grp_lex
 
-    cnt_s = np.bincount(site_inv).astype(np.float64)
+    rw_in = np.ones(n, dtype=np.float64) if row_weights is None else np.asarray(row_weights, dtype=np.float64)
+    cnt_s = np.bincount(site_inv, weights=rw_in).astype(np.float64)
     m_sites = len(cnt_s)
-    if m_sites < 8:
-        return X
+    tot_w = float(np.sum(cnt_s))
+    if m_sites < 8 or tot_w <= 0.0:
+        return _unchanged()
 
     if m_sites < n:
         X_site = np.zeros((m_sites, d), dtype=np.float64)
-        np.add.at(X_site, site_inv, X)
-        X_site /= cnt_s[:, None]
-        l_site = np.bincount(site_inv, weights=log_l, minlength=m_sites) / cnt_s
+        np.add.at(X_site, site_inv, X * rw_in[:, None])
+        X_site /= np.maximum(cnt_s, tiny_f)[:, None]
+        l_site = np.bincount(site_inv, weights=log_l * rw_in, minlength=m_sites) / np.maximum(cnt_s, tiny_f)
     else:
         X_site = X
         l_site = log_l
@@ -1494,31 +1739,40 @@ def _whiten_compositional_null(
     canon = np.lexsort((*X_site.T[::-1], l_site))
     Xc = X_site[canon]
     lc = l_site[canon]
-    w_mult = cnt_s[canon] / float(n)
+    w_mult = cnt_s[canon] / tot_w
     n_base = 1.0 / max(float(w_mult @ w_mult), tiny_f)
     if n_base < 8.0:
-        return X
+        return _unchanged()
 
     mean_l = float(w_mult @ lc)
     var_l = float(w_mult @ ((lc - mean_l) ** 2))
     std_l = float(np.sqrt(max(var_l, 0.0)))
     if std_l <= eps_f * max(1.0, float(np.max(np.abs(lc)))):
-        return X
+        return _unchanged()
     q25, q50, q75 = _weighted_quantiles(lc, w_mult, np.array([0.25, 0.50, 0.75]))
     iqr_scale = float(q75 - q25) / 1.3489795003921634
     scale_l = min(std_l, iqr_scale) if iqr_scale > eps_f * max(1.0, float(np.max(np.abs(lc)))) else std_l
     ell = (lc - float(q50)) / scale_l
 
-    # Exact 2-DOF Weingarten Haar coupling gate
+    # O(d)-invariant bounded-leverage Welch-Satterthwaite chi2 Haar gate + rank Student-t radial gate (Bonferroni over 2 tests & n_groups)
     mu_x = w_mult @ Xc
     X0 = Xc - mu_x
     Xw0 = X0 * np.sqrt(w_mult)[:, None]
     m_dof = max(n_base - 1.0, 2.0)
     tr_x = float(np.sum(Xw0 * Xw0))
     gx = Xw0.T @ Xw0
-    vx = max(float(np.sum(gx * gx)) - (tr_x * tr_x) / m_dof, 0.0)
-    if vx <= 1e-30 or m_dof <= 3.0:
-        return X
+    if tr_x <= 1e-30 or m_dof <= 3.0:
+        return _unchanged()
+    sq_norm = np.sum(X0 * X0, axis=1)
+    # Smooth O(d)-rotation-invariant radial leverage bound guarantees finite 4th moment under heavy-tailed t_3 / outlier X:
+    X_gate = X0 / np.sqrt(1.0 + (sq_norm / max(2.0 * tr_x, tiny_f)) ** 2)[:, None]
+    X_gate = X_gate - (w_mult @ X_gate)[None, :]
+    Xw_gate = X_gate * np.sqrt(w_mult)[:, None]
+    tr_g = float(np.sum(Xw_gate * Xw_gate))
+    gx_g = Xw_gate.T @ Xw_gate
+    vx_g = max(float(np.sum(gx_g * gx_g)) - (tr_g * tr_g) / m_dof, 0.0)
+    if vx_g <= 1e-30:
+        return _unchanged()
     ell_c = ell - float(w_mult @ ell)
     ell2 = ell_c * ell_c - float(w_mult @ (ell_c * ell_c))
     b_raw = np.column_stack([ell_c, ell2]) * np.sqrt(w_mult)[:, None]
@@ -1527,14 +1781,37 @@ def _whiten_compositional_null(
     qb = qb[:, drb > 1e-10 * max(float(drb[0]), 1e-30)]
     q_rk = int(qb.shape[1])
     if q_rk == 0 or m_dof <= float(q_rk) + 1.0:
-        return X
-    qt_x = qb.T @ Xw0
+        return _unchanged()
+    qt_x = qb.T @ Xw_gate
     s_obs = float(np.sum(qt_x * qt_x))
-    e_s = (float(q_rk) / m_dof) * tr_x
-    var_s = (2.0 * float(q_rk) * (m_dof - float(q_rk)) / ((m_dof - 1.0) * m_dof * (m_dof + 2.0))) * vx
+    e_s = (float(q_rk) / m_dof) * tr_g
+    var_s = (2.0 * float(q_rk) * (m_dof - float(q_rk)) / ((m_dof - 1.0) * m_dof * (m_dof + 2.0))) * vx_g
     nu_s = max(2.0 * e_s * e_s / max(var_s, 1e-30), 1.0)
-    if s_obs <= e_s * float(chi2.isf(0.001, df=nu_s) / nu_s):
-        return X
+    p_depth = float(chi2.sf(nu_s * s_obs / max(e_s, 1e-30), df=nu_s)) if e_s > 0.0 else 1.0
+    ord_sq = np.argsort(sq_norm, kind="mergesort")
+    cum_w = np.r_[0.0, np.cumsum(w_mult[ord_sq])]
+    rk_sq = np.empty(m_sites, dtype=np.float64)
+    sq_s = sq_norm[ord_sq]
+    edges_sq = np.flatnonzero(np.r_[True, sq_s[1:] != sq_s[:-1], True])
+    for lo_e, hi_e in zip(edges_sq[:-1], edges_sq[1:]):
+        rk_sq[ord_sq[lo_e:hi_e]] = 0.5 * (cum_w[lo_e] + cum_w[hi_e])
+    ord_el = np.argsort(ell, kind="mergesort")
+    cum_el = np.r_[0.0, np.cumsum(w_mult[ord_el])]
+    rk_el = np.empty(m_sites, dtype=np.float64)
+    el_s = ell[ord_el]
+    edges_el = np.flatnonzero(np.r_[True, el_s[1:] != el_s[:-1], True])
+    for lo_e, hi_e in zip(edges_el[:-1], edges_el[1:]):
+        rk_el[ord_el[lo_e:hi_e]] = 0.5 * (cum_el[lo_e] + cum_el[hi_e])
+    rk_sq_c = rk_sq - float(w_mult @ rk_sq)
+    rk_el_c = rk_el - float(w_mult @ rk_el)
+    den_rk = float(np.sqrt(max(float(w_mult @ (rk_sq_c * rk_sq_c)) * float(w_mult @ (rk_el_c * rk_el_c)), 0.0)))
+    r_rad = abs(float(w_mult @ (rk_sq_c * rk_el_c))) / den_rk if den_rk > tiny_f else 0.0
+    df_rad = max(n_base - 2.0, 4.0)
+    t_rad = r_rad * float(np.sqrt(df_rad / max(1.0 - r_rad * r_rad, 1e-12)))
+    p_rad = float(2.0 * student_t.sf(t_rad, df=df_rad))
+
+    if min(p_depth, p_rad) >= 0.5 * alpha_gate:
+        return _unchanged()
 
     bw = float(n_base ** (-0.2))
     m_grid = min(64, max(4, int(np.ceil(4.0 / bw)) + 1))
@@ -1544,11 +1821,14 @@ def _whiten_compositional_null(
         if float(kv) - knots[-1] > 1e-8:
             knots.append(float(kv))
     if len(knots) < 2:
-        return X
+        return _unchanged()
     knots_arr = np.asarray(knots, dtype=np.float64)
     m_knots = len(knots_arr)
 
-    cov_glob = gx / max(1.0 - float(w_mult @ w_mult), tiny_f)
+    cov_glob = 0.5 * (gx + gx.T) / max(1.0 - float(w_mult @ w_mult), tiny_f)
+    tr_glob = max(float(np.trace(cov_glob)), tiny_f)
+    evals_g, evecs_g = eigh(cov_glob)
+    sqrt_glob = (evecs_g * np.sqrt(np.maximum(evals_g, 0.0))[None, :]) @ evecs_g.T
 
     mus = np.empty((m_knots, d), dtype=np.float64)
     inv_sqrts = np.empty((m_knots, d, d), dtype=np.float64)
@@ -1570,13 +1850,16 @@ def _whiten_compositional_null(
         mus[k] = mu_k
         dx = Xc - mu_k
         cov_loc = (dx * w[:, None]).T @ dx
+        sh_tr = min(1.0, 1.0 / max(n_eff, 1.0))
+        tr_loc = (1.0 - sh_tr) * float(np.trace(cov_loc)) + sh_tr * tr_glob
+        scale_tr = max(tr_loc / tr_glob, 1e-6)
         shrink = min(1.0, float(d) / max(n_eff, 1.0))
-        cov_k = (1.0 - shrink) * cov_loc + shrink * cov_glob
+        cov_k = (1.0 - shrink) * cov_loc + shrink * (scale_tr * cov_glob)
         cov_k = 0.5 * (cov_k + cov_k.T)
         evals, evecs = eigh(cov_k)
         ev_floor = max(m_sites, d) * eps_f * max(float(evals[-1]), 0.0)
         inv_s = np.where(evals > ev_floor, 1.0 / np.sqrt(np.maximum(evals, tiny_f)), 0.0)
-        inv_sqrts[k] = (evecs * inv_s[None, :]) @ evecs.T
+        inv_sqrts[k] = ((evecs * inv_s[None, :]) @ evecs.T) @ sqrt_glob
 
     idx1 = np.clip(np.searchsorted(knots_arr, ell, side="right"), 1, m_knots - 1)
     idx0 = idx1 - 1
@@ -1590,10 +1873,329 @@ def _whiten_compositional_null(
         if len(sel):
             fk = frac_k[sel]
             out_c[sel] = (1.0 - fk) * (dx_all[sel] @ inv_sqrts[k]) + fk * (dx_all[sel] @ inv_sqrts[k + 1])
-    out_c -= (w_mult @ out_c)[None, :]
+    out_shift = w_mult @ out_c
+    out_c -= out_shift[None, :]
     out_site = np.empty_like(X_site)
     out_site[canon] = out_c
-    return out_site[site_inv] if m_sites < n else out_site
+    out_rows = out_site[site_inv] if m_sites < n else out_site
+    if not return_model:
+        return out_rows
+
+    rms_x = max(float(np.sqrt(max(tr_x, 0.0))), float(np.sqrt(tiny_f)))
+    norm2_c = np.sum(X0 * X0, axis=1)
+    eps_r = max(float(w_mult @ norm2_c) * 0.05, float(np.sqrt(tiny_f)))
+    log_r2 = np.log(norm2_c + eps_r)
+    lr_mean = float(w_mult @ log_r2)
+    lr_std = max(float(np.sqrt(max(float(w_mult @ ((log_r2 - lr_mean) ** 2)), 0.0))), float(np.sqrt(eps_f)))
+    phi = np.column_stack([X0 / rms_x, (log_r2 - lr_mean) / lr_std])
+    ell_mean = float(w_mult @ ell)
+    phi_w = phi * np.sqrt(w_mult)[:, None]
+    y_w = (ell - ell_mean) * np.sqrt(w_mult)
+    u_p, s_p, vt_p = np.linalg.svd(phi_w, full_matrices=False)
+    uty = u_p.T @ y_w
+    best_gcv, best_lam = np.inf, 1.0
+    for log_lam in np.linspace(-6.0, 4.0, 41):
+        lv = float(10.0 ** log_lam)
+        sh = (s_p * s_p) / (s_p * s_p + lv)
+        dof = max(n_base - 1.0 - float(np.sum(sh)), 1.0)
+        rss = float(np.sum((y_w - u_p @ (sh * uty)) ** 2))
+        gcv = rss / (dof * dof)
+        if gcv < best_gcv:
+            best_gcv, best_lam = gcv, lv
+    beta_ell = vt_p.T @ ((s_p / (s_p * s_p + best_lam)) * uty)
+    whitener = _CompositionalWhitener(
+        knots=knots_arr,
+        mus=mus,
+        inv_sqrts=inv_sqrts,
+        out_shift=out_shift,
+        mu_x=mu_x,
+        rms_x=rms_x,
+        eps_r=eps_r,
+        lr_mean=lr_mean,
+        lr_std=lr_std,
+        ell_mean=ell_mean,
+        beta_ell=beta_ell,
+        site_whitened=out_rows,
+    )
+    return out_rows, whitener
+
+
+def _cochran_merge_static_groups(Cs_prim, grp_prim: np.ndarray, *, is_binary: bool = False) -> dict[int, int]:
+    """Streamed O(nnz) compositional homogeneity sibling merge (zero m-size ceiling, covers integer counts and binary_01)."""
+    uniq_g, inv_all = np.unique(grp_prim, return_inverse=True)
+    parent = {int(g): int(g) for g in uniq_g}
+    k_g = len(uniq_g)
+    if k_g < 2:
+        return parent
+
+    is_sp = sp.issparse(Cs_prim)
+    if is_binary:
+        if is_sp:
+            Cs_b = Cs_prim.tocsr(copy=True)
+            Cs_b.data = (Cs_b.data > 0.0).astype(np.float64)
+            rsum = np.asarray(Cs_b.sum(axis=1)).ravel()
+        else:
+            Cs_b = (np.asarray(Cs_prim, dtype=np.float64) > 0.0).astype(np.float64)
+            rsum = Cs_b.sum(axis=1)
+        keep_l = rsum > 0.0
+    else:
+        L = np.asarray(Cs_prim.astype(np.float64, copy=False).sum(axis=1)).ravel() if is_sp else np.asarray(Cs_prim, dtype=np.float64).sum(axis=1)
+        keep_l = L > 0.0
+
+    if int(np.count_nonzero(keep_l)) < 8:
+        return parent
+
+    inv = inv_all[keep_l]
+    cnt = np.bincount(inv, minlength=k_g).astype(np.float64)
+    m_grp = None
+    v_grp = None
+
+    if is_binary:
+        Ck_b = Cs_b[keep_l]
+        csum_g = np.asarray(Ck_b.sum(axis=0)).ravel() if is_sp else Ck_b.sum(axis=0)
+        col_keep = np.flatnonzero(csum_g >= 5.0)
+        if len(col_keep):
+            Cb_sub = Ck_b[:, col_keep]
+            a_b, b_b = _fit_bernoulli_cloglog_rank1(Cb_sub)
+            n_k, g_k = int(Cb_sub.shape[0]), len(col_keep)
+            r_blk = max(1, (4 * 1024 * 1024) // max(g_k * 8, 1))
+            s1 = np.zeros((k_g, g_k), dtype=np.float64)
+            for r0 in range(0, n_k, r_blk):
+                r1 = min(r0 + r_blk, n_k)
+                mu_blk = np.outer(a_b[r0:r1], b_b)
+                np.negative(mu_blk, out=mu_blk)
+                np.expm1(mu_blk, out=mu_blk)
+                np.negative(mu_blk, out=mu_blk)
+                r_blk_arr = Cb_sub[r0:r1].toarray() if is_sp else np.array(Cb_sub[r0:r1], dtype=np.float64, copy=True)
+                r_blk_arr -= mu_blk
+                var_blk = 1.0 - mu_blk
+                var_blk *= mu_blk
+                np.maximum(var_blk, 1e-6, out=var_blk)
+                np.sqrt(var_blk, out=var_blk)
+                r_blk_arr /= var_blk
+                del mu_blk, var_blk
+                inv_blk = inv[r0:r1]
+                for kk in range(k_g):
+                    if cnt[kk] >= 2.0:
+                        mask = inv_blk == kk
+                        if np.any(mask):
+                            s1[kk] += r_blk_arr[mask].sum(axis=0)
+            m_grp = np.zeros((k_g, g_k), dtype=np.float64)
+            for kk in range(k_g):
+                if cnt[kk] >= 2.0:
+                    m_grp[kk] = s1[kk] / cnt[kk]
+            s2 = np.zeros((k_g, g_k), dtype=np.float64)
+            for r0 in range(0, n_k, r_blk):
+                r1 = min(r0 + r_blk, n_k)
+                mu_blk = np.outer(a_b[r0:r1], b_b)
+                np.negative(mu_blk, out=mu_blk)
+                np.expm1(mu_blk, out=mu_blk)
+                np.negative(mu_blk, out=mu_blk)
+                r_blk_arr = Cb_sub[r0:r1].toarray() if is_sp else np.array(Cb_sub[r0:r1], dtype=np.float64, copy=True)
+                r_blk_arr -= mu_blk
+                var_blk = 1.0 - mu_blk
+                var_blk *= mu_blk
+                np.maximum(var_blk, 1e-6, out=var_blk)
+                np.sqrt(var_blk, out=var_blk)
+                r_blk_arr /= var_blk
+                del mu_blk, var_blk
+                inv_blk = inv[r0:r1]
+                for kk in range(k_g):
+                    if cnt[kk] >= 2.0:
+                        mask = inv_blk == kk
+                        if np.any(mask):
+                            diff_blk = r_blk_arr[mask] - m_grp[kk]
+                            s2[kk] += np.einsum("ij,ij->j", diff_blk, diff_blk)
+            v_grp = np.zeros((k_g, g_k), dtype=np.float64)
+            for kk in range(k_g):
+                if cnt[kk] >= 2.0:
+                    v_grp[kk] = s2[kk] / (cnt[kk] - 1.0)
+    else:
+        Ck = Cs_prim[keep_l]
+        Lk = L[keep_l]
+        if is_sp:
+            csum_g = np.asarray(Ck.astype(np.float64, copy=False).sum(axis=0)).ravel()
+            col_keep = np.flatnonzero(csum_g >= 5.0)
+            if len(col_keep):
+                F = sp.diags(1.0 / Lk) @ Ck[:, col_keep].astype(np.float64, copy=False)
+                F2 = F.copy()
+                F2.data **= 2
+                m_grp = np.zeros((k_g, len(col_keep)), dtype=np.float64)
+                v_grp = np.zeros((k_g, len(col_keep)), dtype=np.float64)
+                for kk in range(k_g):
+                    nk = cnt[kk]
+                    if nk >= 2.0:
+                        mk = inv == kk
+                        mu_k = np.asarray(F[mk].sum(axis=0)).ravel() / nk
+                        s2_k = np.asarray(F2[mk].sum(axis=0)).ravel()
+                        m_grp[kk] = mu_k
+                        v_grp[kk] = np.maximum((s2_k - nk * mu_k * mu_k) / (nk - 1.0), 0.0)
+        else:
+            Ck_f = np.asarray(Ck, dtype=np.float64)
+            csum_g = Ck_f.sum(axis=0)
+            col_keep = np.flatnonzero(csum_g >= 5.0)
+            if len(col_keep):
+                F = Ck_f[:, col_keep] / Lk[:, None]
+                m_grp = np.zeros((k_g, len(col_keep)), dtype=np.float64)
+                v_grp = np.zeros((k_g, len(col_keep)), dtype=np.float64)
+                for kk in range(k_g):
+                    if cnt[kk] >= 2.0:
+                        sub_f = F[inv == kk]
+                        m_grp[kk] = sub_f.mean(axis=0)
+                        v_grp[kk] = sub_f.var(axis=0, ddof=1)
+
+    if m_grp is None or v_grp is None:
+        return parent
+
+    within_v = np.sum((np.maximum(cnt - 1.0, 0.0)[:, None]) * v_grp, axis=0) / max(float(np.sum(cnt)) - float(k_g), 1.0)
+    good_g = within_v > 1e-18
+    if not np.any(good_g):
+        return parent
+    inv_wv = 1.0 / within_v[good_g]
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for a_i in range(k_g):
+        if cnt[a_i] < 8.0:
+            continue
+        ig1 = int(uniq_g[a_i])
+        for b_i in range(a_i + 1, k_g):
+            if cnt[b_i] < 8.0:
+                continue
+            ig2 = int(uniq_g[b_i])
+            diff2 = float(np.sum(((m_grp[a_i, good_g] - m_grp[b_i, good_g]) ** 2) * inv_wv))
+            noise_ab = float(np.sum((v_grp[a_i, good_g] / cnt[a_i] + v_grp[b_i, good_g] / cnt[b_i]) * inv_wv))
+            if diff2 < 2.0 * max(noise_ab, 1e-18):
+                parent[find(ig2)] = find(ig1)
+    for k_id in list(parent.keys()):
+        parent[k_id] = find(k_id)
+    return parent
+
+
+def _whiten_multigroup_compositional_null(
+    X_sub: np.ndarray,
+    counts,
+    row_group: np.ndarray,
+    counts_idx: np.ndarray | None = None,
+    sites: np.ndarray | None = None,
+    row_weights: np.ndarray | None = None,
+    return_model: bool = False,
+    device: str = "cpu",
+):
+    """Centroid-preserving within-group optimal-transport exposure whitening across static clusters."""
+    X = np.asarray(X_sub, dtype=np.float64)
+    n, d = X.shape
+
+    def _unchanged():
+        return (X, None) if return_model else X
+
+    if n < 16 or d == 0 or counts is None:
+        return _unchanged()
+
+    grp_arr = np.asarray(row_group, dtype=np.int64)
+    if len(grp_arr) != n:
+        return _unchanged()
+
+    c_idx = np.arange(n, dtype=np.int64) if counts_idx is None else np.asarray(counts_idx, dtype=np.int64)
+    is_bin = False
+    Cs_raw = None
+    if isinstance(counts, _ResolvedCounts):
+        if counts.is_usable:
+            Cs_raw = _read_rows_sparse_or_dense(counts.counts, c_idx)
+        elif counts.mode == "binary_01" and counts.binary_counts is not None:
+            is_bin = True
+            Cs_raw = _read_rows_sparse_or_dense(counts.binary_counts, c_idx)
+    else:
+        Cs_raw = _read_rows_sparse_or_dense(counts, c_idx)
+
+    if Cs_raw is not None:
+        if sp.issparse(Cs_raw):
+            Cs_raw = Cs_raw.tocsr(copy=True)
+            Cs_raw.sum_duplicates()
+        prim = _primitive_rows(sites, Cs_raw)
+        Cs_prim = Cs_raw[prim] if prim is not None else Cs_raw
+        grp_prim = grp_arr[prim] if prim is not None else grp_arr
+        merge_map = _cochran_merge_static_groups(Cs_prim, grp_prim, is_binary=is_bin)
+        merged_grp = np.array([merge_map.get(int(g), int(g)) for g in grp_arr], dtype=np.int64)
+    else:
+        merged_grp = grp_arr
+
+    # Check component-wide Poisson homogeneity BEFORE splitting into tree leaves so post-selection
+    # shot-noise PCA partitions on a single homogeneous cell type never fracture single-group whitening:
+    if _is_depth_split_single_group(X, counts, counts_idx=c_idx, device=device, sites=sites):
+        return _whiten_compositional_null(
+            X, counts, counts_idx=c_idx, sites=sites, row_weights=row_weights, return_model=return_model,
+        )
+
+    uniq_m = np.unique(merged_grp)
+    if len(uniq_m) < 2:
+        return _unchanged()
+
+    alpha_per_group = 0.001 / float(len(uniq_m))
+    rw_in = np.ones(n, dtype=np.float64) if row_weights is None else np.asarray(row_weights, dtype=np.float64)
+    tiny_f = float(np.finfo(np.float64).tiny)
+    Xw_out = X.copy()
+    centroids = []
+    whiteners: list[_CompositionalWhitener | None] = []
+    any_whitened = False
+
+    for g_val in uniq_m:
+        ix_g = np.flatnonzero(merged_grp == g_val)
+        if len(ix_g) < 8:
+            mu_g = np.mean(X[ix_g], axis=0) if len(ix_g) else np.zeros(d, dtype=np.float64)
+            centroids.append(mu_g)
+            whiteners.append(None)
+            continue
+        sites_g = None if sites is None else sites[ix_g]
+        if sites_g is not None:
+            _, inv_sg = np.unique(sites_g, return_inverse=True)
+            w_sg = np.bincount(inv_sg, weights=rw_in[ix_g]).astype(np.float64)
+            X_sg = np.zeros((len(w_sg), d), dtype=np.float64)
+            np.add.at(X_sg, inv_sg, X[ix_g] * rw_in[ix_g, None])
+            X_sg /= np.maximum(w_sg, tiny_f)[:, None]
+            mu_g = (w_sg / max(float(np.sum(w_sg)), tiny_f)) @ X_sg
+        else:
+            w_g = rw_in[ix_g]
+            mu_g = (w_g / max(float(np.sum(w_g)), tiny_f)) @ X[ix_g]
+        centroids.append(mu_g)
+        # Verify group g is compositionally homogeneous before whitening it, so genuine biological
+        # progression mildly correlated with depth inside a disconnected arm is preserved bit-for-bit:
+        if not _is_depth_split_single_group(
+            X[ix_g], counts, counts_idx=c_idx[ix_g], device=device, sites=sites_g
+        ):
+            whiteners.append(None)
+            continue
+        Xg_centered = X[ix_g] - mu_g[None, :]
+        Wg, w_mod = _whiten_compositional_null(
+            Xg_centered,
+            counts,
+            counts_idx=c_idx[ix_g],
+            sites=sites_g,
+            row_weights=rw_in[ix_g] if row_weights is not None else None,
+            return_model=True,
+            alpha_gate=alpha_per_group,
+        )
+        if w_mod is not None:
+            Xw_out[ix_g] = mu_g[None, :] + Wg
+            whiteners.append(w_mod)
+            any_whitened = True
+        else:
+            whiteners.append(None)
+
+    if not any_whitened:
+        return _unchanged()
+    if not return_model:
+        return Xw_out
+    mg_whitener = _MultiGroupCompositionalWhitener(
+        centroids=np.asarray(centroids, dtype=np.float64),
+        whiteners=whiteners,
+        site_whitened=Xw_out,
+    )
+    return Xw_out, mg_whitener
 
 
 def _is_piecewise_compositional_null(
