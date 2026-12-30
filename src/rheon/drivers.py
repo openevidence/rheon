@@ -52,28 +52,113 @@ def _ensure_row_sliceable_sparse(mat):
     return mat
 
 
+DRIVER_LANDMARKS = 512      # trajectory metacell resolution budget for O(nnz) driver_genes scaling
+
+
+def _trajectory_landmarks(
+    phi: np.ndarray,
+    fate_probs: np.ndarray,
+    max_landmarks: int = DRIVER_LANDMARKS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Partition active cells into at most `max_landmarks` equal-mass trajectory landmarks in (phi, fate_probs).
+
+    Uses a deterministic, row-permutation-invariant recursive median-split KD-tree over affine-normalized
+    pseudotime and terminal fate probabilities so every landmark has near-equal cell mass and minimal
+    within-landmark variance in both pseudotime and fate probabilities. When active cell count <= max_landmarks,
+    every active cell is its own landmark with zero aggregation.
+    """
+    phi = np.asarray(phi, dtype=np.float64)
+    fate_probs = np.asarray(fate_probs, dtype=np.float64)
+    n = len(phi)
+    k = fate_probs.shape[1]
+    valid = np.isfinite(phi) & np.all(np.isfinite(fate_probs), axis=1)
+    valid_idx = np.flatnonzero(valid)
+    n_val = len(valid_idx)
+    argmax_lm = np.full(n, -1, dtype=np.int64)
+    if n_val == 0:
+        return argmax_lm, np.empty(0, dtype=np.float64), np.empty((0, k), dtype=np.float64)
+    if n_val <= max_landmarks:
+        argmax_lm[valid_idx] = np.arange(n_val, dtype=np.int64)
+        return argmax_lm, phi[valid_idx].copy(), fate_probs[valid_idx].copy()
+
+    phi_v = phi[valid_idx]
+    p_lo, p_hi = float(np.min(phi_v)), float(np.max(phi_v))
+    phi_norm = (phi_v - p_lo) / (p_hi - p_lo) if p_hi > p_lo else np.zeros(n_val, dtype=np.float64)
+    q_v = np.clip(fate_probs[valid_idx], 0.0, 1.0)
+    z = np.column_stack([phi_norm, q_v])
+
+    depth = max(1, int(math.floor(math.log2(max_landmarks))))
+    leaves: list[np.ndarray] = [np.arange(n_val, dtype=np.int64)]
+    for _ in range(depth):
+        next_leaves: list[np.ndarray] = []
+        for idx in leaves:
+            if len(idx) < 2:
+                next_leaves.append(idx)
+                continue
+            sub = z[idx]
+            var = sub.var(axis=0)
+            v_max = float(var.max())
+            if not (v_max > 0.0):
+                next_leaves.append(idx)
+                continue
+            # Tie-stable column selection so mathematically identical variances (e.g. q0 vs 1-q0) are permutation-invariant
+            col = int(np.flatnonzero(var >= v_max * (1.0 - 1e-10))[0])
+            vals = sub[:, col]
+            med = float(np.median(vals))
+            left = vals < med
+            if np.any(left) and not np.all(left):
+                next_leaves.append(idx[left])
+                next_leaves.append(idx[~left])
+            else:
+                left = vals <= med
+                if np.any(left) and not np.all(left):
+                    next_leaves.append(idx[left])
+                    next_leaves.append(idx[~left])
+                else:
+                    next_leaves.append(idx)
+        leaves = next_leaves
+
+    m = len(leaves)
+    lm_valid = np.empty(n_val, dtype=np.int64)
+    for lm_id, leaf in enumerate(leaves):
+        lm_valid[leaf] = lm_id
+    argmax_lm[valid_idx] = lm_valid
+    counts = np.bincount(lm_valid, minlength=m).astype(np.float64)
+    denom = np.maximum(counts, 1.0)
+    phi_lm = np.bincount(lm_valid, weights=phi_v, minlength=m) / denom
+    fate_lm = np.column_stack(
+        [np.bincount(lm_valid, weights=fate_probs[valid_idx, j], minlength=m) / denom for j in range(k)]
+    )
+    return argmax_lm, phi_lm, fate_lm
+
+
 def _aggregate_expr_to_landmarks(
     expr,
     argmax_lm: np.ndarray,
     M: int,
-    chunk_size: int = 16384,
+    chunk_size: int = 8192,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Streaming row-chunked O(nnz) aggregation of dense, scipy.sparse, or backed h5py/AnnData
     expression matrix (N, G) onto M landmarks with O(chunk * G_sparse + M * G) peak RAM
     with int64 indexing to handle matrices exceeding 2^31 nonzeros.
+    Rows with `argmax_lm < 0` are skipped.
     """
     expr = _ensure_row_sliceable_sparse(expr)
     N, G = expr.shape
     argmax_lm = np.asarray(argmax_lm, dtype=np.int64)
-    counts = np.bincount(argmax_lm, minlength=M).astype(np.float64)
+    pos_mask = argmax_lm >= 0
+    counts = np.bincount(argmax_lm[pos_mask], minlength=M).astype(np.float64)
     G_sum = np.zeros((M, G), dtype=np.float64)
     for s0 in range(0, N, chunk_size):
         s1 = min(N, s0 + chunk_size)
-        n_b = s1 - s0
         lm_b = argmax_lm[s0:s1]
+        act_local = np.flatnonzero(lm_b >= 0)
+        if act_local.size == 0:
+            continue
+        n_b = s1 - s0
         S_b = sp.csr_matrix(
-            (np.ones(n_b, dtype=np.float64), (lm_b, np.arange(n_b, dtype=np.int64))),
+            (np.ones(act_local.size, dtype=np.float64), (lm_b[act_local], act_local.astype(np.int64))),
             shape=(M, n_b),
         )
         blk = expr[s0:s1]
@@ -179,11 +264,12 @@ def score_switch_genes(
             # Leverage of the 1-DOF contrast h_i = a_i * qp_i / q_var (bounded strictly below 1)
             lev_k = np.clip((a_k * qp_k) / q_var, 0.0, 1.0 - 1e-6)
             hc_scale = a_k / (1.0 - lev_k)
-            # Compute sandwich variance V_g = sum_i (hc_scale_i * e_{i,g})^2 and fourth-moment Satterthwaite df in O(n) blocks
+            # Compute sandwich variance V_g = sum_i (hc_scale_i * e_{i,g})^2 and fourth-moment Satterthwaite df in <=8 MiB tiles
             sand_v = np.zeros(G, dtype=np.float64)
             sand_4 = np.zeros(G, dtype=np.float64)
-            for i0 in range(0, m_val, blk):
-                i1 = min(i0 + blk, m_val)
+            sand_blk = min(m_val, max(1, (8 * 1024 * 1024) // (8 * max(G, 1))))
+            for i0 in range(0, m_val, sand_blk):
+                i1 = min(i0 + sand_blk, m_val)
                 res_b = gp_k[i0:i1] - qp_k[i0:i1, None] * beta_g[None, :]
                 term2 = (hc_scale[i0:i1, None] * res_b) ** 2
                 sand_v += term2.sum(axis=0)

@@ -19,7 +19,7 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial.distance import cdist
 from scipy.special import gammaincinv, logsumexp
 
-from .device import share
+from .device import CACHE_BYTES, cores, pieces, share
 from .gaps import gap, groups, resolution
 from .geometry import blocks, squared_norm
 from .tables import argsort, column, host, norms, on_device, scaled, take
@@ -67,13 +67,30 @@ def _landmarks(y, size, device="cpu"):
             return result
     y = host(y)
     pick, far = [int(np.argmax(square))], np.full(len(y), np.inf)
+    use_parallel = len(y) * y.shape[1] * 8 >= 16 * CACHE_BYTES and cores() > 1
+    parts = pieces(*y.shape) if use_parallel else None
     while True:
         new = pick[-1]
-        far = np.minimum(far, square + square[new] - 2 * (y @ y[new]))
-        far[new] = -np.inf
-        if len(pick) == size:
-            return np.array(pick), float(np.sqrt(max(far.max(), 0.0)))
-        pick.append(int(np.argmax(far)))
+        y_new, s_new = y[new], square[new]
+        if parts is not None:
+            def _upd(sl):
+                d_sl = square[sl] + s_new - 2.0 * (y[sl] @ y_new)
+                f_sl = far[sl]
+                np.minimum(f_sl, d_sl, out=f_sl)
+                if sl.start <= new < sl.stop:
+                    f_sl[new - sl.start] = -np.inf
+                idx = int(np.argmax(f_sl))
+                return float(f_sl[idx]), sl.start + idx
+            best_val, best_idx = max(share(_upd, parts), key=lambda pair: (pair[0], -pair[1]))
+            if len(pick) == size:
+                return np.array(pick), float(np.sqrt(max(best_val, 0.0)))
+            pick.append(best_idx)
+        else:
+            np.minimum(far, square + s_new - 2 * (y @ y_new), out=far)
+            far[new] = -np.inf
+            if len(pick) == size:
+                return np.array(pick), float(np.sqrt(max(far.max(), 0.0)))
+            pick.append(int(np.argmax(far)))
 
 
 def _holes(d, cover):

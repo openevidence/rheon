@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.20.1 (2026-12-30)
+
+### Fixed
+- **Full `.h5ad` CLI parity (`src/rheon/cli.py`):** `rheon fit` on `.h5ad` inputs now delegates to `embed_anndata`, preserving raw count layers (`layers['counts']`, `raw.X`, declared `obs` total counts, and `--counts-layer`) for depth-null certification, honoring barcode/cluster `--root` (`--root-cluster-key`), `--time-col`, `--potency-col`, and `uns['iroot']`, and writing annotated `.h5ad` files whenever `--out` ends with `.h5ad` (for both `fit` and `transform`).
+- **O(nnz) trajectory-landmark `driver_genes()` (`src/rheon/drivers.py`, `src/rheon/model.py`):** `Rheon.driver_genes()` now aggregates expression onto deterministic, row-permutation-invariant equal-mass `(pseudotime, fate_probs)` landmarks in a streaming `O(nnz)` pass with bounded tile memory instead of densifying two full `(N, G)` float64 arrays and running an `O(N² × G)` matrix multiply (100k × 20k sparse CSR runs in ~1.1 s for 2 fates and ~3.1 s for 15 fates inside a 4 GiB memory cap with zero OOM and calibrated BH FDR).
+- **AnnData / CellRank 2 / Scanpy contract fixes (`src/rheon/anndata_io.py`, `src/rheon/model.py`):** Auto-PCA in `embed_anndata()` inspects `uns['log1p']`, negative values, and exact count provenance before normalizing/logging so already log-normalized or scaled matrices are never double-logged or corrupted with `NaN`s; read-only `backed="r"` inputs emit an explicit `UserWarning`; `adata.uns["iroot"]` is honored when `root=None`; `model.transition_matrix()` exports the row-stochastic directed Markov matrix into `adata.obsp["rheon_transition"]`; and `adata.obsm["rheon_fate_probs"]` is stored as a named `DataFrame` matching `adata.uns["rheon"]["fate_names"]`.
+- **Explicit `n_threads` / `--threads` control and high-core CPU scaling (`src/rheon/device.py`, `src/rheon/_walks.py`, `src/rheon/tables.py`, `src/rheon/topology.py`, `src/rheon/model.py`, `src/rheon/cli.py`):** Added `n_threads` to `Rheon` / `embed_anndata` and `--threads` to the CLI with strict active-thread bounding (`<= n_threads`), replaced per-call `ThreadPoolExecutor` + single-lock iteration with a C-lock persistent worker crew, explicit surplus-core dual-view budgeting in `paired()`, contiguous pre-cached C++ `csr_matvecs` bands, and barrier-work scaling (`T* = sqrt(W / alpha)`). On paired 100k × 50 CPU runs (`c3d-highcpu-90`), wall time drops from `36.93 s -> 29.22 s` at 16 threads (`1.26×` faster) and `43.71 s -> 30.49 s` at 64 threads (`1.43×` faster) with matched peak RSS (`1,886 MB` / `2,339 MB`) and bit-exact (`0-ULP`) parity on `pseudotime_`, `root_distance_`, `fate_probs_`, and `evidence_` across tested thread counts (`1, 4` local; `16, 32, 64` at 100k) and against `v0.20.0`.
+
 ## v0.20.0 (2026-12-29)
 
 ### Added

@@ -1,26 +1,79 @@
 """The cores of the host, and the arrays and programs of the device."""
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future
 from contextlib import contextmanager
+import contextvars
 from functools import lru_cache
 from importlib.resources import files
+import itertools
 import os
+import _thread
 import threading
 
 import numpy as np
 from scipy import sparse
+from scipy.sparse import _sparsetools
 
 
 CACHE_BYTES = 1 << 20       # of temporary arrays that one core works on
 
+_ACTIVE_THREADS: contextvars.ContextVar[int | None] = contextvars.ContextVar("_rheon_n_threads", default=None)
+_POOL_CAP: contextvars.ContextVar[int | None] = contextvars.ContextVar("_rheon_pool_cap", default=None)
+_HOST_CPUS: int | None = None
+
+
+def normalize_n_threads(n_threads: int | None) -> int | None:
+    """Validate optional n_threads (None = auto, or a positive integer)."""
+    if n_threads is None:
+        return None
+    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)):
+        raise TypeError(f"n_threads must be a positive integer or None, got {type(n_threads).__name__}")
+    val = int(n_threads)
+    if val < 1:
+        raise ValueError(f"n_threads must be >= 1, got {val}")
+    return val
+
+
+def _host_cpus() -> int:
+    global _HOST_CPUS
+    if _HOST_CPUS is None:
+        try:
+            from joblib import cpu_count
+            _HOST_CPUS = max(1, int(cpu_count()))
+        except Exception:
+            _HOST_CPUS = max(1, int(os.cpu_count() or 1))
+    return _HOST_CPUS
+
 
 def cores() -> int:
-    """Threads to use: as many as OMP_NUM_THREADS says, otherwise as many as this process may run on."""
-    from joblib import cpu_count
+    """Threads to use: active n_threads scope, else OMP_NUM_THREADS, else host core count."""
+    scoped = _ACTIVE_THREADS.get()
+    if scoped is not None:
+        return scoped
+    wanted = os.environ.get("OMP_NUM_THREADS", "")
+    if wanted:
+        first = wanted.split(",", 1)[0]
+        if first.isdigit():
+            return max(1, int(first))
+    return _host_cpus()
 
-    wanted = os.environ.get("OMP_NUM_THREADS", "").split(",")[0]
-    return max(1, int(wanted)) if wanted.isdigit() else cpu_count()
+
+@contextmanager
+def thread_scope(n_threads: int | None):
+    """Bound worker threads and active pool size to `n_threads` for the duration of the block."""
+    limit = normalize_n_threads(n_threads)
+    if limit is None:
+        yield
+        return
+    tok = _ACTIVE_THREADS.set(limit)
+    tok_cap = _POOL_CAP.set(limit)
+    try:
+        _trim_workers(limit - 1)
+        yield
+    finally:
+        _POOL_CAP.reset(tok_cap)
+        _ACTIVE_THREADS.reset(tok)
 
 
 @lru_cache(None)
@@ -38,41 +91,319 @@ def one_thread_per_product():
         yield
 
 
-@lru_cache(None)
-def _crew(workers):
-    return ThreadPoolExecutor(workers, thread_name_prefix=__name__)
+@contextmanager
+def blas_threads(limit: int):
+    """Limit BLAS/LAPACK thread pools to `limit` threads for dense matrix kernels."""
+    with _libraries().limit(limits=max(1, int(limit)), user_api="blas"):
+        yield
+
+
+class _Worker:
+    """Persistent daemon thread driven by a raw C futex lock (zero Event/Condition/Future overhead)."""
+
+    __slots__ = ("_wake", "_stop", "_job", "_ctx_n", "_cap_n", "thread")
+
+    def __init__(self, idx: int):
+        self._wake = _thread.allocate_lock()
+        self._wake.acquire()
+        self._stop = False
+        self._job = None
+        self._ctx_n = None
+        self._cap_n = None
+        self.thread = threading.Thread(target=self._loop, name=f"{__name__}-{idx}", daemon=True)
+        self.thread.start()
+
+    def _loop(self) -> None:
+        wake = self._wake
+        worker_err = np.geterr()
+        while True:
+            wake.acquire()
+            if self._stop:
+                return
+            fn, arg, err_box, ctx_n, cap_n, policy, on_done = self._job
+            self._job = None
+            if ctx_n != self._ctx_n:
+                _ACTIVE_THREADS.set(ctx_n)
+                self._ctx_n = ctx_n
+            if cap_n != self._cap_n:
+                _POOL_CAP.set(cap_n)
+                self._cap_n = cap_n
+            if policy != worker_err:
+                np.seterr(**policy)
+                worker_err = policy
+            try:
+                fn(arg)
+            except BaseException as exc:
+                err_box.append(exc)
+            finally:
+                _return_worker(self)
+                on_done()
+
+
+_POOL_LOCK = _thread.allocate_lock()
+_ALL_WORKERS: list[_Worker] = []
+_IDLE_WORKERS: list[_Worker] = []
+_NEXT_WORKER_ID = 0
+
+
+def _reset_pool() -> None:
+    """Drop stale thread references in a forked child process."""
+    global _POOL_LOCK, _ALL_WORKERS, _IDLE_WORKERS, _NEXT_WORKER_ID
+    _POOL_LOCK = _thread.allocate_lock()
+    _ALL_WORKERS = []
+    _IDLE_WORKERS = []
+    _NEXT_WORKER_ID = 0
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_crew.cache_clear)       # A forked process has none of these threads.
+    os.register_at_fork(after_in_child=_reset_pool)       # A forked process has none of these threads.
 
 
-def share(work, parts, most=None):
+def _trim_workers(max_helpers: int) -> None:
+    """Stop excess idle workers so live helper threads stay bounded by `max_helpers`."""
+    to_stop: list[_Worker] = []
+    with _POOL_LOCK:
+        while len(_ALL_WORKERS) > max_helpers and _IDLE_WORKERS:
+            w = _IDLE_WORKERS.pop()
+            try:
+                _ALL_WORKERS.remove(w)
+            except ValueError:
+                pass
+            to_stop.append(w)
+    for w in to_stop:
+        w._stop = True
+        w._wake.release()
+    for w in to_stop:
+        w.thread.join(timeout=1.0)
+
+
+def _acquire_workers(wanted: int, max_helpers: int) -> list[_Worker]:
+    global _NEXT_WORKER_ID
+    taken: list[_Worker] = []
+    to_stop: list[_Worker] = []
+    with _POOL_LOCK:
+        idle = _IDLE_WORKERS
+        all_w = _ALL_WORKERS
+        while len(taken) < wanted and idle:
+            taken.append(idle.pop())
+        while len(taken) < wanted and len(all_w) < max_helpers:
+            w = _Worker(_NEXT_WORKER_ID)
+            _NEXT_WORKER_ID += 1
+            all_w.append(w)
+            taken.append(w)
+        while len(all_w) > max_helpers and idle:
+            w = idle.pop()
+            try:
+                all_w.remove(w)
+            except ValueError:
+                pass
+            to_stop.append(w)
+    if to_stop:
+        for w in to_stop:
+            w._stop = True
+            w._wake.release()
+    return taken
+
+
+def _return_worker(w: _Worker) -> None:
+    with _POOL_LOCK:
+        if not w._stop:
+            _IDLE_WORKERS.append(w)
+
+
+def share_tasks(fn, tasks, most=None):
+    """Run `fn(task)` for each item in `tasks` across up to `min(cores(), len(tasks), most)` threads (1 task per thread)."""
+    n_tasks = len(tasks)
+    if n_tasks == 0:
+        return
+    if n_tasks == 1:
+        fn(tasks[0])
+        return
+    n_cores = cores()
+    helpers = min(n_cores, n_tasks, n_tasks if most is None else most) - 1
+    if helpers < 1:
+        for t in tasks:
+            fn(t)
+        return
+    pool_cap = _POOL_CAP.get()
+    max_helpers = (pool_cap if pool_cap is not None else n_cores) - 1
+    workers = _acquire_workers(helpers, max_helpers)
+    if not workers:
+        for t in tasks:
+            fn(t)
+        return
+
+    n_w = len(workers)
+    policy = np.geterr()
+    err_box: list[BaseException] = []
+    remaining = [n_w]
+    done_lock = _thread.allocate_lock()
+    done_lock.acquire()
+    fin_lock = _thread.allocate_lock()
+    ctx_n = _ACTIVE_THREADS.get()
+
+    def on_done() -> None:
+        with fin_lock:
+            remaining[0] -= 1
+            if remaining[0] == 0:
+                done_lock.release()
+
+    total_lanes = n_w + 1
+    if n_tasks == total_lanes:
+        def run_one(item) -> None:
+            if not err_box:
+                fn(item)
+        for idx, w in enumerate(workers):
+            w._job = (run_one, tasks[idx + 1], err_box, ctx_n, pool_cap, policy, on_done)
+            w._wake.release()
+        main_exc: BaseException | None = None
+        try:
+            run_one(tasks[0])
+        except BaseException as exc:
+            main_exc = exc
+            err_box.append(exc)
+        finally:
+            done_lock.acquire()
+    else:
+        def run_slice(task_group) -> None:
+            for item in task_group:
+                if err_box:
+                    return
+                fn(item)
+        cuts = [((i * n_tasks) // total_lanes) for i in range(total_lanes + 1)]
+        for idx, w in enumerate(workers):
+            w._job = (run_slice, tasks[cuts[idx + 1]:cuts[idx + 2]], err_box, ctx_n, pool_cap, policy, on_done)
+            w._wake.release()
+        main_exc = None
+        try:
+            run_slice(tasks[cuts[0]:cuts[1]])
+        except BaseException as exc:
+            main_exc = exc
+            err_box.append(exc)
+        finally:
+            done_lock.acquire()
+
+    if main_exc is not None:
+        raise main_exc
+    if err_box:
+        raise err_box[0]
+
+
+def share(work, parts, most=None, *, sub_threads: int | None = None):
     """`[work(p) for p in parts]`, the parts shared among the cores, or among so many at `most`. This thread takes one after another as well, all of them if the
     others are busy. So it never waits for work that has not begun, and a part can share its own work again."""
     parts = list(parts)
-    helpers = min(cores(), len(parts), len(parts) if most is None else most) - 1
+    n_parts = len(parts)
+    if n_parts == 0:
+        return []
+    if n_parts == 1:
+        return [work(parts[0])]
+    n_cores = cores()
+    helpers = min(n_cores, n_parts, n_parts if most is None else most) - 1
     if helpers < 1:
         return [work(p) for p in parts]
-    done, left, lock, policy = [None] * len(parts), iter(range(len(parts))), threading.Lock(), np.geterr()
+    parent_cap = _POOL_CAP.get()
+    pool_cap = parent_cap if parent_cap is not None else (n_cores if sub_threads is not None else None)
+    max_helpers = (pool_cap if pool_cap is not None else n_cores) - 1
+    workers = _acquire_workers(helpers, max_helpers)
+    if not workers:
+        return [work(p) for p in parts]
 
-    def go():
-        with np.errstate(**policy):
-            while True:
-                with lock:
-                    i = next(left, None)
-                if i is None:
-                    return
-                done[i] = work(parts[i])
-    others = [_crew(cores() - 1).submit(go) for _ in range(helpers)]
+    done = [None] * n_parts
+    next_idx = itertools.count().__next__
+    policy = np.geterr()
+    err_box: list[BaseException] = []
+    n_w = len(workers)
+    remaining = [n_w]
+    done_lock = _thread.allocate_lock()
+    done_lock.acquire()
+    fin_lock = _thread.allocate_lock()
+    parent_ctx = _ACTIVE_THREADS.get()
+    child_ctx: int | None = sub_threads if sub_threads is not None else parent_ctx
+
+    def on_done() -> None:
+        with fin_lock:
+            remaining[0] -= 1
+            if remaining[0] == 0:
+                done_lock.release()
+
+    def go(_unused) -> None:
+        while not err_box:
+            i = next_idx()
+            if i >= n_parts:
+                return
+            done[i] = work(parts[i])
+
+    for w in workers:
+        w._job = (go, None, err_box, child_ctx, pool_cap, policy, on_done)
+        w._wake.release()
+
+    main_exc: BaseException | None = None
+    tok = _ACTIVE_THREADS.set(child_ctx) if child_ctx != parent_ctx else None
+    tok_cap = _POOL_CAP.set(pool_cap) if pool_cap != parent_cap else None
     try:
-        go()
+        go(None)
+    except BaseException as exc:
+        main_exc = exc
+        err_box.append(exc)
     finally:
-        others = [f for f in others if not f.cancel()]
-        wait(others)
-    for f in others:
-        f.result()
+        if tok_cap is not None:
+            _POOL_CAP.reset(tok_cap)
+        if tok is not None:
+            _ACTIVE_THREADS.reset(tok)
+        done_lock.acquire()
+
+    if main_exc is not None:
+        raise main_exc
+    if err_box:
+        raise err_box[0]
     return done
+
+
+def csr_matmul_into(mat: sparse.csr_matrix, x: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """Compute `out = mat @ x` via SciPy's GIL-releasing C++ sparsetools when dtypes and layouts match."""
+    out.fill(0)
+    if mat.nnz == 0:
+        return out
+    if x.dtype == mat.data.dtype == out.dtype and x.flags.c_contiguous and out.flags.c_contiguous:
+        if x.ndim == 1:
+            _sparsetools.csr_matvec(mat.shape[0], mat.shape[1], mat.indptr, mat.indices, mat.data, x, out)
+            return out
+        if x.ndim == 2:
+            _sparsetools.csr_matvecs(mat.shape[0], mat.shape[1], x.shape[1], mat.indptr, mat.indices, mat.data, x, out)
+            return out
+    out[:] = mat @ x
+    return out
+
+
+def csr_slice_matmul_into(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    n_cols: int,
+    r0: int,
+    r1: int,
+    x: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    """Compute `out = A[r0:r1] @ x` directly into `out` via GIL-releasing C++ sparsetools with zero matrix copy."""
+    out.fill(0)
+    p0 = int(indptr[r0])
+    p1 = int(indptr[r1])
+    if p0 == p1:
+        return
+    sub_ptr = indptr[r0 : r1 + 1] - p0
+    sub_idx = indices[p0:p1]
+    sub_dat = data[p0:p1]
+    if x.dtype == sub_dat.dtype == out.dtype and x.flags.c_contiguous and out.flags.c_contiguous:
+        if x.ndim == 1:
+            _sparsetools.csr_matvec(r1 - r0, n_cols, sub_ptr, sub_idx, sub_dat, x, out)
+            return
+        if x.ndim == 2:
+            _sparsetools.csr_matvecs(r1 - r0, n_cols, x.shape[1], sub_ptr, sub_idx, sub_dat, x, out)
+            return
+    sub_mat = sparse.csr_matrix((sub_dat, sub_idx, sub_ptr), shape=(r1 - r0, n_cols), copy=False)
+    out[:] = sub_mat @ x
 
 
 def pieces(n, width, size=CACHE_BYTES):
@@ -218,13 +549,22 @@ class action:
         if threads > 1 and matrix.data.nbytes + matrix.indices.nbytes > 1 << 20:
             cut = np.searchsorted(matrix.indptr, np.linspace(0, matrix.nnz, threads + 1))
             cut[0], cut[-1] = 0, matrix.shape[0]
-            self.parts = [_rows(matrix, a, b) for a, b in zip(cut[:-1], cut[1:]) if b > a]
+            self.parts = [(int(a), int(b)) for a, b in zip(cut[:-1], cut[1:]) if b > a]
 
     def __matmul__(self, x):
         if self.parts is None:
             return self.matrix @ x
         x = np.ascontiguousarray(x)
-        return np.concatenate(share(lambda part: part @ x, self.parts))
+        out_dtype = np.result_type(self.matrix.dtype, x.dtype)
+        out_shape = (self.shape[0],) if x.ndim == 1 else (self.shape[0], x.shape[1])
+        out = np.empty(out_shape, dtype=out_dtype)
+        m = self.matrix
+        indptr, indices, data, n_cols = m.indptr, m.indices, m.data, m.shape[1]
+        share_tasks(
+            lambda span: csr_slice_matmul_into(indptr, indices, data, n_cols, span[0], span[1], x, out[span[0]:span[1]]),
+            self.parts,
+        )
+        return out
 
 
 def _rows(matrix, a, b):

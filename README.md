@@ -43,8 +43,8 @@ model.save("rheon_model.npz")
 
 ```bash
 rheon inspect run.pbx
-rheon fit run.pbx --root 0 --save-model rheon_model.npz --out fit.npz
-rheon transform rheon_model.npz query.pbx --out query_out.npz
+rheon fit data.h5ad --root cell_0 --time-col day --threads 16 --save-model rheon_model.npz --out result.h5ad
+rheon transform rheon_model.npz query.h5ad --out query_out.h5ad
 ```
 
 ## Highlights

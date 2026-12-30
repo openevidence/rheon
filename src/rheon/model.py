@@ -14,8 +14,8 @@ from scipy.sparse.csgraph import connected_components
 
 from .arrival import Axes, midrank, passages, unit_interval
 from .counts_null import _ComponentDispatchedWhitener, _is_depth_split_single_group, _is_piecewise_compositional_null, _is_poisson_compositional_null, _whiten_compositional_null, _whiten_multigroup_compositional_null, dump_whitener_state, load_whitener_state, resolve_counts_matrix
-from .device import action, cuda_array, one_thread_per_product, share, workspace
-from .drivers import rank_driver_genes, score_switch_genes
+from .device import action, blas_threads, cores, cuda_array, normalize_n_threads, one_thread_per_product, share, thread_scope, workspace
+from .drivers import _trajectory_landmarks, rank_driver_genes, score_switch_genes
 from .fate import absorb, endpoint_sets, fronts, mobility
 from .field import Velocity
 from .gaps import Groups, groups
@@ -348,9 +348,10 @@ def _part(X, cells=None, *, device="cpu") -> _Part:
 class Rheon:
     """Zero-tuning-knob manifold flow, cycle, and cell-fate estimator."""
 
-    def __init__(self, device: str = "auto", random_state: int = 0):
+    def __init__(self, device: str = "auto", random_state: int = 0, n_threads: Optional[int] = None):
         self.device = device
         self.random_state = int(random_state)
+        self.n_threads = normalize_n_threads(n_threads)
 
     def _fit_single_component(
         self,
@@ -829,7 +830,6 @@ class Rheon:
                 comp_out["roots"] = orig_idx[np.asarray(root_local, dtype=np.int64)]
         return comp_out
 
-    @one_thread_per_product()
     def fit(
         self,
         X,
@@ -841,6 +841,26 @@ class Rheon:
         counts=None,
     ) -> "Rheon":
         """Fit the certified manifold flow model directly from observations X."""
+        with thread_scope(self.n_threads), one_thread_per_product():
+            return self._fit_body(
+                X,
+                root=root,
+                time_labels=time_labels,
+                potency_prior=potency_prior,
+                velocity_prior=velocity_prior,
+                counts=counts,
+            )
+
+    def _fit_body(
+        self,
+        X,
+        *,
+        root: Optional[int | np.ndarray | list[int]] = None,
+        time_labels=None,
+        potency_prior=None,
+        velocity_prior=None,
+        counts=None,
+    ) -> "Rheon":
         self._site_visits = None
         self._driver_clock_ = None
         self._pbx_embed_ = None
@@ -1406,9 +1426,12 @@ class Rheon:
             raise RuntimeError("Fit the estimator first")
         return self._projection
 
-    @one_thread_per_product()
     def transform(self, X_new) -> dict:
         """Independently extend fitted fields and compute leave-one-out local distance-ratio conformal support p_id."""
+        with thread_scope(self.n_threads), one_thread_per_product():
+            return self._transform_body(X_new)
+
+    def _transform_body(self, X_new) -> dict:
         p = self._fitted()
         if is_pbx_source(X_new):
             X_new = extract_pbx_query(X_new, getattr(self, "_pbx_embed_", None))
@@ -1558,13 +1581,134 @@ class Rheon:
             is_static=static,
         )
 
+    def transition_matrix(self) -> sparse.csr_matrix:
+        """Return the (N, N) row-stochastic CSR cell-to-cell Markov transition matrix.
+
+        Active components export their directed (clock- or cycle-tilted) Markov transitions;
+        static or abstained cells carry self-loops of weight 1.0 so every row sums to 1.0
+        for direct CellRank 2 ``UserKernel`` and scVelo interoperability.
+        """
+        self._fitted()
+        n = len(self.pseudotime_)
+        if n == 0:
+            return sparse.csr_matrix((0, 0), dtype=np.float64)
+        vel_graphs = getattr(self, "_vel_graphs", None) or []
+        if self.abstained_ or not vel_graphs:
+            return sparse.eye(n, format="csr", dtype=np.float64)
+
+        covered = np.zeros(n, dtype=bool)
+        rows_all: list[np.ndarray] = []
+        cols_all: list[np.ndarray] = []
+        data_all: list[np.ndarray] = []
+
+        for vg in vel_graphs:
+            orig_idx = np.asarray(vg["orig_idx"], dtype=np.int64)
+            order = np.asarray(vg["order"], dtype=np.int64)
+            site_map = vg.get("site_index_map")
+            p_csr = vg["p"].tocsr()
+            n_sites = int(p_csr.shape[0])
+            if n_sites == 0 or len(orig_idx) == 0:
+                continue
+            indptr = p_csr.indptr
+            indices = p_csr.indices
+            data = np.asarray(p_csr.data, dtype=np.float64)
+            row_lens = np.diff(indptr)
+            row_ids = np.repeat(np.arange(n_sites, dtype=np.int64), row_lens)
+
+            delta = None
+            if len(data):
+                clock = vg.get("clock")
+                beta = float(vg.get("beta", 0.0))
+                if vg.get("is_circular", False) and vg.get("cyc_phase") is not None:
+                    cyc_ph = np.asarray(vg["cyc_phase"], dtype=np.float64)
+                    lw = vg.get("loop_weight")
+                    w_loop = np.ones(n_sites, dtype=np.float64) if lw is None else np.asarray(lw, dtype=np.float64)
+                    fin = np.isfinite(cyc_ph)
+                    both_fin = fin[row_ids] & fin[indices]
+                    dth = np.zeros(len(data), dtype=np.float64)
+                    if np.any(both_fin):
+                        diff = cyc_ph[indices[both_fin]] - cyc_ph[row_ids[both_fin]]
+                        dth[both_fin] = np.arctan2(np.sin(diff), np.cos(diff))
+                    rms_dth = float(np.sqrt(np.mean(dth[both_fin] ** 2))) if np.any(both_fin) else 0.0
+                    tilt_c = (dth / rms_dth) if rms_dth > 0.0 else np.zeros_like(dth)
+                    if clock is not None and beta > 0.0:
+                        u = np.asarray(clock, dtype=np.float64)
+                        tilt_g = 0.5 * beta * (u[indices] - u[row_ids])
+                        wl_e = w_loop[row_ids]
+                        delta = wl_e * tilt_c + (1.0 - wl_e) * tilt_g
+                    else:
+                        delta = tilt_c
+                elif clock is not None and beta > 0.0:
+                    u = np.asarray(clock, dtype=np.float64)
+                    delta = 0.5 * beta * (u[indices] - u[row_ids])
+
+            if delta is not None and len(data):
+                row_max = np.full(n_sites, -np.inf, dtype=np.float64)
+                np.maximum.at(row_max, row_ids, delta)
+                w = data * np.exp(delta - row_max[row_ids])
+                rsum = np.zeros(n_sites, dtype=np.float64)
+                np.add.at(rsum, row_ids, w)
+                bad = ~(rsum > 0.0) | ~np.isfinite(rsum)
+                if np.any(bad):
+                    w = np.where(bad[row_ids], data, w)
+                    rsum = np.zeros(n_sites, dtype=np.float64)
+                    np.add.at(rsum, row_ids, w)
+                w = w / np.maximum(rsum[row_ids], 1e-300)
+            else:
+                rsum = np.zeros(n_sites, dtype=np.float64)
+                np.add.at(rsum, row_ids, data)
+                w = data / np.maximum(rsum[row_ids], 1e-300) if len(data) else data
+
+            if site_map is None:
+                global_of_row = orig_idx[order]
+                rows_all.append(global_of_row[row_ids])
+                cols_all.append(global_of_row[indices])
+                data_all.append(w)
+            else:
+                sm = np.asarray(site_map, dtype=np.int64)
+                inv_order = np.empty(n_sites, dtype=np.int64)
+                inv_order[order] = np.arange(n_sites, dtype=np.int64)
+                # Canonical first-occurrence representative cell per unique site
+                rep = np.empty(n_sites, dtype=np.int64)
+                rep[sm[::-1]] = np.arange(len(orig_idx) - 1, -1, -1, dtype=np.int64)
+                target_global = orig_idx[rep[order]]
+                row_of_cell = inv_order[sm]
+                c_lens = row_lens[row_of_cell]
+                tot = int(c_lens.sum())
+                if tot > 0:
+                    c_starts = indptr[row_of_cell]
+                    cum = np.cumsum(c_lens)
+                    intra = np.arange(tot, dtype=np.int64) - np.repeat(cum - c_lens, c_lens)
+                    edge_idx = np.repeat(c_starts, c_lens) + intra
+                    rows_all.append(np.repeat(orig_idx, c_lens))
+                    cols_all.append(target_global[indices[edge_idx]])
+                    data_all.append(w[edge_idx])
+            covered[orig_idx] = True
+
+        uncov = np.flatnonzero(~covered)
+        if len(uncov):
+            rows_all.append(uncov)
+            cols_all.append(uncov)
+            data_all.append(np.ones(len(uncov), dtype=np.float64))
+
+        if not rows_all:
+            return sparse.eye(n, format="csr", dtype=np.float64)
+        p_out = sparse.csr_matrix(
+            (np.concatenate(data_all), (np.concatenate(rows_all), np.concatenate(cols_all))),
+            shape=(n, n),
+            dtype=np.float64,
+        )
+        p_out.sum_duplicates()
+        p_out.sort_indices()
+        return p_out
+
     def driver_genes(
         self,
         expr,
         gene_names: Optional[list[str]] = None,
         top_n: int = 20,
     ) -> dict:
-        """Identify early bifurcation-switch driver genes using exact Bernoulli Fisher/Rao weighting."""
+        """Identify early bifurcation-switch driver genes using streaming O(nnz) trajectory-landmark aggregation."""
         self._fitted()
         n = len(self.pseudotime_)
         e_shape = getattr(expr, "shape", None)
@@ -1573,11 +1717,23 @@ class Rheon:
             e_shape = expr.shape
         if len(e_shape) != 2 or int(e_shape[0]) != n:
             raise ValueError(f"expr must be 2D with {n} rows to match fitted model, got shape {e_shape}")
-        nh = np.arange(n, dtype=np.int64)
+        g_dim = int(e_shape[1])
+        k_dim = int(self.fate_probs_.shape[1])
+        if k_dim < 2:
+            z = np.zeros((g_dim, k_dim), dtype=np.float64)
+            ones = np.ones_like(z)
+            return {
+                "scores": z,
+                "p_values": ones,
+                "q_values": ones.copy(),
+                "top_genes": rank_driver_genes(z, gene_names=gene_names, top_n=top_n),
+            }
         drv_pt = self._driver_clock_ if getattr(self, "_driver_clock_", None) is not None else self.pseudotime_
-        scores, pvals, qvals = score_switch_genes(
-            expr, nh, drv_pt, self.fate_probs_, return_stats=True,
-        )
+        with thread_scope(self.n_threads), blas_threads(cores()):
+            nh, phi_lm, fate_lm = _trajectory_landmarks(drv_pt, self.fate_probs_)
+            scores, pvals, qvals = score_switch_genes(
+                expr, nh, phi_lm, fate_lm, return_stats=True,
+            )
         return {
             "scores": scores,
             "p_values": pvals,
@@ -1718,7 +1874,7 @@ class Rheon:
             state["velocity_"] = Velocity(v_left, v_right, v_rows)
         pbx_meta = state.pop("_pbx_embed_meta", None)
         pbx_extra = {k[len("_pbx_embed_"):]: state.pop(k) for k in list(state) if k.startswith("_pbx_embed_")}
-        obj = cls(device=state.get("device", "auto"), random_state=state.get("random_state", 0))
+        obj = cls(device=state.get("device", "auto"), random_state=state.get("random_state", 0), n_threads=state.get("n_threads", None))
         obj.__dict__.update(state)
         obj.__dict__.setdefault("circulation_identifiable_", False)
         obj.__dict__.setdefault("_site_visits", None)

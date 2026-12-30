@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .device import cuda_array, pieces, program, share, upload
+import math
+from .device import CACHE_BYTES, cores, cuda_array, pieces, program, share, upload
 
 PIECE, THREADS = 4096, 128      # rows of a table that are added up at a time on the device, and lanes of a block there
 LARGE = 8 << 20                 # bytes: a smaller table takes no less time on the device
@@ -123,7 +124,12 @@ def _products(x, a, square):
 
 def products(x, a):
     """x @ a. Rows that are the same have the same result."""
-    return _products(x, a, False) if on_device(x) else x @ a
+    if on_device(x):
+        return _products(x, a, False)
+    if len(x) * x.shape[1] * 8 > CACHE_BYTES:
+        most = max(1, math.isqrt((len(x) * x.shape[1] * 8) // (256 * 1024)))
+        return np.concatenate(share(lambda sl: x[sl] @ a, pieces(*x.shape), most=most))
+    return x @ a
 
 
 def squares(x, a):
@@ -134,10 +140,16 @@ def squares(x, a):
 def norms(x, by=None, *, center=None):
     """The sum of squares of every row, or its squared distance from a center, every square times `by`."""
     if not on_device(x):
+        if not len(x):
+            return np.empty(0)
+        if x.nbytes <= CACHE_BYTES:
+            z = x if center is None else x - center
+            return np.einsum("ij,ij->i", z, z if by is None else z * by)
+        most = max(1, math.isqrt(x.nbytes // (256 * 1024)))
         def part(sl):
             z = x[sl] if center is None else x[sl] - center
             return np.einsum("ij,ij->i", z, z if by is None else z * by)
-        return np.concatenate(share(part, pieces(*x.shape))) if len(x) else np.empty(0)
+        return np.concatenate(share(part, pieces(*x.shape), most=most))
     out = cuda_array("cuda").empty(len(x), np.float64)
     _run("norms", len(x), x, _there(by), _there(center), out, np.int64(len(x)), np.int32(x.shape[1]))
     return out.get()
@@ -150,11 +162,18 @@ def beside(x, axis, center=None):
         _run("beside", len(x), x, _there(axis), _there(center), out, np.int64(len(x)), np.int32(x.shape[1]))
         return out.get()
 
+    if not len(x):
+        return np.empty((2, 0))
+    if x.nbytes <= CACHE_BYTES:
+        z = x if center is None else x - center
+        along = z @ axis
+        return np.stack((along, np.einsum("ij,ij->i", z, z) - along**2))
+    most = max(1, math.isqrt(x.nbytes // (256 * 1024)))
     def part(sl):
         z = x[sl] if center is None else x[sl] - center
         along = z @ axis
         return along, np.einsum("ij,ij->i", z, z) - along**2
-    return np.concatenate(share(part, pieces(*x.shape)), axis=1) if len(x) else np.empty((2, 0))
+    return np.concatenate(share(part, pieces(*x.shape), most=most), axis=1)
 
 
 def whole(x, unit, part=None):
