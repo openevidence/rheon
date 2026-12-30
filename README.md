@@ -70,3 +70,15 @@ Rheon runs four stages with no dataset-specific tuning. First, it denoises the i
 See [CHANGELOG.md](CHANGELOG.md) for the full release history and detailed version-by-version benchmark tables, and [CITATION.cff](CITATION.cff) for citation metadata.
 
 MIT License — Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.
+
+## Citation
+
+```bibtex
+@software{tarashansky2026rheon,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {Rheon: Splicing-Free Manifold Flow, Pseudotime, and Cell-Fate Inference},
+  year    = {2026},
+  url     = {https://github.com/openevidence/rheon},
+  note    = {Corresponding author: OpenEvidence}
+}
+```
