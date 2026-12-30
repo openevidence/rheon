@@ -18,7 +18,8 @@ from scipy.spatial import cKDTree
 from . import _mesh
 from ._contacts import _labels
 from ._near import Tree
-from .device import cuda_array, pieces, program, release_unused, share, upload, workspace
+from scipy.sparse import _sparsetools
+from .device import CACHE_BYTES, cores, cuda_array, pieces, program, release_unused, share, share_tasks, upload, workspace
 from .geometry import EPS
 from .tables import counting, filled, host, inverse, on_device, paste, peaks, picked, put, sums
 from .walk import Summary, View, probes
@@ -164,9 +165,19 @@ def combine(cp, a, c, out, scale=0.0):
     if cp is np:
         c = np.ascontiguousarray(c, kind)
 
-        def part(sl):
-            out[sl] = a[sl] @ c + (out[sl] * kind(scale) if scale else 0)
-        share(part, pieces(n, k + m))
+        n_lanes = min(cores(), max(1, math.isqrt((a.nbytes + out.nbytes) // (256 * 1024))))
+        if n_lanes <= 1:
+            out[:] = a @ c + (out * kind(scale) if scale else 0)
+        else:
+            cuts = [(i * n) // n_lanes for i in range(n_lanes + 1)]
+            spans = [slice(cuts[i], cuts[i + 1]) for i in range(n_lanes) if cuts[i + 1] > cuts[i]]
+            scale_k = kind(scale)
+            def part(sl):
+                if scale:
+                    out[sl] = a[sl] @ c + out[sl] * scale_k
+                else:
+                    out[sl] = a[sl] @ c
+            share_tasks(part, spans, most=n_lanes)
         return out
     if hasattr(cp, "add_product"):
         cp.add_product(out, scale, a, upload(cp, c, kind))
@@ -265,16 +276,32 @@ class Here(Graph):
         self.place = inverse(self.order)
         self.pieces = [slice(i, min(self.n, i + ROWS)) for i in range(0, self.n, ROWS)]
 
-        def part(sl):
+        # Single contiguous pre-allocated CSR backing (zero duplicate row-block copies or concatenate spikes)
+        sizes = h.indptr[self.order + 1] - h.indptr[self.order]
+        self.nnz = int(sizes.sum())
+        indptr = np.empty(self.n + 1, dtype=np.int32 if self.nnz < (1 << 31) else np.int64)
+        indptr[0] = 0
+        np.cumsum(sizes, out=indptr[1:])
+        self._indptr = indptr
+        self._indices = np.empty(self.nnz, dtype=np.int32)
+        self._data = np.empty(self.nnz, dtype=dtype)
+
+        def fill_part(sl):
+            e0, e1 = int(indptr[sl.start]), int(indptr[sl.stop])
+            if e0 == e1:
+                return
             rows = self.order[sl]
-            size = h.indptr[rows + 1] - h.indptr[rows]
-            end = np.cumsum(size)
-            at = np.repeat(h.indptr[rows] - end + size, size) + np.arange(end[-1])
+            sz = sizes[sl]
+            end = np.cumsum(sz)
+            at = np.repeat(h.indptr[rows] - end + sz, sz) + np.arange(end[-1])
             column, weight = h.indices[at], h.data[at]
             if by is not None:
-                weight = weight * by[column] * np.repeat(by[rows], size)
-            return sparse.csr_matrix((weight.astype(dtype), self.place[column], np.r_[0, end]), shape=(len(rows), self.n))
-        self.rows = share(part, self.pieces)
+                weight = weight * by[column] * np.repeat(by[rows], sz)
+            self._indices[e0:e1] = self.place[column]
+            self._data[e0:e1] = weight.astype(dtype, copy=False)
+
+        share(fill_part, self.pieces)
+        self._band_cache: dict[tuple[str, int], list] = {}
 
     @classmethod
     def over(cls, x, error):
@@ -290,27 +317,127 @@ class Here(Graph):
             out.own = view.stationary / out.share[part]
         return out
 
+    def _cached_bands(self, mode: str, n_lanes: int) -> list:
+        key = (mode, n_lanes)
+        bands = self._band_cache.get(key)
+        if bands is not None:
+            return bands
+        indptr, indices, data, n = self._indptr, self._indices, self._data, self.n
+        bands = []
+        if mode == "free":
+            if n_lanes <= 1:
+                cuts = [(0, n)]
+            else:
+                cut = np.searchsorted(indptr, np.linspace(0, self.nnz, n_lanes + 1))
+                cut[0], cut[-1] = 0, n
+                cuts = [(int(a), int(b)) for a, b in zip(cut[:-1], cut[1:]) if b > a]
+            for r0, r1 in cuts:
+                p0, p1 = int(indptr[r0]), int(indptr[r1])
+                bands.append((r0, r1, r1 - r0, indptr[r0 : r1 + 1] - p0, indices[p0:p1], data[p0:p1]))
+        else:
+            n_pieces = len(self.pieces)
+            pieces_list = self.pieces
+            if n_lanes <= 1:
+                pgs = [(0, n_pieces)]
+            else:
+                p_cuts = [(i * n_pieces) // n_lanes for i in range(n_lanes + 1)]
+                pgs = [(p_cuts[i], p_cuts[i + 1]) for i in range(n_lanes) if p_cuts[i + 1] > p_cuts[i]]
+            for p0, p1 in pgs:
+                r0 = pieces_list[p0].start
+                r1 = pieces_list[p1 - 1].stop
+                e0, e1 = int(indptr[r0]), int(indptr[r1])
+                bands.append((p0, p1, r0, r1, r1 - r0, indptr[r0 : r1 + 1] - e0, indices[e0:e1], data[e0:e1]))
+        self._band_cache[key] = bands
+        return bands
+
     def step(self, now, before, common=None, *, scale=1.0, shift=0.0, first=True, total=None, fade=1.0, own=None):
         kind = now.dtype.type
+        now_c = np.ascontiguousarray(now)
+        width = 1 if now_c.ndim == 1 else now_c.shape[1]
+        scale_k = kind(scale)
+        shift_k = kind(shift)
+        inv_fade_k = kind(1 / fade)
+        n = self.n
+        use_before_direct = first and (not shift) and (own is None) and (before is not now_c) and before.flags.c_contiguous
+        y_all = before if use_before_direct else np.empty(now_c.shape, dtype=now_c.dtype)
+        fast_sp = now_c.dtype == self._data.dtype == y_all.dtype and now_c.flags.c_contiguous and y_all.flags.c_contiguous
+        is_2d = now_c.ndim == 2
 
-        def part(i):
-            sl = self.pieces[i]
-            here, y = now[sl], self.rows[i] @ now
+        # Optimal barrier-work scaling T* = sqrt(W / alpha) balances SpMM compute against per-thread barrier overhead
+        work_threads = max(1, math.isqrt((self.nnz * width) // 160_000))
+        n_lanes = min(cores(), work_threads)
+
+        if common is None:
+            bands = self._cached_bands("free", n_lanes)
+
+            def run_band(band):
+                r0, r1, m_r, sub_ptr, sub_idx, sub_dat = band
+                y = y_all[r0:r1]
+                y.fill(0)
+                if sub_dat.size:
+                    if fast_sp:
+                        if is_2d:
+                            _sparsetools.csr_matvecs(m_r, n, width, sub_ptr, sub_idx, sub_dat, now_c, y)
+                        else:
+                            _sparsetools.csr_matvec(m_r, n, sub_ptr, sub_idx, sub_dat, now_c, y)
+                    else:
+                        y[:] = sparse.csr_matrix((sub_dat, sub_idx, sub_ptr), shape=(m_r, n), copy=False) @ now_c
+                if scale != 1:
+                    y *= scale_k
+                if shift:
+                    y += now_c[r0:r1] * shift_k
+                if own is not None:
+                    y += now_c[r0:r1] * own[r0:r1, None]
+                if not first:
+                    np.subtract(y, before[r0:r1], out=before[r0:r1])
+                elif not use_before_direct:
+                    before[r0:r1] = y
+                if total is not None:
+                    t_sl = total[r0:r1]
+                    t_sl *= inv_fade_k
+                    t_sl += before[r0:r1]
+
+            share_tasks(run_band, bands, most=len(bands))
+            return
+
+        # When `common` is requested, keep exact per-piece reduction order for bit-exact thread-count invariance
+        n_lanes = min(n_lanes, len(self.pieces))
+        bands = self._cached_bands("common", n_lanes)
+        pieces_list = self.pieces
+
+        def run_pieces(band):
+            p0, p1, r0, r1, m_r, sub_ptr, sub_idx, sub_dat = band
+            y = y_all[r0:r1]
+            y.fill(0)
+            if sub_dat.size:
+                if fast_sp:
+                    if is_2d:
+                        _sparsetools.csr_matvecs(m_r, n, width, sub_ptr, sub_idx, sub_dat, now_c, y)
+                    else:
+                        _sparsetools.csr_matvec(m_r, n, sub_ptr, sub_idx, sub_dat, now_c, y)
+                else:
+                    y[:] = sparse.csr_matrix((sub_dat, sub_idx, sub_ptr), shape=(m_r, n), copy=False) @ now_c
             if scale != 1:
-                y *= kind(scale)
+                y *= scale_k
             if shift:
-                y += here * kind(shift)
+                y += now_c[r0:r1] * shift_k
             if own is not None:
-                y += here * own[sl, None]
+                y += now_c[r0:r1] * own[r0:r1, None]
             if not first:
-                y -= before[sl]
-            before[sl] = y
+                np.subtract(y, before[r0:r1], out=before[r0:r1])
+            elif not use_before_direct:
+                before[r0:r1] = y
             if total is not None:
-                total[sl] *= kind(1 / fade)
-                total[sl] += y
-            if common is not None:
-                common[i] = np.einsum("ij,ij->j", here, y), np.einsum("ij,ij->j", y, y)
-        share(part, range(len(self.pieces)))
+                t_sl = total[r0:r1]
+                t_sl *= inv_fade_k
+                t_sl += before[r0:r1]
+            for pi in range(p0, p1):
+                sl = pieces_list[pi]
+                h_i = now_c[sl]
+                y_i = before[sl]
+                common[pi] = np.einsum("ij,ij->j", h_i, y_i), np.einsum("ij,ij->j", y_i, y_i)
+
+        share_tasks(run_pieces, bands, most=len(bands))
 
     def common(self, width):
         return np.empty((len(self.pieces), 2, width))
@@ -339,10 +466,13 @@ class Here(Graph):
         size = abs(x)
 
         def part(i):
-            sl, rows = self.pieces[i], self.rows[i]
-            right, gamma = x[sl] * values, (np.diff(rows.indptr) + 2) * EPS
+            sl = self.pieces[i]
+            e0, e1 = int(self._indptr[sl.start]), int(self._indptr[sl.stop])
+            sub_ptr = self._indptr[sl.start : sl.stop + 1] - e0
+            rows = sparse.csr_matrix((self._data[e0:e1], self._indices[e0:e1], sub_ptr), shape=(sl.stop - sl.start, self.n), copy=False)
+            right, gamma = x[sl] * values, (np.diff(sub_ptr) + 2) * EPS
             error = abs(rows @ x - right) + (gamma / (1 - gamma))[:, None] * (rows @ size + abs(right))
-            return np.einsum("ij,ij->j", error, error), (size[sl] / self.stationary[sl, None]).max(axis=0)
+            return (error * error).sum(axis=0), (size[sl] / self.stationary[sl, None]).max(axis=0)
         square, most = map(np.array, zip(*share(part, range(len(self.pieces)))))
         return np.sqrt(square.sum(axis=0)), most.max(axis=0)
 
@@ -739,15 +869,28 @@ def _contrasts(cp, comparison, order):
 
 def paired(cp, comparison, count):
     """The summaries of both views with at least so many modes each, their products, and what the next round needs; None if the device cannot tell."""
-    carried, side = comparison.carried if comparison.carried is not None else (None, None), None if cp is np else 1
+    carried = comparison.carried if comparison.carried is not None else (None, None)
     try:
         with nullcontext() if cp is np else workspace(cp):
-            views = share(lambda i: _View(cp, comparison, i, count), (0, 1), side)
-            if cp is np:
-                comparison.graphs = [view.graph for view in views]      # the device finds them again in no time
+            if cp is np and not comparison.graphs:
+                # Build each view's kNN graph sequentially with all cores to avoid doubling peak kNN RAM
+                obs, _, _, errs = comparison.prepared
+                comparison.graphs = [Here.over(obs[i], errs[i]) for i in (0, 1)]
+            sub_t = None
+            if cp is np and comparison.graphs:
+                # Run both views concurrently only when host cores >= 2x single-view SpMM capacity
+                view_lanes = max(1, math.isqrt((comparison.graphs[0].nnz * max(count, 16)) // 160_000))
+                if cores() >= 2 * view_lanes:
+                    side = None
+                    sub_t = max(1, cores() // 2)
+                else:
+                    side = 1
+            else:
+                side = 1
+            views = share(lambda i: _View(cp, comparison, i, count), (0, 1), side, sub_threads=sub_t)
             basis = None if comparison.centers is None else comparison.centers.basis if cp is np else upload(cp, comparison.centers.basis)
-            carried = share(lambda i: views[i].sampled(comparison, basis, carried[i]), (0, 1), side)
-            product = share(lambda i: views[i].crossed(views[1 - i], basis, comparison.centers), (0, 1), side)[0]
+            carried = share(lambda i: views[i].sampled(comparison, basis, carried[i]), (0, 1), side, sub_threads=sub_t)
+            product = share(lambda i: views[i].crossed(views[1 - i], basis, comparison.centers), (0, 1), side, sub_threads=sub_t)[0]
             return [view.summary for view in views], product, carried
     except (Unresolved, np.linalg.LinAlgError, MemoryError if cp is np else cp.cuda.memory.OutOfMemoryError):
         return None

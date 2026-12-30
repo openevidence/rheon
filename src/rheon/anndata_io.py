@@ -3,10 +3,11 @@ Drop-in AnnData integration and distortion-free 2D embedding velocity projection
 """
 from __future__ import annotations
 from typing import Optional
+import warnings
 import numpy as np
 import scipy.sparse as sp
 
-from .drivers import _DeclaredTotalCounts
+from .drivers import _DeclaredTotalCounts, _RecoveredCountsView, resolve_counts_matrix
 from .field import Velocity
 from .model import Rheon, _is_lazy_matrix
 from .orientation import circular_step_stats, circular_tangent, tangent
@@ -126,6 +127,64 @@ def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray
     return v_emb
 
 
+def _matrix_has_negative(mat) -> bool:
+    """Return True if a sparse or dense matrix contains any negative entry."""
+    if sp.issparse(mat):
+        return bool(mat.nnz > 0 and float(np.nanmin(mat.data)) < 0.0)
+    arr = np.asarray(mat)
+    return bool(arr.size > 0 and float(np.nanmin(arr)) < 0.0)
+
+
+def _select_top_variance_cols(mat, n_top: int) -> np.ndarray:
+    """Select top-variance column indices without assuming non-negative log-count scale."""
+    if sp.issparse(mat):
+        mu = np.asarray(mat.mean(axis=0)).ravel()
+        sq = mat.copy()
+        sq.data = np.asarray(sq.data, dtype=np.float64) ** 2
+        var = np.maximum(np.asarray(sq.mean(axis=0)).ravel() - mu * mu, 0.0)
+    else:
+        arr = np.asarray(mat, dtype=np.float64)
+        var = np.nanvar(arr, axis=0)
+    var = np.where(np.isfinite(var), var, -1.0)
+    return np.sort(np.argsort(-var, kind="mergesort")[:n_top])
+
+
+def _build_fate_names(ad, model: Rheon, label_key: Optional[str]) -> list[str]:
+    """Build unique human-readable terminal fate names from cluster annotations or cell barcodes."""
+    import pandas as pd
+
+    k = int(model.fate_probs_.shape[1])
+    if k == 0:
+        return []
+    terms = np.asarray(model.terminals_, dtype=np.int64)
+    use_col = label_key if (label_key is not None and label_key in ad.obs) else None
+    raw_names: list[str] = []
+    for j in range(k):
+        if len(terms) == k and 0 <= int(terms[j]) < ad.n_obs:
+            t_idx = int(terms[j])
+            if use_col is not None:
+                val = ad.obs[use_col].iloc[t_idx]
+                raw_names.append(str(val) if pd.notna(val) else str(ad.obs_names[t_idx]))
+            else:
+                raw_names.append(str(ad.obs_names[t_idx]))
+        else:
+            raw_names.append(f"fate_{j}")
+    # Disambiguate any duplicate labels deterministically
+    counts: dict[str, int] = {}
+    for nm in raw_names:
+        counts[nm] = counts.get(nm, 0) + 1
+    seen: dict[str, int] = {}
+    unique_names: list[str] = []
+    for nm in raw_names:
+        if counts[nm] == 1:
+            unique_names.append(nm)
+        else:
+            idx = seen.get(nm, 0) + 1
+            seen[nm] = idx
+            unique_names.append(f"{nm}_{idx}")
+    return unique_names
+
+
 def embed_anndata(
     adata,
     use_rep: str = "X_pca",
@@ -134,10 +193,12 @@ def embed_anndata(
     potency_key: Optional[str] = None,
     root: Optional[int | str | np.ndarray] = None,
     root_cluster_key: Optional[str] = None,
+    cluster_key: Optional[str] = None,
     counts_layer: Optional[str] = None,
     embedding_key: Optional[str] = "X_umap",
     device: str = "auto",
     random_state: int = 0,
+    n_threads: Optional[int] = None,
     copy: bool = False,
 ) -> tuple[object, Rheon]:
     """
@@ -202,7 +263,7 @@ def embed_anndata(
                 if _pbx_r.has_counts_matrix:
                     pbx_counts = _prepare_counts_for_null(_pbx_csr, has_counts=True)
     else:
-        ad = adata.copy() if copy else adata
+        ad = (adata.to_memory() if getattr(adata, "isbacked", False) else adata.copy()) if copy else adata
 
     if use_rep in ad.obsm:
         X = ad.obsm[use_rep]
@@ -218,12 +279,33 @@ def embed_anndata(
         import anndata as _anndata
         # Build a lightweight view-free AnnData holding ONLY X (never cloning all layers/obsm!)
         ad_tmp = _anndata.AnnData(X=ad.X.copy())
-        sc.pp.normalize_total(ad_tmp, target_sum=1e4)
-        sc.pp.log1p(ad_tmp)
+        already_logged = "log1p" in ad.uns
+        has_neg = _matrix_has_negative(ad_tmp.X)
+        needs_norm = False
+        needs_log = False
+        if not already_logged and not has_neg:
+            _rc = resolve_counts_matrix(ad_tmp.X, warn=False)
+            if _rc.mode == "raw_int":
+                needs_norm = True
+                needs_log = True
+            elif _rc.mode == "inverted_norm":
+                needs_log = True
+            elif _rc.mode == "binary_01":
+                if not (isinstance(_rc.binary_counts, _RecoveredCountsView) and _rc.binary_counts._is_log):
+                    needs_norm = True
+                    needs_log = True
+        if needs_norm:
+            sc.pp.normalize_total(ad_tmp, target_sum=1e4)
+        if needs_log:
+            sc.pp.log1p(ad_tmp)
         n_hvg = min(2000, ad_tmp.n_vars)
         if ad_tmp.n_vars > n_hvg:
-            sc.pp.highly_variable_genes(ad_tmp, n_top_genes=n_hvg)
-            ad_tmp = ad_tmp[:, ad_tmp.var["highly_variable"]].copy()
+            if has_neg:
+                sel = _select_top_variance_cols(ad_tmp.X, n_hvg)
+                ad_tmp = ad_tmp[:, sel].copy()
+            else:
+                sc.pp.highly_variable_genes(ad_tmp, n_top_genes=n_hvg)
+                ad_tmp = ad_tmp[:, ad_tmp.var["highly_variable"]].copy()
         n_pcs = min(50, ad_tmp.n_obs - 1, ad_tmp.n_vars - 1)
         sc.tl.pca(ad_tmp, n_comps=n_pcs, random_state=random_state)
         X = np.asarray(ad_tmp.obsm["X_pca"])
@@ -239,23 +321,28 @@ def embed_anndata(
         velocity_prior = None
 
     root_arg = root
-    if isinstance(root, str):
+    if root_arg is None and "iroot" in ad.uns and ad.uns["iroot"] is not None:
+        _iroot = ad.uns["iroot"]
+        if isinstance(_iroot, np.ndarray) and _iroot.ndim == 0:
+            _iroot = _iroot.item()
+        root_arg = int(_iroot) if isinstance(_iroot, (int, np.integer)) else _iroot
+    if isinstance(root_arg, str):
         if root_cluster_key is not None:
             if not isinstance(root_cluster_key, str) or root_cluster_key not in ad.obs:
                 raise ValueError(f"root_cluster_key={root_cluster_key!r} not found in adata.obs.")
             col = ad.obs[root_cluster_key]
-            mask = np.asarray((col.astype(str).to_numpy() == root) & col.notna().to_numpy(), dtype=bool)
+            mask = np.asarray((col.astype(str).to_numpy() == root_arg) & col.notna().to_numpy(), dtype=bool)
             if not np.any(mask):
-                raise ValueError(f"root={root!r} matched 0 cells in adata.obs[{root_cluster_key!r}].")
+                raise ValueError(f"root={root_arg!r} matched 0 cells in adata.obs[{root_cluster_key!r}].")
             root_arg = mask
-        elif root in ad.obs_names:
-            loc = ad.obs_names.get_loc(root)
+        elif root_arg in ad.obs_names:
+            loc = ad.obs_names.get_loc(root_arg)
             if isinstance(loc, (int, np.integer)):
                 root_arg = int(loc)
             else:
-                root_arg = np.asarray(ad.obs_names == root, dtype=bool)
+                root_arg = np.asarray(ad.obs_names == root_arg, dtype=bool)
         else:
-            raise ValueError(f"root={root!r} not found in obs_names and root_cluster_key not provided.")
+            raise ValueError(f"root={root_arg!r} not found in obs_names and root_cluster_key not provided.")
 
     # Prefer declared raw counts provenance: explicit counts_layer -> layers['counts'] -> raw.X
     # -> adata.X paired with a declared obs total-count column (never silently sniffing undeclared adata.X).
@@ -286,7 +373,7 @@ def embed_anndata(
                         counts_source = f"X+obs[{_ck!r}]"
                         break
 
-    model = Rheon(device=device, random_state=random_state).fit(
+    model = Rheon(device=device, random_state=random_state, n_threads=n_threads).fit(
         X,
         time_labels=time_labels,
         velocity_prior=velocity_prior,
@@ -298,7 +385,18 @@ def embed_anndata(
         model._pbx_embed_ = _pbx_embed_state
 
     if getattr(ad, "isbacked", False) and getattr(ad.file, "_filemode", "r") == "r":
+        warnings.warn(
+            "adata is opened in read-only backed mode (backed='r'); returning the fitted model "
+            "without writing rheon_* fields in-place. Pass copy=True or open with backed='r+' to modify adata.",
+            UserWarning,
+            stacklevel=2,
+        )
         return ad, model
+
+    import pandas as pd
+
+    fate_label_key = cluster_key if cluster_key is not None else root_cluster_key
+    fate_names = _build_fate_names(ad, model, fate_label_key)
 
     ad.obs["rheon_pseudotime"] = model.pseudotime_
     if model.root_distance_ is not None:
@@ -308,7 +406,12 @@ def embed_anndata(
     ad.obs["rheon_growth_rate"] = model.growth_rate_
     ad.obs["rheon_branch"] = model.branch_labels_.astype(int)
     ad.obs["rheon_is_static"] = model.is_static_.astype(bool)
-    ad.obsm["rheon_fate_probs"] = model.fate_probs_
+    ad.obsm["rheon_fate_probs"] = pd.DataFrame(
+        model.fate_probs_,
+        index=ad.obs_names,
+        columns=pd.Index(fate_names, dtype="object"),
+    )
+    ad.obsp["rheon_transition"] = model.transition_matrix()
     if isinstance(model.velocity_, Velocity):
         v_left = model.velocity_.left if model.velocity_.rows is None else model.velocity_.left[model.velocity_.rows]
         ad.obsm["rheon_velocity_left"] = np.asarray(v_left, dtype=np.float64)
@@ -329,6 +432,7 @@ def embed_anndata(
         "terminals": model.terminals_,
         "branchpoints": model.branchpoints_,
         "branch_graph": _to_hdf5_safe_uns(model.branch_graph_),
+        "fate_names": list(fate_names),
         "count_mode": str(model.count_mode_),
         "counts_source": str(counts_source) if counts_source is not None else "none",
     }
