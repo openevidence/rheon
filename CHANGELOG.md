@@ -6,7 +6,7 @@
 - **Full `.h5ad` CLI parity (`src/rheon/cli.py`):** `rheon fit` on `.h5ad` inputs now delegates to `embed_anndata`, preserving raw count layers (`layers['counts']`, `raw.X`, declared `obs` total counts, and `--counts-layer`) for depth-null certification, honoring barcode/cluster `--root` (`--root-cluster-key`), `--time-col`, `--potency-col`, and `uns['iroot']`, and writing annotated `.h5ad` files whenever `--out` ends with `.h5ad` (for both `fit` and `transform`).
 - **O(nnz) trajectory-landmark `driver_genes()` (`src/rheon/drivers.py`, `src/rheon/model.py`):** `Rheon.driver_genes()` now aggregates expression onto deterministic, row-permutation-invariant equal-mass `(pseudotime, fate_probs)` landmarks in a streaming `O(nnz)` pass with bounded tile memory instead of densifying two full `(N, G)` float64 arrays and running an `O(N² × G)` matrix multiply (100k × 20k sparse CSR runs in ~1.1 s for 2 fates and ~3.1 s for 15 fates inside a 4 GiB memory cap with zero OOM and calibrated BH FDR).
 - **AnnData / CellRank 2 / Scanpy contract fixes (`src/rheon/anndata_io.py`, `src/rheon/model.py`):** Auto-PCA in `embed_anndata()` inspects `uns['log1p']`, negative values, and exact count provenance before normalizing/logging so already log-normalized or scaled matrices are never double-logged or corrupted with `NaN`s; read-only `backed="r"` inputs emit an explicit `UserWarning`; `adata.uns["iroot"]` is honored when `root=None`; `model.transition_matrix()` exports the row-stochastic directed Markov matrix into `adata.obsp["rheon_transition"]`; and `adata.obsm["rheon_fate_probs"]` is stored as a named `DataFrame` matching `adata.uns["rheon"]["fate_names"]`.
-- **Explicit `n_threads` / `--threads` control and high-core CPU scaling (`src/rheon/device.py`, `src/rheon/_walks.py`, `src/rheon/tables.py`, `src/rheon/topology.py`, `src/rheon/model.py`, `src/rheon/cli.py`):** Added `n_threads` to `Rheon` / `embed_anndata` and `--threads` to the CLI with strict active-thread bounding (`<= n_threads`), replaced per-call `ThreadPoolExecutor` + single-lock iteration with a C-lock persistent worker crew, explicit surplus-core dual-view budgeting in `paired()`, contiguous pre-cached C++ `csr_matvecs` bands, and barrier-work scaling (`T* = sqrt(W / alpha)`). On paired 100k × 50 CPU runs (`c3d-highcpu-90`), wall time improves by ~`1.2×` at 16 threads and ~`1.4×` at 64 threads with matched peak RSS (`~1.9 GiB` / `~2.3 GiB`) and bit-exact (`0-ULP`) parity on `pseudotime_`, `root_distance_`, `fate_probs_`, and `evidence_` across tested thread counts (`1, 4` local; `16, 32, 64` at 100k) and against `v0.20.0`.
+- **Explicit `n_threads` / `--threads` control and high-core CPU scaling (`src/rheon/device.py`, `src/rheon/_walks.py`, `src/rheon/tables.py`, `src/rheon/topology.py`, `src/rheon/model.py`, `src/rheon/cli.py`):** Added `n_threads` to `Rheon` / `embed_anndata` and `--threads` to the CLI with strict active-thread bounding (`<= n_threads`), replaced per-call `ThreadPoolExecutor` + single-lock iteration with a C-lock persistent worker crew, explicit surplus-core dual-view budgeting in `paired()`, contiguous pre-cached C++ `csr_matvecs` bands, and barrier-work scaling (`T* = sqrt(W / alpha)`). On paired 100k × 50 CPU runs (`AMD EPYC CPU`), wall time improves by ~`1.2×` at 16 threads and ~`1.4×` at 64 threads with matched peak RSS (`~1.9 GiB` / `~2.3 GiB`) and bit-exact (`0-ULP`) parity on `pseudotime_`, `root_distance_`, `fate_probs_`, and `evidence_` across tested thread counts (`1, 4` local; `16, 32, 64` at 100k) and against `v0.20.0`.
 
 ## v0.20.0 (2026-12-29)
 
@@ -20,7 +20,7 @@
 - **Deterministic `.pbx` `cell/latent` basis fingerprinting & `embed_anndata` cleanup (`src/rheon/_pbx.py`, `src/rheon/anndata_io.py`):** Persists a zero-pickle SHA-256 `latent_fingerprint` in `_pbx_embed_` and raises `ValueError` on unaligned cross-file `.pbx` `cell/latent` `transform()` (`12/12` cross-file real `.pbx` pairs refused; same-file and gene-aligned count `.pbx` transforms unchanged). `embed_anndata()` also accepts an already-open `PbxReader` without closing it and avoids reading counts twice.
 
 ### Known tradeoffs
-- Iterative subspace refinement adds CPU runtime on active multi-lineage datasets (`*C. elegans* 89.7k` `145.99 -> 233.04 s` on 8 vCPU, `KMNIST 60k` `115.73 -> 148.63 s`, `Open-37` mean `0.69 -> 0.78 s`; GPU delta `+2.1–5.3 s` on H100/L4) and slightly shifts `dyn_syn_prosstt_tree_1` (`Open-38 pt 0.7207 -> 0.7199`, `n=13` 0.5-fill `0.9033 -> 0.8977`, exact fate counts unchanged).
+- Iterative subspace refinement adds CPU runtime on active multi-lineage datasets (`*C. elegans* 89.7k` `145.99 -> 233.04 s` on 8 vCPU, `KMNIST 60k` `115.73 -> 148.63 s`, `37 public benchmark datasets` mean `0.69 -> 0.78 s`; GPU delta `+2.1–5.3 s` on H100/L4) and slightly shifts `dyn_syn_prosstt_tree_1` (`38 public benchmark datasets pt 0.7207 -> 0.7199`, `n=13` 0.5-fill `0.9033 -> 0.8977`, exact fate counts unchanged).
 - Four of the `14` active developmental tissues lose cells and end states: crypt `SRR21615041` `11,521 -> 8,819` cells, `12 -> 8` end states; crypt `SRR37040450` `8,340 -> 8,231` cells, `6 -> 5` end states; testis `SRR35977013` `31,822 -> 30,861` cells, `15 -> 14` end states; thymus `SRR28773623` `11,125 -> 10,327` cells, `13 -> 10` end states.
 - In fitted single-type cells (`12` draws) the gain is smaller: Jurkat `0.5325 -> 0.5178` mean, `0.5687 -> 0.5434` max, while CD19 B cells rise slightly, `0.5338 -> 0.5368` mean, `0.5728 -> 0.5875` max. In 4-type mixes with a central root the fitted probe rises `0.6412 -> 0.6469`, and the lowest separation in simulated mixes of `2` to `8` types goes from `1.000` to `0.989`.
 - Adult blood still registers active variance: `pbmc68k` without `counts=` (`30,972` active), mature blood `ERR15405343` with `counts=` (`12,480` active), and `zheng_K3` with or without them (`1.921` bits).
@@ -31,8 +31,8 @@
 
 | Workload | v0.19.0 wall (s) | v0.20.0 wall (s) | Speedup | v0.19.0 Host / VRAM (GiB) | v0.20.0 Host / VRAM (GiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Open-37 mean (CPU 4 vCPU) | 0.69 | 0.78 | 0.88× | 0.75 | 0.75 |
-| Open-37 median (CPU 4 vCPU) | 0.44 | 0.48 | 0.91× | 0.75 | 0.75 |
+| 37 public benchmark datasets mean (CPU 4 vCPU) | 0.69 | 0.78 | 0.88× | 0.75 | 0.75 |
+| 37 public benchmark datasets median (CPU 4 vCPU) | 0.44 | 0.48 | 0.91× | 0.75 | 0.75 |
 | 100×100 lattice (CPU 4 vCPU) | 2.67 | 2.92 | 0.91× | 0.30 | 0.30 |
 | 30-cluster 50k (CPU 4 vCPU) | 15.21 | 14.47 | 1.05× | 0.70 | 0.71 |
 | C. elegans 89.7k (CPU 4 vCPU, 1 pair) | 188.73 | 300.26 | 0.63× | 2.09 | 2.25 |
@@ -66,21 +66,21 @@
 | 300k disc + 1k outliers (L4 CuPy, VRAM not recorded) | 23.74 | 25.56 | 0.93× | 2.05 | 2.05 |
 | C. elegans 89.7k (L4 PyTorch) | 35.02 | 38.29 | 0.91× | 5.68 / 0.93 | 5.70 / 1.02 |
 
-### Accuracy and topology (Open-38 & synthetic trees)
+### Accuracy and topology (38 public benchmark datasets & synthetic trees)
 
 | Benchmark metric | v0.19.0 | v0.20.0 | Delta |
 | --- | ---: | ---: | ---: |
-| Open-38: pseudotime Spearman (0-fill) | 0.7207 | 0.7199 | -0.0008 |
-| Open-38 Real-20: pseudotime Spearman (0-fill) | 0.6472 | 0.6472 | 0.0000 |
-| Open-38 Syn-18: pseudotime Spearman (0-fill) | 0.8024 | 0.8007 | -0.0017 |
-| Open-38: root-distance Spearman (argmin) | 0.7755 | 0.7755 | 0.0000 |
-| Open-38 Real-20: root-distance Spearman (argmin) | 0.6721 | 0.6721 | 0.0000 |
-| Open-38 Syn-18: root-distance Spearman (argmin) | 0.8903 | 0.8903 | 0.0000 |
-| Open-38: root-distance Spearman (medoid) | 0.7937 | 0.7937 | 0.0000 |
-| Open-38: root-distance Spearman (5 random roots) | 0.7725 | 0.7725 | 0.0000 |
-| Open-38: pairwise distance correlation | 0.5758 | 0.5758 | 0.0000 |
-| Open-38: abstentions | 2/38 | 2/38 | 0 |
-| Open-38: open cycles recovered | 2/2 | 2/2 | 0 |
+| 38 public benchmark datasets: pseudotime Spearman (0-fill) | 0.7207 | 0.7199 | -0.0008 |
+| 38 public benchmark datasets Real-20: pseudotime Spearman (0-fill) | 0.6472 | 0.6472 | 0.0000 |
+| 38 public benchmark datasets Syn-18: pseudotime Spearman (0-fill) | 0.8024 | 0.8007 | -0.0017 |
+| 38 public benchmark datasets: root-distance Spearman (argmin) | 0.7755 | 0.7755 | 0.0000 |
+| 38 public benchmark datasets Real-20: root-distance Spearman (argmin) | 0.6721 | 0.6721 | 0.0000 |
+| 38 public benchmark datasets Syn-18: root-distance Spearman (argmin) | 0.8903 | 0.8903 | 0.0000 |
+| 38 public benchmark datasets: root-distance Spearman (medoid) | 0.7937 | 0.7937 | 0.0000 |
+| 38 public benchmark datasets: root-distance Spearman (5 random roots) | 0.7725 | 0.7725 | 0.0000 |
+| 38 public benchmark datasets: pairwise distance correlation | 0.5758 | 0.5758 | 0.0000 |
+| 38 public benchmark datasets: abstentions | 2/38 | 2/38 | 0 |
+| 38 public benchmark datasets: open cycles recovered | 2/2 | 2/2 | 0 |
 | C. elegans 89.7k: pseudotime Spearman | 0.7821 | 0.7821 | 0.0000 |
 | C. elegans 89.7k: root-distance Spearman | 0.7822 | 0.7822 | 0.0000 |
 | C. elegans 89.7k: 37-type best fate AUROC | 0.9482 | 0.9482 | 0.0000 |
@@ -210,8 +210,8 @@
 
 | Workload | v0.18.0 wall (s) | v0.19.0 wall (s) | Speedup | v0.18.0 Host / VRAM (GiB) | v0.19.0 Host / VRAM (GiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Open-37 mean (CPU 4 vCPU) | 0.4505 | 0.4595 | 0.98× | 0.76 / — | 0.75 / — |
-| Open-37 median (CPU 4 vCPU) | 0.2889 | 0.2817 | 1.03× | 0.76 / — | 0.75 / — |
+| 37 public benchmark datasets mean (CPU 4 vCPU) | 0.4505 | 0.4595 | 0.98× | 0.76 / — | 0.75 / — |
+| 37 public benchmark datasets median (CPU 4 vCPU) | 0.2889 | 0.2817 | 1.03× | 0.76 / — | 0.75 / — |
 | 100×100 lattice (CPU 4 vCPU) | 1.82 | 1.80 | 1.01× | 0.29 / — | 0.30 / — |
 | 30-cluster 50k (CPU 4 vCPU) | 10.41 | 10.09 | 1.03× | 0.72 / — | 0.74 / — |
 | C. elegans 89.7k (CPU 4 vCPU, 1 pair) | 163.20 | 173.92 | 0.94× | 2.02 / — | 2.02 / — |
@@ -242,21 +242,21 @@
 | C. elegans 89.7k (H100 PyTorch) | 19.16 | 18.77 | 1.02× | 5.88 / 1.97 | 5.89 / 1.97 |
 | C. elegans 89.7k (L4 CuPy) | 22.35 | 22.33 | 1.00× | 2.75 / 0.77 | 2.74 / 0.77 |
 | C. elegans 89.7k (L4 PyTorch) | 32.15 | 31.74 | 1.01× | 5.69 / 0.94 | 5.69 / 0.94 |
-#### Accuracy and topology (Open-38 & synthetic trees)
+#### Accuracy and topology (38 public benchmark datasets & synthetic trees)
 
 | Benchmark metric | v0.18.0 | v0.19.0 | Delta |
 | --- | ---: | ---: | ---: |
-| Open-38: pseudotime Spearman (0-fill) | 0.7207 | 0.7207 | 0.0000 |
-| Open-38 Real-20: pseudotime Spearman (0-fill) | 0.6472 | 0.6472 | 0.0000 |
-| Open-38 Syn-18: pseudotime Spearman (0-fill) | 0.8024 | 0.8024 | 0.0000 |
-| Open-38: root-distance Spearman (argmin) | 0.7755 | 0.7755 | 0.0000 |
-| Open-38 Real-20: root-distance Spearman (argmin) | 0.6721 | 0.6721 | 0.0000 |
-| Open-38 Syn-18: root-distance Spearman (argmin) | 0.8903 | 0.8903 | 0.0000 |
-| Open-38: root-distance Spearman (medoid) | 0.7937 | 0.7937 | 0.0000 |
-| Open-38: root-distance Spearman (5 random roots) | 0.7725 | 0.7725 | 0.0000 |
-| Open-38: pairwise distance correlation | 0.5758 | 0.5758 | 0.0000 |
-| Open-38: abstentions | 2/38 | 2/38 | 0 |
-| Open-38: open cycles recovered | 2/2 | 2/2 | 0 |
+| 38 public benchmark datasets: pseudotime Spearman (0-fill) | 0.7207 | 0.7207 | 0.0000 |
+| 38 public benchmark datasets Real-20: pseudotime Spearman (0-fill) | 0.6472 | 0.6472 | 0.0000 |
+| 38 public benchmark datasets Syn-18: pseudotime Spearman (0-fill) | 0.8024 | 0.8024 | 0.0000 |
+| 38 public benchmark datasets: root-distance Spearman (argmin) | 0.7755 | 0.7755 | 0.0000 |
+| 38 public benchmark datasets Real-20: root-distance Spearman (argmin) | 0.6721 | 0.6721 | 0.0000 |
+| 38 public benchmark datasets Syn-18: root-distance Spearman (argmin) | 0.8903 | 0.8903 | 0.0000 |
+| 38 public benchmark datasets: root-distance Spearman (medoid) | 0.7937 | 0.7937 | 0.0000 |
+| 38 public benchmark datasets: root-distance Spearman (5 random roots) | 0.7725 | 0.7725 | 0.0000 |
+| 38 public benchmark datasets: pairwise distance correlation | 0.5758 | 0.5758 | 0.0000 |
+| 38 public benchmark datasets: abstentions | 2/38 | 2/38 | 0 |
+| 38 public benchmark datasets: open cycles recovered | 2/2 | 2/2 | 0 |
 | C. elegans 89.7k: pseudotime Spearman | 0.7821 | 0.7821 | 0.0000 |
 | C. elegans 89.7k: root-distance Spearman | 0.7822 | 0.7822 | 0.0000 |
 | C. elegans 89.7k: 37-type best fate AUROC | 0.9482 | 0.9482 | 0.0000 |
@@ -368,7 +368,7 @@
 
 ### Added
 - **Compositional count-null depth whitening (`_whiten_compositional_null` and `_is_depth_split_single_group` in `src/rheon/counts_null.py` and `src/rheon/model.py`):** Removes nonlinear library-depth mean shifts and heteroscedastic shot-noise variance from fallback `root_distance_` on abstained single-population count nulls via Silverman-bandwidth, Kish-shrinkage conditional covariance whitening in canonical `lexsort` site order, gated by a 2-moment Welch–Satterthwaite chi-squared Weingarten coupling test (`0/200` false triggers on uncoupled random counts) and an unbiased two-sample compositional-homogeneity SNR test across separated groups or depth halves (working identically for integer and binary `{0, 1}` counts). On 3×-thinned pure human blood cells with raw `counts=`, `root_distance_` thinning AUROC drops from `0.9293` to `0.5252` max (`0.8925 -> 0.5173` mean) on CD19 B cells and from `0.8130` to `0.5104` max (`0.7751 -> 0.5079` mean) on Jurkat cells while preserving `root_distance_` bit-for-bit (`0.0` max diff) on real trajectories (`dyn_gold_macro_saliba 0.7501`, `disconn_1 0.9780`), all 10 pairwise sorted FACS human blood-type mixtures (`AUROC 0.9892–1.0000`, `0.0` diff) and all 7 benchmarked FACS mixtures (6 distinct matrices, `min AUROC 0.9939`), and uncoupled random counts (`0.9282`).
-- **Spiked-covariance optimal arm-discovery coordinates (`Projection.resolved` in `src/rheon/geometry.py`, wired to `fronts` in `src/rheon/model.py`):** Applies continuous Baik–Ben Arous–Péché / Gavish–Donoho left cell-score MMSE overlap shrinkage with an $O(d)$-rotation-invariant Marchenko–Pastur bulk dispersion aspect ratio (`0/32` active Open-38 fate flips under `[X, 0_100] @ Q` rotation; keeps both signal axes in `Projection.resolved()` on `20/20` simulated `d > n` datasets, although `fit()` still declines all `20/20`), lifting multi-terminal 13-active datasets (`7/13 -> 8/13` exact, count MAE `0.7692 -> 0.6923`, Hungarian AUROC `0.9036 -> 0.9045` 0.5-fill / `0.9155 -> 0.9165` matched, Brier `0.0613 -> 0.0613`), all-17 multi-terminal datasets (`7/17 -> 8/17` exact, Hungarian AUROC `0.8379 -> 0.8498` 0.5-fill / `0.8470 -> 0.8674` matched, count MAE `1.7059 -> 1.4706`, Brier `0.0810 -> 0.0699`, *disconn_2* matched AUROC `0.5000 -> 0.8341`), and all-25 fate datasets (`8/25 -> 9/25` exact, Hungarian AUROC `0.8234 -> 0.8262` 0.5-fill / `0.8296 -> 0.8325` matched, count MAE `1.5200 -> 1.4400`, Brier `0.1538 -> 0.1531`).
+- **Spiked-covariance optimal arm-discovery coordinates (`Projection.resolved` in `src/rheon/geometry.py`, wired to `fronts` in `src/rheon/model.py`):** Applies continuous Baik–Ben Arous–Péché / Gavish–Donoho left cell-score MMSE overlap shrinkage with an $O(d)$-rotation-invariant Marchenko–Pastur bulk dispersion aspect ratio (`0/32` active 38 public benchmark datasets fate flips under `[X, 0_100] @ Q` rotation; keeps both signal axes in `Projection.resolved()` on `20/20` simulated `d > n` datasets, although `fit()` still declines all `20/20`), lifting multi-terminal 13-active datasets (`7/13 -> 8/13` exact, count MAE `0.7692 -> 0.6923`, Hungarian AUROC `0.9036 -> 0.9045` 0.5-fill / `0.9155 -> 0.9165` matched, Brier `0.0613 -> 0.0613`), all-17 multi-terminal datasets (`7/17 -> 8/17` exact, Hungarian AUROC `0.8379 -> 0.8498` 0.5-fill / `0.8470 -> 0.8674` matched, count MAE `1.7059 -> 1.4706`, Brier `0.0810 -> 0.0699`, *disconn_2* matched AUROC `0.5000 -> 0.8341`), and all-25 fate datasets (`8/25 -> 9/25` exact, Hungarian AUROC `0.8234 -> 0.8262` 0.5-fill / `0.8296 -> 0.8325` matched, count MAE `1.5200 -> 1.4400`, Brier `0.1538 -> 0.1531`).
 - **Fail-closed piecewise cluster count-null certification (`_is_piecewise_compositional_null` in `src/rheon/counts_null.py`):** Tests each separated merge-tree cluster against the dispersion-calibrated Bandeira–van Handel + Tracy–Widom bulk edge on primitive sites (failing closed if any leaf has `< 16` primitive count rows), cutting wide-depth multi-cluster false calls on Poisson counts with `counts=` from `12/12` to `0/12` on 2,000-gene `dv=1.0` Poisson mixtures (`7/12` at `NB theta=25`, `12/12` at `NB theta=10`, `12/12` without counts), from `2/30` to `0/30` on `dv=1.0` 3/5/8-type mixtures with counts, and from `1/12` to `0/12` on `sep=0.5` `dv=1.0` Poisson mixtures while preserving `0/10` on 500-gene `dv=0.8` `NB theta=25`, `+1dup`, and `4×` copies.
 - **Minor runtime cleanups (`src/rheon/arrival.py`, `src/rheon/_ordered.py`, `src/rheon/support.py`, `src/rheon/fate.py`):** Removed unused `mesh` import, added a host fallback when `_ordered._ranks` returns `None`, and replaced `np.append` in `fate.py`.
 
@@ -381,7 +381,7 @@
 ### Added
 - **Unified single-source CUDA runtime (`src/rheon/_torch.py`, `src/rheon/_walks.py`, `src/rheon/_resident.py`, `-146` net lines in `src/rheon/`):** Compiles the same CUDA kernels via NVRTC and launches them through `libcuda` on the active PyTorch stream when CuPy is absent, improving CuPy-vs-PyTorch parity on the 89,701-cell *C. elegans* embryo from `1.6 × 10^-15` to bit-exact `0.00e+00`, delivering `4.34×–18.50×` PyTorch-only H100 speedups (`79%–82%` less total Host+VRAM at 2M cells: `105.1–124.2 GiB` in `v0.16.0` vs `22.0 GiB` in `v0.17.0`) alongside `1.88×–6.01×` CuPy H100 speedups and `3.58×` / `6.04×` L4 speedups on *C. elegans*.
 - **Exact host GEMM nearest-neighbor search (`src/rheon/_search.py`) and Chebyshev control-variate evidence (`src/rheon/support.py`):** Delivers `1.83×–6.63×` CPU speedups and `21%–72%` lower RAM on 4 of 5 large real scRNA-seq/image cohorts (`pbmc68k 1,097.9 -> 165.5 s`, `davie57 650.0 -> 157.3 s`, `kmnist` handwritten characters `207.9 -> 83.0 s`, *C. elegans* `274.4 -> 150.3 s` on 8 vCPU and `432.0 -> 176.9 s` on 4 vCPU) plus `7.84×` on a simulated `100×100` regular grid (`22.05 -> 2.81 s`), while power-of-2 `frexp/ldexp` rescaled double-precision search fixes `cKDTree` overflow sentinels on extreme `1e200` distant queries (which raised `IndexError` in `v0.16.0` and now return finite `p_id = 0.0025`).
-- **Exact conditional merge-tree Shannon entropy (`Groups.entropy` + three-pass unseen-node prior in `src/rheon/gaps.py`):** Eliminates the remaining false trajectory call on `duo_zhengmix8eq` (`duo_zhengmix` `1/3 -> 0/3`) (dropping `duo_zhengmix8eq` from `1.2007` to `0.9851` bits) while preserving all 5 null classes and Open-38 accuracy.
+- **Exact conditional merge-tree Shannon entropy (`Groups.entropy` + three-pass unseen-node prior in `src/rheon/gaps.py`):** Eliminates the remaining false trajectory call on `duo_zhengmix8eq` (`duo_zhengmix` `1/3 -> 0/3`) (dropping `duo_zhengmix8eq` from `1.2007` to `0.9851` bits) while preserving all 5 null classes and 38 public benchmark datasets accuracy.
 - **Zero-constant multi-limb potency stem discovery (`Axes.stem` in `src/rheon/arrival.py` & `src/rheon/model.py`):** Identifies interior progenitor stems on unrooted multi-branch trajectories when `potency_prior` is provided (`0/10 -> 8/10` 3-limb star recovery, mean Spearman `0.2730 -> 0.8281`, `0/20` false orientations on symmetric potency nulls).
 - **Unified CPU/GPU continuous-time Helmholtz clock (`helmholtz_log_green` in `src/rheon/arrival.py`):** Runs the Einstein-Varadhan smooth SPD Helmholtz clock natively on both multi-threaded CPU (`Here`) and GPU-resident graphs (`Resident`/`Stored` on CuPy and PyTorch-only) with zero extra CUDA kernels.
 - **Permanent regression coverage:** Added 50-zero-column append invariance to machine precision (`9.77e-15 -> 7.11e-15`, `<= 1e-12`) and `1e20 / 1e200` distant-query `transform()` tests to `tests/test_preemption_and_hardening_invariants.py`.
@@ -409,7 +409,7 @@
 
 - **Rebuilt gap search, two-view neighborhood noise estimation, ring closure, and all-ends arrival axes (+4 net lines in `src/rheon/`: 1,375 added, 1,371 removed):**
   - Replaced local basin gap heuristics with piece-level gap search (`gaps.py`, `_passes.py/.cu`, `_slices.py/.cu`), replaced the spectral tail noise estimate with two-view cross-axis neighborhood noise estimation (`geometry.py:unexplained()` across every unique cell's neighbors), added automatic ring closure (`graph.py:closed()`), and switched unrooted ordering to the shared axis across all discovered ends (`arrival.py:Axes`, `_positive.py/.cu` Chebyshev wave Green's functions).
-  - Rescued 3 previously declined Open-38 benchmarks (`cellbench_sc1`, `mesoderm_loh`, `dyntoy_linear_1`), lifting Open-38 pseudotime Spearman from 0.6906 to 0.7307 (Real-20: 0.5989 to 0.6326; Synthetic-18: 0.7924 to 0.8398; abstentions 5/38 to 2/38). On the 33 datasets both versions order, mean correlation moves from 0.7952 to 0.7662 (17 real: 0.7046 to 0.6567; 16 synthetic: 0.8915 to 0.8825), so the overall rise comes from ordering those 3 newly active datasets.
+  - Rescued 3 previously declined 38 public benchmark datasets benchmarks (`cellbench_sc1`, `mesoderm_loh`, `dyntoy_linear_1`), lifting 38 public benchmark datasets pseudotime Spearman from 0.6906 to 0.7307 (Real-20: 0.5989 to 0.6326; Synthetic-18: 0.7924 to 0.8398; abstentions 5/38 to 2/38). On the 33 datasets both versions order, mean correlation moves from 0.7952 to 0.7662 (17 real: 0.7046 to 0.6567; 16 synthetic: 0.8915 to 0.8825), so the overall rise comes from ordering those 3 newly active datasets.
   - Lifted multi-terminal fate AUROC (n=13) from 0.8603 to 0.8970 (0.8691 to 0.9154 matched; anchor hit rate 0.8333 to 0.8910), all-25 fate AUROC from 0.7821 to 0.8183 (anchor hit 0.8333 to 0.8633), simulated tree exact branch-count recovery from 10/12 to 11/12 (fate AUROC 0.8854 to 0.9219), and *C. elegans* 89.7k embryo cell-type recovery from 0.9167 to 0.9471 best-per-type (0.6291 to 0.6976 one-to-one Hungarian; 10 to 15 fates; root-distance Spearman 0.7572 to 0.7822).
 - **Stronger null calibration without extra tuning knobs:**
   - Cut false trajectories on sorted FACS cell-type mixtures (`zheng2017`) from 4/7 to 1/7 and cut false calls on no-counts 20x depth ramps across 50 newly drawn tests from 35/50 to 2/50, while keeping 0 false calls across all 5 standard null classes (including 0/320 grids of 3, 5, 8, or 10 round clusters, 0/60 zero-dof binary ramps, and 0 false calls with ARI 1.000 on 50,000-cell 30-cluster mixtures).
