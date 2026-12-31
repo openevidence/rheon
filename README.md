@@ -3,6 +3,8 @@
 [![PyPI](https://img.shields.io/pypi/v/rheon-sc)](https://pypi.org/project/rheon-sc/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 Rheon infers single-cell trajectories, cell cycles, and terminal fates, and abstains when the data shows no trajectory. You do not pick a neighbor count, bandwidth, diffusion scale, or abstention cutoff.
 
 ![Rheon benchmark summary](docs/figures/fig0_v0200_benchmark.png)
