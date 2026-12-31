@@ -114,6 +114,10 @@ def _normalize_root(root, n: int) -> list[int] | None:
         idx = np.flatnonzero(arr).tolist()
         if not idx:
             raise ValueError("Boolean root mask has no True entries")
+        if n > 1 and len(idx) >= n:
+            raise ValueError(
+                f"root selects all {n} cells; specify a strict subset of starting cells."
+            )
         return [int(i) for i in idx]
     if arr.dtype.kind not in ("i", "u"):
         raise ValueError(f"root indices must be integers or a boolean mask of shape ({n},), got dtype {arr.dtype}")
@@ -123,7 +127,12 @@ def _normalize_root(root, n: int) -> list[int] | None:
     for r in idx:
         if not (0 <= r < n):
             raise ValueError(f"root index {r} out of bounds for n={n}")
-    return list(dict.fromkeys(idx))
+    unique = list(dict.fromkeys(idx))
+    if n > 1 and len(unique) >= n:
+        raise ValueError(
+            f"root selects all {n} cells; specify a strict subset of starting cells."
+        )
+    return unique
 
 
 def _places(cells, at: np.ndarray | None, order: np.ndarray) -> list[int]:
@@ -634,10 +643,16 @@ class Rheon:
             clock_oriented = bool(anchor_list is not None or stem_anchor is not None or direction != 0)
             oriented = bool(clock_oriented)
             kinetic_rank = int(modes.rank)
-            del modes, axes
+            del modes
             y_end = p.metric()
-            batch = endpoint_sets(walk, clock, beside[0] if beside else fronts(local, p.resolved(), device), anchor_list or stem_anchor, rank, clock_oriented, x=y_end)
-            del jobs, beside, y_end
+            weight_fronts = beside[0] if beside else fronts(local, p.resolved(), device)
+            eff_root = anchor_list or stem_anchor
+            eff_rank = rank
+            batch = endpoint_sets(
+                walk, clock, weight_fronts, eff_root, eff_rank, clock_oriented,
+                x=y_end, loop_weight=loop_weight if n_cyc > 0 else None,
+            )
+            del axes, jobs, beside, weight_fronts, y_end
             walk_alpha, walk_scale = walk.alpha, walk.scale
             del walk, rank
             fate = absorb(graph, batch, device)
@@ -727,6 +742,8 @@ class Rheon:
 
             if anchor_list is not None:
                 roots_out = orig_idx[np.asarray(root_local, dtype=np.int64)]
+            elif n_cyc > 0 and len(sites_out) == 0:
+                roots_out = np.empty(0, dtype=np.int64)
             else:
                 r_site = int(p.order[int(np.argmin(clock))])
                 r_local = r_site if representatives is None else int(representatives[r_site])
@@ -864,6 +881,8 @@ class Rheon:
         self._site_visits = None
         self._driver_clock_ = None
         self._pbx_embed_ = None
+        self._h5ad_embed_ = None
+        self._fate_names_ = None
         if is_pbx_source(X):
             X, counts, root, time_labels, potency_prior, self._pbx_embed_ = extract_pbx_inputs(
                 X,
@@ -1300,8 +1319,9 @@ class Rheon:
 
         b_labels = np.full(n, -1, dtype=np.int64)
         if total_fates > 0:
-            act_mask = ~is_static
-            b_labels[act_mask] = np.argmax(fate_probs[act_mask], axis=1).astype(np.int64)
+            has_fate = (~is_static) & (fate_probs.sum(axis=1) > 0.0)
+            if np.any(has_fate):
+                b_labels[has_fate] = np.argmax(fate_probs[has_fate], axis=1).astype(np.int64)
         elif any_active:
             b_labels[~is_static] = 0
 
@@ -1718,6 +1738,10 @@ class Rheon:
         if len(e_shape) != 2 or int(e_shape[0]) != n:
             raise ValueError(f"expr must be 2D with {n} rows to match fitted model, got shape {e_shape}")
         g_dim = int(e_shape[1])
+        if gene_names is not None and len(gene_names) != g_dim:
+            raise ValueError(
+                f"gene_names length ({len(gene_names)}) does not match expr columns ({g_dim})."
+            )
         k_dim = int(self.fate_probs_.shape[1])
         if k_dim < 2:
             z = np.zeros((g_dim, k_dim), dtype=np.float64)
@@ -1784,6 +1808,17 @@ class Rheon:
             for k, v in pbx_emb.items():
                 if isinstance(v, np.ndarray):
                     values[f"_pbx_embed_{k}"] = np.asarray(v, dtype=np.float64)
+        h5_emb = getattr(self, "_h5ad_embed_", None)
+        if isinstance(h5_emb, dict):
+            meta_h5 = {k: v for k, v in h5_emb.items() if not isinstance(v, np.ndarray)}
+            values["_h5ad_embed_meta"] = meta_h5
+            for k, v in h5_emb.items():
+                if isinstance(v, np.ndarray):
+                    dt = np.int64 if np.issubdtype(v.dtype, np.integer) else np.float64
+                    values[f"_h5ad_embed_{k}"] = np.asarray(v, dtype=dt)
+        fate_names = getattr(self, "_fate_names_", None)
+        if isinstance(fate_names, list):
+            values["_fate_names_meta"] = list(fate_names)
         values.update({"map_" + k: v for k, v in vars(projection).items()})
         if isinstance(self.velocity_, Velocity):
             v_field = values.pop("velocity_")
@@ -1874,6 +1909,9 @@ class Rheon:
             state["velocity_"] = Velocity(v_left, v_right, v_rows)
         pbx_meta = state.pop("_pbx_embed_meta", None)
         pbx_extra = {k[len("_pbx_embed_"):]: state.pop(k) for k in list(state) if k.startswith("_pbx_embed_")}
+        h5_meta = state.pop("_h5ad_embed_meta", None)
+        h5_extra = {k[len("_h5ad_embed_"):]: state.pop(k) for k in list(state) if k.startswith("_h5ad_embed_")}
+        fate_names_meta = state.pop("_fate_names_meta", None)
         obj = cls(device=state.get("device", "auto"), random_state=state.get("random_state", 0), n_threads=state.get("n_threads", None))
         obj.__dict__.update(state)
         obj.__dict__.setdefault("circulation_identifiable_", False)
@@ -1885,6 +1923,13 @@ class Rheon:
             obj._pbx_embed_ = pbx_emb
         else:
             obj._pbx_embed_ = None
+        if isinstance(h5_meta, dict):
+            h5_emb = dict(h5_meta)
+            h5_emb.update(h5_extra)
+            obj._h5ad_embed_ = h5_emb
+        else:
+            obj._h5ad_embed_ = None
+        obj._fate_names_ = list(fate_names_meta) if isinstance(fate_names_meta, list) else None
         obj._projection = Projection(**mapping)
         obj._calibration = None
         obj._whitener = whitener_restored

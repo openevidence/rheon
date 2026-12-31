@@ -91,14 +91,31 @@ def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
         out = bytes(data)
     elif codec == CODEC_DEFLATE:
         try:
-            out = zlib.decompress(data, -15, raw_size or 1)
+            decomp = zlib.decompressobj(-15)
+            out = decomp.decompress(data, raw_size + 1)
+            if len(out) <= raw_size:
+                out += decomp.flush(max(1, raw_size + 1 - len(out)))
+            if decomp.unconsumed_tail or decomp.unused_data or not decomp.eof or len(out) > raw_size:
+                raise PbxError(
+                    f"Deflate unpacked payload exceeded declared directory size {raw_size}"
+                )
         except zlib.error as exc:
             raise PbxError(f"Deflate decompression failed: {exc}") from exc
     elif codec == CODEC_ZSTD:
         out = None
         try:
             from compression import zstd as _py_zstd
-            out = _py_zstd.decompress(data)
+            _zd = _py_zstd.ZstdDecompressor()
+            try:
+                out = _zd.decompress(data, max_length=raw_size + 1)
+            except TypeError:
+                out = _py_zstd.decompress(data)
+            if len(out) > raw_size:
+                raise PbxError(
+                    f"Zstandard unpacked payload exceeded declared directory size {raw_size}"
+                )
+        except PbxError:
+            raise
         except Exception:
             pass
         if out is None:
@@ -848,16 +865,39 @@ def _fit_pbx_pca(
             "mean": mu.astype(np.float64),
             "components": np.empty((len(sel_cols), 0), dtype=np.float64),
         }
-    from sklearn.decomposition import TruncatedSVD
-
-    if min(Xc.shape) <= 500 or k_pc >= min(Xc.shape) - 1:
+    _n_pos = int(np.sum(np.any(Xc != 0.0, axis=0)))
+    if _n_pos == 0:
+        comps = np.zeros((Xc.shape[1], k_pc), dtype=np.float64)
+        scores = np.zeros((n, k_pc), dtype=np.float64)
+    elif min(Xc.shape) <= 500 or k_pc >= min(Xc.shape) - 1 or k_pc >= _n_pos:
         u, s, vt = np.linalg.svd(Xc, full_matrices=False)
         comps = vt[:k_pc].T.copy()
         scores = u[:, :k_pc] * s[:k_pc]
     else:
-        svd = TruncatedSVD(n_components=k_pc, random_state=int(random_state))
-        scores = svd.fit_transform(Xc)
-        comps = svd.components_.T.copy()
+        from scipy.sparse.linalg import svds
+        rng_svd = np.random.default_rng(int(random_state))
+        v0 = rng_svd.standard_normal(min(Xc.shape))
+        try:
+            u, s, vt = svds(Xc, k=k_pc, v0=v0)
+            ord_s = np.argsort(-s)
+            u = u[:, ord_s]
+            s = s[ord_s]
+            vt = vt[ord_s, :]
+            comps = vt.T.copy()
+            scores = u * s[None, :]
+        except Exception:
+            q_dim = min(Xc.shape[1], k_pc + 10)
+            omega = rng_svd.standard_normal((Xc.shape[1], q_dim))
+            Q, _ = np.linalg.qr(Xc @ omega, mode="reduced")
+            for _ in range(2):
+                Q, _ = np.linalg.qr(Xc @ (Xc.T @ Q), mode="reduced")
+            B = Q.T @ Xc
+            ub, sb, vtb = np.linalg.svd(B, full_matrices=False)
+            k_eff = min(k_pc, len(sb))
+            comps = np.zeros((Xc.shape[1], k_pc), dtype=np.float64)
+            scores = np.zeros((n, k_pc), dtype=np.float64)
+            comps[:, :k_eff] = vtb[:k_eff].T
+            scores[:, :k_eff] = (Q @ ub[:, :k_eff]) * sb[:k_eff][None, :]
     # Deterministic sign convention on principal components
     for j in range(comps.shape[1]):
         idx_max = int(np.argmax(np.abs(comps[:, j])))

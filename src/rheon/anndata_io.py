@@ -2,10 +2,15 @@
 Drop-in AnnData integration and distortion-free 2D embedding velocity projection for Rheon.
 """
 from __future__ import annotations
+
+import hashlib
+import json
 from typing import Optional
 import warnings
+
 import numpy as np
 import scipy.sparse as sp
+from scipy.special import xlogy
 
 from .drivers import _DeclaredTotalCounts, _RecoveredCountsView, resolve_counts_matrix
 from .field import Velocity
@@ -13,6 +18,17 @@ from .model import Rheon, _is_lazy_matrix
 from .orientation import circular_step_stats, circular_tangent, tangent
 
 _OBS_TOTAL_COUNT_KEYS = ("total_counts", "n_counts", "nCount_RNA", "n_umi", "n_umis", "total_umis")
+
+
+
+
+def _fate_entropy_from_probs(fp: np.ndarray, is_static: np.ndarray) -> np.ndarray:
+    """Unnormalized natural-log Shannon fate entropy matching Absorption.entropy (NaN on static / 0-fate cells)."""
+    n_q = int(len(fp))
+    if fp.shape[1] == 0:
+        return np.full(n_q, np.nan, dtype=np.float64)
+    fe = -xlogy(fp, fp).sum(axis=1)
+    return np.where(is_static | (fp.sum(axis=1) <= 0.0), np.nan, fe)
 
 
 def _obs_to_float64(col) -> np.ndarray:
@@ -127,12 +143,61 @@ def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray
     return v_emb
 
 
+def _materialize_x(mat):
+    """Convert backed AnnData datasets (e.g., CSRDataset/CSCDataset/HDF5) into in-memory CSR or ndarray."""
+    if mat is None or sp.issparse(mat) or isinstance(mat, np.ndarray):
+        return mat
+    if hasattr(mat, "to_memory"):
+        return mat.to_memory()
+    try:
+        loaded = mat[:]
+        if sp.issparse(loaded) or isinstance(loaded, np.ndarray):
+            return loaded
+        return np.asarray(loaded, dtype=np.float64)
+    except Exception:
+        return np.asarray(mat, dtype=np.float64)
+
+
+def _require_finite_matrix(mat, *, label: str = "adata.X") -> None:
+    if mat is None:
+        return
+    if sp.issparse(mat):
+        if mat.nnz > 0 and not np.all(np.isfinite(mat.data)):
+            raise ValueError(f"{label} contains NaN or Inf values.")
+    else:
+        arr = np.asarray(mat, dtype=np.float64)
+        if arr.size > 0 and not np.all(np.isfinite(arr)):
+            raise ValueError(f"{label} contains NaN or Inf values.")
+
+
 def _matrix_has_negative(mat) -> bool:
     """Return True if a sparse or dense matrix contains any negative entry."""
+    if mat is None:
+        return False
     if sp.issparse(mat):
-        return bool(mat.nnz > 0 and float(np.nanmin(mat.data)) < 0.0)
+        if mat.nnz == 0:
+            return False
+        d = np.asarray(mat.data)
+        fin = np.isfinite(d)
+        return bool(np.any(fin) and float(np.min(d[fin])) < 0.0)
     arr = np.asarray(mat)
-    return bool(arr.size > 0 and float(np.nanmin(arr)) < 0.0)
+    if arr.size == 0:
+        return False
+    fin = np.isfinite(arr)
+    return bool(np.any(fin) and float(np.min(arr[fin])) < 0.0)
+
+
+def _matrix_is_all_zero(mat) -> bool:
+    """Return True if a sparse or dense matrix has zero non-zero finite entries."""
+    if mat is None:
+        return True
+    if sp.issparse(mat):
+        if mat.nnz == 0:
+            return True
+        d = np.asarray(mat.data, dtype=np.float64)
+        return bool(np.all(d == 0.0))
+    arr = np.asarray(mat, dtype=np.float64)
+    return bool(arr.size == 0 or np.all(arr == 0.0))
 
 
 def _select_top_variance_cols(mat, n_top: int) -> np.ndarray:
@@ -147,6 +212,373 @@ def _select_top_variance_cols(mat, n_top: int) -> np.ndarray:
         var = np.nanvar(arr, axis=0)
     var = np.where(np.isfinite(var), var, -1.0)
     return np.sort(np.argsort(-var, kind="mergesort")[:n_top])
+
+
+def _normalize_and_log(mat, *, needs_norm: bool, needs_log: bool, target_sum: float = 1e4):
+    """Apply row-wise library-size normalization and/or log1p in pure NumPy/SciPy (no scanpy)."""
+    if sp.issparse(mat):
+        out = mat.tocsr().astype(np.float64, copy=True)
+        if needs_norm and out.nnz > 0:
+            rs = np.asarray(out.sum(axis=1)).ravel()
+            scale = np.where(rs > 0.0, target_sum / np.maximum(rs, 1e-300), 1.0)
+            row_lens = np.diff(out.indptr)
+            out.data *= np.repeat(scale, row_lens)
+        if needs_log and out.nnz > 0:
+            np.log1p(out.data, out=out.data)
+        return out
+    arr = np.asarray(mat, dtype=np.float64).copy()
+    if needs_norm and arr.size > 0:
+        rs = arr.sum(axis=1, keepdims=True)
+        scale = np.where(rs > 0.0, target_sum / np.maximum(rs, 1e-300), 1.0)
+        arr *= scale
+    if needs_log and arr.size > 0:
+        np.log1p(arr, out=arr)
+    return arr
+
+
+def _fit_anndata_pca(ad, *, use_rep: str, random_state: int = 0) -> tuple[np.ndarray, dict]:
+    """Compute deterministic pure-NumPy/SciPy PCA on ad.X without importing scanpy or sklearn."""
+    n_obs, n_vars = int(ad.n_obs), int(ad.n_vars)
+    if n_obs < 1:
+        raise ValueError("AnnData contains 0 cells.")
+    if ad.X is None:
+        raise ValueError(
+            f"AnnData.X is None and representation {use_rep!r} is not present in adata.obsm."
+        )
+    X_raw = _materialize_x(ad.X)
+    _require_finite_matrix(X_raw, label="adata.X")
+    already_logged = "log1p" in ad.uns
+    has_neg = _matrix_has_negative(X_raw)
+    needs_norm = False
+    needs_log = False
+    if not already_logged and not has_neg and not _matrix_is_all_zero(X_raw):
+        _rc = resolve_counts_matrix(X_raw, warn=False)
+        if _rc.mode == "raw_int":
+            needs_norm = True
+            needs_log = True
+        elif _rc.mode == "inverted_norm":
+            needs_log = True
+        elif _rc.mode == "binary_01":
+            if not (isinstance(_rc.binary_counts, _RecoveredCountsView) and _rc.binary_counts._is_log):
+                needs_norm = True
+                needs_log = True
+
+    if n_obs < 2 or n_vars < 1:
+        return np.empty((n_obs, 0), dtype=np.float64), {
+            "mode": "pca",
+            "use_rep": str(use_rep),
+            "needs_norm": bool(needs_norm),
+            "needs_log": bool(needs_log),
+            "var_names": [str(v) for v in ad.var_names],
+            "mean": np.empty(0, dtype=np.float64),
+            "components": np.empty((0, 0), dtype=np.float64),
+        }
+
+    X_work = _normalize_and_log(X_raw, needs_norm=needs_norm, needs_log=needs_log)
+    n_hvg = min(2000, n_vars)
+    if n_vars > n_hvg:
+        sel = _select_top_variance_cols(X_work, n_hvg)
+        X_sub = X_work[:, sel]
+    else:
+        sel = np.arange(n_vars, dtype=np.int64)
+        X_sub = X_work
+
+    var_names_sel = [str(ad.var_names[int(j)]) for j in sel]
+    n_sel = int(len(sel))
+    n_pcs = min(50, n_obs - 1, n_sel)
+    if n_pcs < 1 or _matrix_is_all_zero(X_sub):
+        mu_z = np.zeros(n_sel, dtype=np.float64)
+        comps_z = np.zeros((n_sel, max(n_pcs, 0)), dtype=np.float64)
+        return np.zeros((n_obs, max(n_pcs, 0)), dtype=np.float64), {
+            "mode": "pca",
+            "use_rep": str(use_rep),
+            "needs_norm": bool(needs_norm),
+            "needs_log": bool(needs_log),
+            "var_names": var_names_sel,
+            "mean": mu_z,
+            "components": comps_z,
+        }
+
+    if sp.issparse(X_sub):
+        mu = np.asarray(X_sub.mean(axis=0)).ravel().astype(np.float64)
+    else:
+        X_dense = np.asarray(X_sub, dtype=np.float64)
+        mu = np.mean(X_dense, axis=0)
+
+    if sp.issparse(X_sub):
+        _sq = X_sub.copy()
+        _sq.data = np.asarray(_sq.data, dtype=np.float64) ** 2
+        _col_var = np.maximum(np.asarray(_sq.mean(axis=0)).ravel() - mu * mu, 0.0)
+    else:
+        _col_var = np.var(np.asarray(X_sub, dtype=np.float64), axis=0)
+    _n_pos_var = int(np.sum(_col_var > 0.0))
+    if _n_pos_var == 0:
+        scores = np.zeros((n_obs, n_pcs), dtype=np.float64)
+        comps = np.zeros((n_sel, n_pcs), dtype=np.float64)
+    elif min(n_obs, n_sel) <= 500 or n_pcs >= min(n_obs, n_sel) - 1 or n_pcs >= _n_pos_var:
+        Xc = (X_sub.toarray() if sp.issparse(X_sub) else np.asarray(X_sub, dtype=np.float64)) - mu[None, :]
+        if not np.any(Xc):
+            scores = np.zeros((n_obs, n_pcs), dtype=np.float64)
+            comps = np.zeros((n_sel, n_pcs), dtype=np.float64)
+        else:
+            u, s, vt = np.linalg.svd(Xc, full_matrices=False)
+            comps = vt[:n_pcs].T.copy()
+            scores = u[:, :n_pcs] * s[:n_pcs]
+    else:
+        from scipy.sparse.linalg import LinearOperator, svds
+
+        X_op = X_sub.tocsr() if sp.issparse(X_sub) else np.asarray(X_sub, dtype=np.float64)
+
+        def _matvec(v):
+            v = np.asarray(v, dtype=np.float64)
+            return np.asarray(X_op @ v, dtype=np.float64).ravel() - float(np.dot(mu, v))
+
+        def _rmatvec(v):
+            v = np.asarray(v, dtype=np.float64)
+            return np.asarray(X_op.T @ v, dtype=np.float64).ravel() - float(np.sum(v)) * mu
+
+        def _matmat(V):
+            V = np.asarray(V, dtype=np.float64)
+            return np.asarray(X_op @ V, dtype=np.float64) - np.outer(np.ones(n_obs, dtype=np.float64), mu @ V)
+
+        def _rmatmat(V):
+            V = np.asarray(V, dtype=np.float64)
+            return np.asarray(X_op.T @ V, dtype=np.float64) - np.outer(mu, np.sum(V, axis=0))
+
+        linop = LinearOperator((n_obs, n_sel), matvec=_matvec, rmatvec=_rmatvec, matmat=_matmat, rmatmat=_rmatmat, dtype=np.float64)
+        rng_svd = np.random.default_rng(int(random_state))
+        v0 = rng_svd.standard_normal(min(n_obs, n_sel))
+        try:
+            u, s, vt = svds(linop, k=n_pcs, v0=v0)
+            ord_s = np.argsort(-s)
+            u = u[:, ord_s]
+            s = s[ord_s]
+            vt = vt[ord_s, :]
+            comps = vt.T.copy()
+            scores = u * s[None, :]
+        except Exception:
+            q_dim = min(n_sel, n_pcs + 10)
+            omega = rng_svd.standard_normal((n_sel, q_dim))
+            Q, _ = np.linalg.qr(_matmat(omega), mode="reduced")
+            for _ in range(2):
+                Q, _ = np.linalg.qr(_matmat(_rmatmat(Q)), mode="reduced")
+            B = _rmatmat(Q).T
+            ub, sb, vtb = np.linalg.svd(B, full_matrices=False)
+            k_eff = min(n_pcs, len(sb))
+            comps = np.zeros((n_sel, n_pcs), dtype=np.float64)
+            scores = np.zeros((n_obs, n_pcs), dtype=np.float64)
+            comps[:, :k_eff] = vtb[:k_eff].T
+            scores[:, :k_eff] = (Q @ ub[:, :k_eff]) * sb[:k_eff][None, :]
+
+    # Deterministic largest-magnitude loading sign convention matching sklearn/scanpy svd_flip
+    for j in range(comps.shape[1]):
+        idx_max = int(np.argmax(np.abs(comps[:, j])))
+        if comps[idx_max, j] < 0.0:
+            comps[:, j] *= -1.0
+            scores[:, j] *= -1.0
+
+    embed_state = {
+        "mode": "pca",
+        "use_rep": str(use_rep),
+        "needs_norm": bool(needs_norm),
+        "needs_log": bool(needs_log),
+        "var_names": var_names_sel,
+        "full_var_names": [str(v) for v in ad.var_names],
+        "sel_indices": np.asarray(sel, dtype=np.int64),
+        "mean": np.asarray(mu, dtype=np.float64),
+        "components": np.asarray(comps, dtype=np.float64),
+    }
+    return np.asarray(scores, dtype=np.float64), embed_state
+
+
+def _project_anndata_pca(ad, embed_state: dict) -> np.ndarray:
+    """Project a query AnnData onto a saved auto-PCA basis matching genes safely by var_names."""
+    n_obs = int(ad.n_obs)
+    mu = np.asarray(embed_state["mean"], dtype=np.float64)
+    comps = np.asarray(embed_state["components"], dtype=np.float64)
+    if comps.shape[1] == 0:
+        return np.empty((n_obs, 0), dtype=np.float64)
+    if ad.X is None:
+        raise ValueError("Query AnnData.X is None; cannot project onto saved auto-PCA basis.")
+    X_raw = _materialize_x(ad.X)
+    _require_finite_matrix(X_raw, label="query adata.X")
+
+    target_vars = [str(v) for v in embed_state["var_names"]]
+    q_vars = [str(v) for v in ad.var_names]
+    full_vars = embed_state.get("full_var_names")
+    sel_idx = embed_state.get("sel_indices")
+    if (
+        full_vars is not None
+        and sel_idx is not None
+        and len(q_vars) == len(full_vars)
+        and q_vars == list(full_vars)
+    ):
+        dst_cols = list(range(len(target_vars)))
+        src_cols = [int(i) for i in np.asarray(sel_idx, dtype=np.int64).tolist()]
+    else:
+        target_set = set(target_vars)
+        if len(target_set) != len(target_vars):
+            raise ValueError(
+                "Fitted AnnData had duplicate var_names and query var_names do not match the exact training "
+                "column order; call adata.var_names_make_unique() before fit/transform."
+            )
+        q_counts: dict[str, int] = {}
+        q_map: dict[str, int] = {}
+        for i, name in enumerate(q_vars):
+            q_counts[name] = q_counts.get(name, 0) + 1
+            q_map[name] = i
+        dup_overlap = [name for name in target_vars if q_counts.get(name, 0) > 1]
+        if dup_overlap:
+            raise ValueError(
+                f"Query AnnData has duplicate var_names overlapping the fitted PCA basis (e.g. {dup_overlap[0]!r}); "
+                "call adata.var_names_make_unique() before fit/transform."
+            )
+        dst_cols = []
+        src_cols = []
+        for dst_j, name in enumerate(target_vars):
+            src_j = q_map.get(name)
+            if src_j is not None:
+                dst_cols.append(dst_j)
+                src_cols.append(src_j)
+    if len(dst_cols) == 0 and len(target_vars) > 0:
+        raise ValueError(
+            "Query AnnData shares 0 genes (var_names) with the fitted Rheon model's saved PCA basis."
+        )
+    needs_norm = bool(embed_state.get("needs_norm", False))
+    needs_log = bool(embed_state.get("needs_log", False))
+    if needs_log:
+        if "log1p" in ad.uns or _matrix_has_negative(X_raw):
+            raise ValueError(
+                "Model was fitted via auto-PCA on raw/unlogged counts, but query AnnData.X appears already "
+                "log-transformed ('log1p' in adata.uns) or contains negative entries. Pass raw counts matching "
+                "the training preprocessing, or fit both datasets in a shared coordinate basis."
+            )
+        if not _matrix_is_all_zero(X_raw):
+            _rc_q = resolve_counts_matrix(X_raw, warn=False)
+            if _rc_q.mode in ("inverted_log1p", "inverted_norm_log1p") or (
+                _rc_q.mode == "binary_01"
+                and isinstance(_rc_q.binary_counts, _RecoveredCountsView)
+                and _rc_q.binary_counts._is_log
+            ):
+                raise ValueError(
+                    "Model was fitted via auto-PCA on raw/unlogged counts, but query AnnData.X appears already "
+                    "log-transformed (even without 'log1p' in adata.uns). Pass raw counts matching the training "
+                    "preprocessing, or fit both datasets in a shared coordinate basis."
+                )
+    if needs_norm and full_vars is not None and q_vars != list(full_vars):
+        full_set = set(full_vars)
+        _q_full_counts: dict[str, int] = {}
+        shared_q_idx: list[int] = []
+        for i, nm in enumerate(q_vars):
+            if nm in full_set:
+                _q_full_counts[nm] = _q_full_counts.get(nm, 0) + 1
+                if _q_full_counts[nm] > 1:
+                    raise ValueError(
+                        f"Query AnnData has duplicate var_names overlapping the training gene panel (e.g. {nm!r}); "
+                        "call adata.var_names_make_unique() before transform."
+                    )
+                shared_q_idx.append(i)
+        if len(full_set) > 0 and len(shared_q_idx) < 0.5 * len(full_set):
+            raise ValueError(
+                f"Query AnnData covers only {len(shared_q_idx)}/{len(full_set)} training genes; library-size "
+                "normalization on a truncated gene panel would shift PCA coordinates. Pass the full gene panel "
+                "matching training."
+            )
+        X_panel = X_raw[:, shared_q_idx]
+        if sp.issparse(X_panel):
+            rs_panel = np.asarray(X_panel.sum(axis=1)).ravel().astype(np.float64)
+        else:
+            rs_panel = np.asarray(X_panel, dtype=np.float64).sum(axis=1)
+        scale_panel = np.where(rs_panel > 0.0, 1e4 / np.maximum(rs_panel, 1e-300), 1.0)
+        sub_raw = X_raw[:, src_cols]
+        if sp.issparse(sub_raw):
+            sub = sub_raw.tocsr().astype(np.float64, copy=True)
+            if sub.nnz > 0:
+                sub.data *= np.repeat(scale_panel, np.diff(sub.indptr))
+                if needs_log:
+                    np.log1p(sub.data, out=sub.data)
+        else:
+            sub = np.asarray(sub_raw, dtype=np.float64) * scale_panel[:, None]
+            if needs_log:
+                np.log1p(sub, out=sub)
+        X_work = None
+    else:
+        X_work = _normalize_and_log(X_raw, needs_norm=needs_norm, needs_log=needs_log)
+        sub = None
+
+    if X_work is not None and len(dst_cols) == len(target_vars) and src_cols == list(range(len(q_vars))):
+        X_aligned = X_work
+    else:
+        if sub is None:
+            sub = X_work[:, src_cols]
+        if sp.issparse(sub):
+            sub_coo = sub.tocoo()
+            dst_arr = np.asarray(dst_cols, dtype=np.int64)
+            X_aligned = sp.csr_matrix(
+                (sub_coo.data, (sub_coo.row, dst_arr[sub_coo.col])),
+                shape=(n_obs, len(target_vars)),
+                dtype=np.float64,
+            )
+        else:
+            X_aligned = np.zeros((n_obs, len(target_vars)), dtype=np.float64)
+            X_aligned[:, dst_cols] = np.asarray(sub, dtype=np.float64)
+    if sp.issparse(X_aligned):
+        scores = np.asarray(X_aligned @ comps, dtype=np.float64) - (mu @ comps)[None, :]
+    else:
+        scores = (np.asarray(X_aligned, dtype=np.float64) - mu[None, :]) @ comps
+    return np.asarray(scores, dtype=np.float64)
+
+
+def _hash_rep_matrix(X) -> str | None:
+    """Deterministic SHA-256 digest of a representation array for exact same-matrix recognition."""
+    h = hashlib.sha256()
+    if sp.issparse(X):
+        xc = X.tocsr()
+        h.update(f"csr:{xc.shape}".encode())
+        h.update(np.ascontiguousarray(xc.indptr, dtype=np.int64).tobytes())
+        h.update(np.ascontiguousarray(xc.indices, dtype=np.int64).tobytes())
+        h.update(np.ascontiguousarray(xc.data, dtype=np.float64).tobytes())
+        return h.hexdigest()
+    if _is_lazy_matrix(X):
+        return None
+    arr = np.ascontiguousarray(np.asarray(X, dtype=np.float64))
+    h.update(f"dense:{arr.shape}".encode())
+    h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _hash_varm_pcs(ad, use_rep: str, dim: int) -> str | None:
+    """Deterministic SHA-256 digest of varm['PCs'] + var_names when present for X_pca."""
+    if use_rep != "X_pca" or "PCs" not in ad.varm:
+        return None
+    pcs = np.asarray(ad.varm["PCs"], dtype=np.float64)
+    if pcs.ndim != 2 or pcs.shape[1] < dim:
+        return None
+    h = hashlib.sha256()
+    h.update(json.dumps([str(v) for v in ad.var_names]).encode("utf-8"))
+    h.update(np.ascontiguousarray(pcs[:, :dim], dtype=np.float64).tobytes())
+    return h.hexdigest()
+
+
+def _extract_uns_basis_id(ad) -> str | None:
+    for k in ("rheon_basis_id", "basis_id", "latent_basis_id"):
+        if k in ad.uns and ad.uns[k] is not None:
+            s = str(ad.uns[k]).strip()
+            if s:
+                return s
+    return None
+
+
+def _anndata_rep_state(ad, use_rep: str, X) -> dict:
+    dim = int(X.shape[1]) if len(getattr(X, "shape", ())) == 2 else 0
+    return {
+        "mode": "rep",
+        "use_rep": str(use_rep),
+        "dim": dim,
+        "basis_id": _extract_uns_basis_id(ad),
+        "pcs_sha256": _hash_varm_pcs(ad, use_rep, dim),
+        "rep_sha256": _hash_rep_matrix(X),
+    }
 
 
 def _build_fate_names(ad, model: Rheon, label_key: Optional[str]) -> list[str]:
@@ -169,7 +601,6 @@ def _build_fate_names(ad, model: Rheon, label_key: Optional[str]) -> list[str]:
                 raw_names.append(str(ad.obs_names[t_idx]))
         else:
             raw_names.append(f"fate_{j}")
-    # Disambiguate any duplicate labels deterministically
     counts: dict[str, int] = {}
     for nm in raw_names:
         counts[nm] = counts.get(nm, 0) + 1
@@ -204,19 +635,11 @@ def embed_anndata(
     """
     Drop-in AnnData interface for Rheon.
 
-    Reads representation `adata.obsm[use_rep]` (auto-computing standard Scanpy PCA if absent),
-    fits Rheon, and stores outputs cleanly into:
-      - `adata.obs['rheon_pseudotime']`
-      - `adata.obs['rheon_root_distance']` (when `root` is provided)
-      - `adata.obs['rheon_cyclic_phase']`
-      - `adata.obs['rheon_fate_entropy']`
-      - `adata.obs['rheon_growth_rate']` (geometric flux divergence along the inferred manifold, not measured cellular proliferation)
-      - `adata.obs['rheon_branch']`
-      - `adata.obs['rheon_is_static']`
-      - `adata.obsm['rheon_fate_probs']`
-      - `adata.obsm['rheon_velocity']` (when dense velocity is at or below 64 MiB), or compact factors `adata.obsm['rheon_velocity_left']` and `adata.uns['rheon_velocity_right']` (above 64 MiB)
-      - `adata.obsm['rheon_velocity_umap']` (if `embedding_key` is in `adata.obsm`)
-      - `adata.uns['rheon']` (HDF5-serializable topology summary including `orientation_identifiable` and `circulation_identifiable`, roots, terminals, branchpoints, branch graph)
+    Reads representation `adata.obsm[use_rep]` (auto-computing deterministic NumPy/SciPy PCA
+    without requiring scanpy if absent), fits Rheon, stores outputs cleanly into `adata`, and
+    records the coordinate-basis fingerprint or saved PCA projection on `model` so subsequent
+    `transform_anndata()` / `rheon transform` calls either project raw counts cleanly or refuse
+    unaligned query representations.
     """
     from contextlib import nullcontext
     from ._pbx import (
@@ -230,6 +653,7 @@ def embed_anndata(
 
     pbx_counts = None
     _pbx_embed_state = None
+    _h5ad_embed_state = None
     if is_pbx_source(adata):
         _pbx_ctx = nullcontext(adata) if isinstance(adata, PbxReader) else PbxReader(adata)
         with _pbx_ctx as _pbx_r:
@@ -269,46 +693,15 @@ def embed_anndata(
         X = ad.obsm[use_rep]
         if not _is_lazy_matrix(X) and not sp.issparse(X):
             X = np.asarray(X)
+        if not is_pbx_source(adata):
+            _h5ad_embed_state = _anndata_rep_state(ad, use_rep, X)
     else:
         if getattr(ad, "isbacked", False):
             raise ValueError(
                 f"Representation {use_rep!r} not found in backed AnnData.obsm; "
                 "pass an existing embedding key via use_rep (e.g. 'X_pca') or load into memory."
             )
-        import scanpy as sc
-        import anndata as _anndata
-        # Build a lightweight view-free AnnData holding ONLY X (never cloning all layers/obsm!)
-        ad_tmp = _anndata.AnnData(X=ad.X.copy())
-        already_logged = "log1p" in ad.uns
-        has_neg = _matrix_has_negative(ad_tmp.X)
-        needs_norm = False
-        needs_log = False
-        if not already_logged and not has_neg:
-            _rc = resolve_counts_matrix(ad_tmp.X, warn=False)
-            if _rc.mode == "raw_int":
-                needs_norm = True
-                needs_log = True
-            elif _rc.mode == "inverted_norm":
-                needs_log = True
-            elif _rc.mode == "binary_01":
-                if not (isinstance(_rc.binary_counts, _RecoveredCountsView) and _rc.binary_counts._is_log):
-                    needs_norm = True
-                    needs_log = True
-        if needs_norm:
-            sc.pp.normalize_total(ad_tmp, target_sum=1e4)
-        if needs_log:
-            sc.pp.log1p(ad_tmp)
-        n_hvg = min(2000, ad_tmp.n_vars)
-        if ad_tmp.n_vars > n_hvg:
-            if has_neg:
-                sel = _select_top_variance_cols(ad_tmp.X, n_hvg)
-                ad_tmp = ad_tmp[:, sel].copy()
-            else:
-                sc.pp.highly_variable_genes(ad_tmp, n_top_genes=n_hvg)
-                ad_tmp = ad_tmp[:, ad_tmp.var["highly_variable"]].copy()
-        n_pcs = min(50, ad_tmp.n_obs - 1, ad_tmp.n_vars - 1)
-        sc.tl.pca(ad_tmp, n_comps=n_pcs, random_state=random_state)
-        X = np.asarray(ad_tmp.obsm["X_pca"])
+        X, _h5ad_embed_state = _fit_anndata_pca(ad, use_rep=use_rep, random_state=random_state)
         ad.obsm[use_rep] = X
 
     time_labels = _obs_to_float64(ad.obs[time_key]) if time_key is not None else None
@@ -344,8 +737,8 @@ def embed_anndata(
         else:
             raise ValueError(f"root={root_arg!r} not found in obs_names and root_cluster_key not provided.")
 
-    # Prefer declared raw counts provenance: explicit counts_layer -> layers['counts'] -> raw.X
-    # -> adata.X paired with a declared obs total-count column (never silently sniffing undeclared adata.X).
+    # Resolve raw counts provenance: explicit counts_layer -> layers['counts'] -> pbx_counts -> raw.X
+    # -> obs total-count column -> raw integer UMI counts detected directly in adata.X.
     counts = None
     counts_source = None
     if counts_layer is not None:
@@ -372,6 +765,18 @@ def embed_anndata(
                         counts = _DeclaredTotalCounts(ad.X, _vals, key=_ck)
                         counts_source = f"X+obs[{_ck!r}]"
                         break
+        if (
+            counts is None
+            and ad.X is not None
+            and not getattr(ad, "isbacked", False)
+            and "log1p" not in ad.uns
+            and not _matrix_has_negative(ad.X)
+            and not _matrix_is_all_zero(ad.X)
+        ):
+            _rc_x = resolve_counts_matrix(ad.X, warn=False)
+            if _rc_x.mode == "raw_int":
+                counts = ad.X
+                counts_source = "X"
 
     model = Rheon(device=device, random_state=random_state, n_threads=n_threads).fit(
         X,
@@ -383,6 +788,12 @@ def embed_anndata(
     )
     if _pbx_embed_state is not None:
         model._pbx_embed_ = _pbx_embed_state
+    if _h5ad_embed_state is not None:
+        model._h5ad_embed_ = _h5ad_embed_state
+
+    fate_label_key = cluster_key if cluster_key is not None else root_cluster_key
+    fate_names = _build_fate_names(ad, model, fate_label_key)
+    model._fate_names_ = list(fate_names)
 
     if getattr(ad, "isbacked", False) and getattr(ad.file, "_filemode", "r") == "r":
         warnings.warn(
@@ -394,9 +805,6 @@ def embed_anndata(
         return ad, model
 
     import pandas as pd
-
-    fate_label_key = cluster_key if cluster_key is not None else root_cluster_key
-    fate_names = _build_fate_names(ad, model, fate_label_key)
 
     ad.obs["rheon_pseudotime"] = model.pseudotime_
     if model.root_distance_ is not None:
@@ -437,6 +845,156 @@ def embed_anndata(
         "counts_source": str(counts_source) if counts_source is not None else "none",
     }
     return ad, model
+
+
+def transform_anndata(
+    model: Rheon,
+    adata,
+    *,
+    use_rep: Optional[str] = None,
+    trust_basis: bool = False,
+    copy: bool = False,
+) -> tuple[object, dict]:
+    """
+    Project a query AnnData onto a fitted Rheon model with coordinate-basis verification
+    and full schema parity with `embed_anndata()`.
+    """
+    import pandas as pd
+
+    ad = (adata.to_memory() if getattr(adata, "isbacked", False) else adata.copy()) if copy else adata
+    h5_emb = getattr(model, "_h5ad_embed_", None)
+    pbx_emb = getattr(model, "_pbx_embed_", None)
+    if h5_emb is None and isinstance(pbx_emb, dict) and not trust_basis:
+        raise ValueError(
+            "Model was fitted from a .pbx file and carries a .pbx coordinate basis rather than an AnnData "
+            "basis. Pass a .pbx query to model.transform(), or pass trust_basis=True / --trust-basis if the "
+            "AnnData query representation is already aligned to the fitted .pbx coordinate space."
+        )
+
+    X_new = None
+    if isinstance(h5_emb, dict) and h5_emb.get("mode") == "pca":
+        rep_key = use_rep if use_rep is not None else None
+        if rep_key is not None:
+            if rep_key not in ad.obsm:
+                raise ValueError(
+                    f"Key {rep_key!r} not found in query AnnData.obsm (available: {sorted(ad.obsm.keys())})."
+                )
+            if not trust_basis:
+                raise ValueError(
+                    f"Model was fitted via auto-PCA from expression counts, whereas query specifies obsm[{rep_key!r}]. "
+                    "Omit --key / use_rep so Rheon projects query.X onto the saved PCA basis, or pass "
+                    "trust_basis=True / --trust-basis if the query embedding is already aligned."
+                )
+            X_new = np.asarray(ad.obsm[rep_key], dtype=np.float64)
+        else:
+            # Always project from query.X using the saved auto-PCA basis when var_names overlap,
+            # preventing independent query obsm['X_pca'] from corrupting predictions!
+            X_new = _project_anndata_pca(ad, h5_emb)
+    else:
+        rep_key = use_rep
+        if rep_key is None:
+            if isinstance(h5_emb, dict) and h5_emb.get("use_rep") in ad.obsm:
+                rep_key = str(h5_emb["use_rep"])
+            elif "X_pca" in ad.obsm:
+                rep_key = "X_pca"
+            elif "X_latent" in ad.obsm:
+                rep_key = "X_latent"
+        if rep_key is not None:
+            if rep_key not in ad.obsm:
+                raise ValueError(
+                    f"Key {rep_key!r} not found in query AnnData.obsm (available: {sorted(ad.obsm.keys())})."
+                )
+            X_new = ad.obsm[rep_key]
+            if not _is_lazy_matrix(X_new) and not sp.issparse(X_new):
+                X_new = np.asarray(X_new, dtype=np.float64)
+            if isinstance(h5_emb, dict) and h5_emb.get("mode") == "rep" and not trust_basis:
+                dim = int(X_new.shape[1]) if len(getattr(X_new, "shape", ())) == 2 else 0
+                q_bid = _extract_uns_basis_id(ad)
+                q_pcs = _hash_varm_pcs(ad, rep_key, dim)
+                q_rep = _hash_rep_matrix(X_new)
+                s_bid = h5_emb.get("basis_id")
+                s_pcs = h5_emb.get("pcs_sha256")
+                s_rep = h5_emb.get("rep_sha256")
+                matched = (
+                    (s_bid is not None and q_bid == s_bid)
+                    or (s_pcs is not None and q_pcs == s_pcs)
+                    or (s_rep is not None and q_rep == s_rep)
+                )
+                if not matched:
+                    raise ValueError(
+                        f"Query AnnData obsm[{rep_key!r}] does not carry a verified matching coordinate basis "
+                        "(matching varm['PCs'], shared uns['basis_id'], or identical matrix). Project query into "
+                        "the fitted PCA basis (preserving varm['PCs']), fit directly from raw counts without "
+                        "precomputed X_pca so Rheon stores the PCA basis, or pass trust_basis=True / --trust-basis "
+                        "if the representation is already aligned."
+                    )
+        else:
+            if isinstance(h5_emb, dict) and h5_emb.get("mode") == "rep" and not trust_basis:
+                expected_rep = str(h5_emb.get("use_rep", "X_pca"))
+                raise ValueError(
+                    f"Model was fitted on AnnData obsm[{expected_rep!r}], which is missing from query AnnData.obsm "
+                    f"(available: {sorted(ad.obsm.keys())}). Provide query obsm[{expected_rep!r}] in the matching "
+                    "coordinate basis, or pass trust_basis=True / --trust-basis if query.X is already in the exact fitted space."
+                )
+            if ad.X is None:
+                raise ValueError("Query AnnData has neither a matching obsm representation nor an X matrix.")
+            X_new = _materialize_x(ad.X)
+
+    res = model.transform(X_new)
+    n_q = int(len(res["pseudotime"]))
+    fp = np.asarray(res["fate_probs"], dtype=np.float64)
+    is_static = np.asarray(res["is_static"], dtype=bool)
+    branch = np.full(n_q, -1, dtype=int)
+    if fp.shape[1] > 0:
+        has_fate = (~is_static) & (fp.sum(axis=1) > 0.0)
+        if np.any(has_fate):
+            branch[has_fate] = np.argmax(fp[has_fate], axis=1).astype(int)
+    elif np.any(~is_static):
+        branch[~is_static] = 0
+
+    saved_names = getattr(model, "_fate_names_", None)
+    if isinstance(saved_names, list) and len(saved_names) == fp.shape[1]:
+        fate_cols = list(saved_names)
+    else:
+        fate_cols = [f"fate_{j}" for j in range(fp.shape[1])]
+
+    if getattr(ad, "isbacked", False) and getattr(ad.file, "_filemode", "r") == "r":
+        warnings.warn(
+            "Query adata is opened in read-only backed mode (backed='r'); returning predictions "
+            "without writing rheon_* fields in-place. Pass copy=True or open with backed='r+' to modify adata.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return ad, res
+
+    ad.obs["rheon_pseudotime"] = np.asarray(res["pseudotime"], dtype=np.float64)
+    if res.get("root_distance") is not None:
+        ad.obs["rheon_root_distance"] = np.asarray(res["root_distance"], dtype=np.float64)
+    ad.obs["rheon_cyclic_phase"] = np.asarray(res["cyclic_phase"], dtype=np.float64)
+    ad.obs["rheon_fate_entropy"] = _fate_entropy_from_probs(fp, is_static)
+    ad.obs["rheon_growth_rate"] = np.asarray(res["growth_rate"], dtype=np.float64)
+    ad.obs["rheon_branch"] = branch
+    ad.obs["rheon_is_static"] = is_static
+    ad.obs["rheon_p_id"] = np.asarray(res["p_id"], dtype=np.float64)
+    ad.obsm["rheon_fate_probs"] = pd.DataFrame(
+        fp,
+        index=ad.obs_names,
+        columns=pd.Index(fate_cols, dtype="object"),
+    )
+    vel = res.get("velocity")
+    if isinstance(vel, Velocity):
+        v_left = vel.left if vel.rows is None else vel.left[vel.rows]
+        ad.obsm["rheon_velocity_left"] = np.asarray(v_left, dtype=np.float64)
+        ad.uns["rheon_velocity_right"] = np.asarray(vel.right, dtype=np.float64)
+    elif vel is not None:
+        ad.obsm["rheon_velocity"] = np.asarray(vel, dtype=np.float64)
+    ad.uns["rheon"] = {
+        "mode": "transform",
+        "n_query": n_q,
+        "median_p_id": float(np.nanmedian(res["p_id"])) if n_q else float("nan"),
+        "fate_names": fate_cols,
+    }
+    return ad, res
 
 
 fit_anndata = embed_anndata

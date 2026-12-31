@@ -25,6 +25,8 @@ class Absorption:
 
     @property
     def entropy(self):
+        if self.probabilities.shape[1] == 0:
+            return np.full(len(self.probabilities), np.nan, dtype=np.float64)
         return -xlogy(self.probabilities, self.probabilities).sum(axis=1)
 
 
@@ -275,18 +277,27 @@ def fates(walk: Arrival, clock: np.ndarray, x: np.ndarray, *, root: list[int] | 
     return absorb(walk.graph, endpoint_sets(walk, clock, fronts(walk.local, x, walk.device), root, rank, oriented, x=x), device)
 
 
-def endpoint_sets(walk, clock, weight, root, rank, oriented, x=None):
+def endpoint_sets(walk, clock, weight, root, rank, oriented, x=None, loop_weight=None):
     """End the arrival solves before creating any absorption systems: for one or two orders the way of every cell, the ends and the last tract of each. `weight`
     tells which cells lie side by side."""
     starts = [root] if root is not None else [[int(np.argmin(clock))], [int(np.argmax(clock))]][:1 if oriented else 2]
     batch = []
+    lw = None if loop_weight is None else np.asarray(loop_weight, dtype=np.float64)
+    k_tr = tract_size(walk.n)
     for start in starts:
         if rank is None or root is None:
             rank = walk.ranks(start)
         chart = walk.local.average(rank / (walk.n + 1))
         order = midrank(chart, device=walk.device)
         found = ends(walk, order, chart, start, weight, x=x)
-        batch.append((chart, found, [end.cells[argsort(-order[end.cells], device=walk.device)[:tract_size(walk.n)]] for end in found]))
+        if not found:
+            continue
+        tracts = [end.cells[argsort(-order[end.cells], device=walk.device)[:k_tr]] for end in found]
+        if lw is None:
+            keep = [True] * len(found)
+        else:
+            keep = [bool(len(tr) > 0 and float(np.mean(lw[tr])) < 0.5) for tr in tracts]
+        batch.append((chart, found, tracts, keep))
     return batch
 
 def levelled(chart, weight, ends, device):
@@ -310,9 +321,28 @@ def levelled(chart, weight, ends, device):
 
 
 def absorb(graph, batch, device):
-    """Combine the same one or two orders, preserving their original order."""
-    columns, sites, excess, tracts = [], [], [], []
-    for chart, found, last in batch:
+    """Combine the same one or two orders, preserving their original order.
+
+    When cyclic loop tracts are present (`keep` flags in `batch`), all geometric ends participate as
+    absorbing boundaries in the Markov committor solve so walkers drifting back onto a loop do not
+    distort off-loop branch probabilities; loop columns are then dropped and remaining non-loop
+    terminal probabilities are conditionally renormalized.
+    """
+    n_nodes = len(graph.degree)
+    empty = Absorption(
+        np.empty((n_nodes, 0), dtype=np.float64),
+        np.empty(0, dtype=np.int64),
+        np.empty(0, dtype=np.float64),
+    )
+    if not batch:
+        return empty
+    columns, sites, excess, tracts, kept = [], [], [], [], []
+    for item in batch:
+        if len(item) == 4:
+            chart, found, last, keep_flags = item
+        else:
+            chart, found, last = item
+            keep_flags = [True] * len(found)
         if len(found) == 1:
             share = np.full((len(chart), 1), 1.0 / len(batch), dtype=np.float64)
         else:
@@ -321,14 +351,32 @@ def absorb(graph, batch, device):
                 accept[tract, j] = 1
             level = levelled(chart, graph.structure() if isinstance(graph, Resident) else graph.weight, np.flatnonzero(accept.any(axis=1)), device)
             share = committors(tilted(graph, level, mobility(graph, chart, graph.life)), sparse.csr_matrix(accept), graph.life, lambda: graph.far.order) / len(batch)
-        for end, tract, column in zip(found, last, share.T):
+        for end, tract, column, k_flag in zip(found, last, share.T, keep_flags):
             same = next((j for j, known in enumerate(tracts) if np.isin(tract, known).any()), None)
             if same is None:
                 columns.append(column)
                 sites.append(end.tip)
                 excess.append(end.excess)
                 tracts.append(tract)
+                kept.append(bool(k_flag))
             else:
                 columns[same] = columns[same] + column
                 excess[same] = max(excess[same], end.excess)
-    return Absorption(np.stack(columns, axis=1), np.array(sites, dtype=np.int64), np.array(excess))
+                kept[same] = bool(kept[same] and k_flag)
+    if all(kept):
+        return Absorption(np.stack(columns, axis=1), np.array(sites, dtype=np.int64), np.array(excess))
+    keep_idx = [j for j, ok in enumerate(kept) if ok]
+    if not keep_idx:
+        return empty
+    probs = np.stack([columns[j] for j in keep_idx], axis=1)
+    row_sums = probs.sum(axis=1)
+    pos = row_sums > 0.0
+    if np.any(pos):
+        probs[pos] /= row_sums[pos, None]
+    if np.any(~pos):
+        probs[~pos] = 1.0 / len(keep_idx)
+    return Absorption(
+        probs,
+        np.array([sites[j] for j in keep_idx], dtype=np.int64),
+        np.array([excess[j] for j in keep_idx], dtype=np.float64),
+    )

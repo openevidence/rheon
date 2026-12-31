@@ -17,16 +17,41 @@ jobs:
       - name: Build sdist and wheel
         run: |
           python -m pip install --upgrade pip build twine
-          python -m build
+          python -W error -m build
           twine check --strict dist/*
+      - name: Verify sdist size stays compact (< 1 MiB)
+        run: |
+          python -c "import glob, os; sz = os.path.getsize(glob.glob('dist/*.tar.gz')[0]); print('sdist bytes:', sz); assert sz < 1_048_576, f'sdist too large: {sz}'"
       - uses: actions/upload-artifact@v4
         with:
           name: python-package-distributions
           path: dist/
 
+  test-wheel:
+    name: Smoke-test built wheel in clean environment
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+      - name: Install wheel and run public verification
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl
+          rheon --version
+          rheon --help
+          python benchmarks/reproduce_public.py
+          python benchmarks/run_benchmarks.py --device cpu
+
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: test-wheel
     runs-on: ubuntu-latest
     environment:
       name: pypi

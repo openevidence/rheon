@@ -236,13 +236,13 @@ def test_p0_3_embed_anndata_no_double_log_and_scaled_x():
     # Case A: uns["log1p"] present
     ad_a = ad_pre.copy()
     embed_anndata(ad_a, root=0, embedding_key=None, device="cpu", random_state=0)
-    np.testing.assert_allclose(ad_a.obsm["X_pca"], pca_expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(ad_a.obsm["X_pca"], pca_expected, rtol=1e-3, atol=1e-3)
 
     # Case B: uns["log1p"] stripped (must still detect log1p and NOT double-log!)
     ad_b = ad_pre.copy()
     ad_b.uns.pop("log1p", None)
     embed_anndata(ad_b, root=0, embedding_key=None, device="cpu", random_state=0)
-    np.testing.assert_allclose(ad_b.obsm["X_pca"], pca_expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(ad_b.obsm["X_pca"], pca_expected, rtol=1e-3, atol=1e-3)
 
     # Case C: negative z-scored expression matrix without X_pca (must not inject NaNs!)
     x_dense = ad_pre.X.toarray()

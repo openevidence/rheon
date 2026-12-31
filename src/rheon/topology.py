@@ -13,7 +13,6 @@ neither in the ring as a whole nor, if it runs through several groups, between t
 from __future__ import annotations
 
 import numpy as np
-from ripser import ripser
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial.distance import cdist
@@ -101,6 +100,7 @@ def _holes(d, cover):
     cell is farther than `cover` from its landmark, and moving every cell to its landmark changes no distance by more than twice that. So a hole among the
     landmarks that lives longer than 2 `cover` is a hole of all cells; a shorter one may be filled by cells that are no landmarks.
     """
+    from ripser import ripser
     pairs = ripser(d, distance_matrix=True, maxdim=1)["dgms"][1]
     pairs = pairs[np.isfinite(pairs[:, 1]) & (pairs[:, 1] > pairs[:, 0])]
     n = len(pairs)
@@ -447,12 +447,13 @@ def detect_cycles(projection, *, tree=None, device="cpu", return_weight: bool = 
         if rings is not None:
             row = copy.reshape(-1)
             rings.append(np.where(np.isin(group, around) & (squared[row] <= reach), 2 * np.pi * along[row], np.nan))
+        if reach > 0.0:
+            lw_k = np.where(squared <= reach, 1.0, np.exp(-0.5 * (squared - reach) / reach))
+        else:
+            lw_k = np.ones_like(squared, dtype=np.float64)
+        loop_w = lw_k if loop_w is None else np.maximum(loop_w, lw_k)
         if phase is None:
             phase = 2 * np.pi * along
-            if reach > 0.0:
-                loop_w = np.where(squared <= reach, 1.0, np.exp(-0.5 * (squared - reach) / reach))
-            else:
-                loop_w = np.ones_like(squared, dtype=np.float64)
     if not count:
         return none
     flat_copy = copy.reshape(-1)

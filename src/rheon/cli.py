@@ -3,18 +3,38 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from typing import Any
 
-import numpy as np
 
-from ._pbx import PbxReader, is_pbx_source
-from .anndata_io import embed_anndata
-from .device import normalize_n_threads
-from .field import Velocity
-from .model import Rheon
+def _require_anndata():
+    try:
+        import anndata as ad
+        return ad
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "AnnData (.h5ad) support requires the optional anndata extra. "
+            'Install it with: pip install "rheon-sc[anndata]"'
+        ) from exc
+
+
+def _validate_out_path(out_path: str | None, *, allowed: tuple[str, ...] = (".npz", ".h5ad")) -> str | None:
+    if out_path is None:
+        return None
+    if out_path == "-":
+        raise ValueError("Stdout ('-') is not supported for binary model/data outputs; specify an output file path.")
+    low = out_path.lower()
+    if not any(low.endswith(ext) for ext in allowed):
+        raise ValueError(
+            f"Unsupported output extension for {out_path!r}; expected {' or '.join(repr(e) for e in allowed)}."
+        )
+    return out_path
 
 
 def _load_matrix_input(path: str, *, key: str | None = None) -> tuple[Any, Any]:
+    import numpy as np
+    from ._pbx import is_pbx_source
+
     if is_pbx_source(path):
         return path, None
     low = path.lower()
@@ -22,11 +42,17 @@ def _load_matrix_input(path: str, *, key: str | None = None) -> tuple[Any, Any]:
         return np.load(path, allow_pickle=False), None
     if low.endswith(".npz"):
         with np.load(path, allow_pickle=False) as z:
-            k = key or ("X_pca" if "X_pca" in z.files else ("X" if "X" in z.files else z.files[0]))
+            if not z.files:
+                raise ValueError(f"Input .npz archive {path!r} contains no arrays.")
+            if key is not None:
+                if key not in z.files:
+                    raise ValueError(f"Key {key!r} not found in {path!r} (available: {z.files}).")
+                k = key
+            else:
+                k = "X_pca" if "X_pca" in z.files else ("X" if "X" in z.files else z.files[0])
             return np.asarray(z[k], dtype=np.float64), None
     if low.endswith(".h5ad"):
-        import anndata as ad
-
+        ad = _require_anndata()
         adata = ad.read_h5ad(path)
         if key is not None:
             if key not in adata.obsm:
@@ -41,21 +67,48 @@ def _load_matrix_input(path: str, *, key: str | None = None) -> tuple[Any, Any]:
         else:
             X = adata.X
         return X, None
-    raise ValueError(f"Unsupported input format: {path}")
+    raise ValueError(f"Unsupported input format: {path!r} (expected .pbx, .h5ad, .npy, or .npz).")
 
 
-def _save_fit_npz(out_path: str, m: Rheon) -> None:
-    np.savez(
-        out_path,
-        pseudotime=np.asarray(m.pseudotime_, dtype=np.float64),
-        root_distance=np.asarray(m.root_distance_, dtype=np.float64) if m.root_distance_ is not None else np.empty(0, dtype=np.float64),
-        fate_probs=np.asarray(m.fate_probs_, dtype=np.float64),
-        branch_labels=np.asarray(m.branch_labels_, dtype=np.int64),
-        is_static=np.asarray(m.is_static_, dtype=bool),
-    )
+def _save_fit_npz(out_path: str, m) -> None:
+    import numpy as np
+
+    with open(out_path, "wb") as stream:
+        np.savez(
+            stream,
+            pseudotime=np.asarray(m.pseudotime_, dtype=np.float64),
+            root_distance=(
+                np.asarray(m.root_distance_, dtype=np.float64)
+                if m.root_distance_ is not None
+                else np.empty(0, dtype=np.float64)
+            ),
+            fate_probs=np.asarray(m.fate_probs_, dtype=np.float64),
+            branch_labels=np.asarray(m.branch_labels_, dtype=np.int64),
+            is_static=np.asarray(m.is_static_, dtype=bool),
+        )
+
+
+def _save_transform_npz(out_path: str, res: dict) -> None:
+    import numpy as np
+    from .field import Velocity
+
+    payload: dict[str, np.ndarray] = {}
+    for k, v in res.items():
+        if v is None:
+            continue
+        if isinstance(v, Velocity):
+            v_left = v.left if v.rows is None else v.left[v.rows]
+            payload["velocity_left"] = np.asarray(v_left, dtype=np.float64)
+            payload["velocity_right"] = np.asarray(v.right, dtype=np.float64)
+        else:
+            payload[k] = np.asarray(v)
+    with open(out_path, "wb") as stream:
+        np.savez(stream, **payload)
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
+    from ._pbx import PbxReader
+
     with PbxReader(args.input) as r:
         lat = r.latent()
         info = {
@@ -73,13 +126,41 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_fit(args: argparse.Namespace) -> int:
+    import numpy as np
+    from ._pbx import is_pbx_source
+    from .anndata_io import embed_anndata
+    from .model import Rheon
+
+    out_path = _validate_out_path(args.out)
+    save_model_path = _validate_out_path(args.save_model, allowed=(".npz",))
     in_low = args.input.lower()
-    out_is_h5ad = bool(args.out and args.out.lower().endswith(".h5ad"))
+    is_pbx = is_pbx_source(args.input)
+    is_h5ad = in_low.endswith(".h5ad")
+    out_is_h5ad = bool(out_path and out_path.lower().endswith(".h5ad"))
 
-    if in_low.endswith(".h5ad") or (is_pbx_source(args.input) and out_is_h5ad):
-        if in_low.endswith(".h5ad"):
-            import anndata as ad
+    if not is_h5ad and not is_pbx:
+        bad_flags = [
+            flag for flag, val in (
+                ("--time-col", args.time_col),
+                ("--potency-col", args.potency_col),
+                ("--root-cluster-key", args.root_cluster_key),
+                ("--counts-layer", args.counts_layer),
+            ) if val is not None
+        ]
+        if bad_flags:
+            raise ValueError(
+                f"{', '.join(bad_flags)} only apply to .h5ad or .pbx inputs with cell annotations, not {args.input!r}."
+            )
+    if is_pbx:
+        bad_pbx = [flag for flag, val in (("--counts-layer", args.counts_layer),) if val is not None]
+        if not out_is_h5ad and args.root_cluster_key is not None:
+            bad_pbx.append("--root-cluster-key (without --out *.h5ad)")
+        if bad_pbx:
+            raise ValueError(f"{', '.join(bad_pbx)} only applies to AnnData (.h5ad) inputs.")
 
+    if is_h5ad or (is_pbx and out_is_h5ad):
+        if is_h5ad:
+            ad = _require_anndata()
             adata = ad.read_h5ad(args.input)
             if args.key is not None:
                 if args.key not in adata.obsm:
@@ -126,13 +207,13 @@ def _cmd_fit(args: argparse.Namespace) -> int:
             random_state=args.seed,
             n_threads=args.threads,
         )
-        if args.save_model:
-            m.save(args.save_model)
-        if args.out:
+        if save_model_path:
+            m.save(save_model_path)
+        if out_path:
             if out_is_h5ad:
-                ad_out.write_h5ad(args.out)
+                ad_out.write_h5ad(out_path)
             else:
-                _save_fit_npz(args.out, m)
+                _save_fit_npz(out_path, m)
     else:
         X, counts = _load_matrix_input(args.input, key=args.key)
         root = args.root
@@ -142,8 +223,7 @@ def _cmd_fit(args: argparse.Namespace) -> int:
             except ValueError:
                 pass
         if out_is_h5ad:
-            import anndata as ad
-
+            ad = _require_anndata()
             ad_in = ad.AnnData(X=np.asarray(X, dtype=np.float64))
             ad_in.obsm["X_pca"] = np.asarray(X, dtype=np.float64)
             ad_out, m = embed_anndata(
@@ -155,21 +235,21 @@ def _cmd_fit(args: argparse.Namespace) -> int:
                 random_state=args.seed,
                 n_threads=args.threads,
             )
-            if args.save_model:
-                m.save(args.save_model)
-            ad_out.write_h5ad(args.out)
+            if save_model_path:
+                m.save(save_model_path)
+            ad_out.write_h5ad(out_path)
         else:
             m = Rheon(device=args.device, random_state=args.seed, n_threads=args.threads).fit(
                 X,
                 counts=counts,
                 root=root,
-                time_labels=args.time_col,
-                potency_prior=args.potency_col,
+                time_labels=args.time_col if is_pbx else None,
+                potency_prior=args.potency_col if is_pbx else None,
             )
-            if args.save_model:
-                m.save(args.save_model)
-            if args.out:
-                _save_fit_npz(args.out, m)
+            if save_model_path:
+                m.save(save_model_path)
+            if out_path:
+                _save_fit_npz(out_path, m)
 
     summary = {
         "abstained": bool(m.abstained_),
@@ -183,67 +263,83 @@ def _cmd_fit(args: argparse.Namespace) -> int:
 
 
 def _cmd_transform(args: argparse.Namespace) -> int:
+    import numpy as np
+    from .anndata_io import transform_anndata
+    from .device import normalize_n_threads
+    from .model import Rheon
+
+    out_path = _validate_out_path(args.out)
     m = Rheon.load(args.model)
     if args.threads is not None:
         m.n_threads = normalize_n_threads(args.threads)
-    out_is_h5ad = bool(args.out and args.out.lower().endswith(".h5ad"))
+    in_is_h5ad = args.input.lower().endswith(".h5ad")
+    out_is_h5ad = bool(out_path and out_path.lower().endswith(".h5ad"))
 
-    if args.input.lower().endswith(".h5ad") and out_is_h5ad:
-        import anndata as ad
-
+    if in_is_h5ad:
+        ad = _require_anndata()
         adata = ad.read_h5ad(args.input)
-        if args.key is not None:
-            if args.key not in adata.obsm:
-                raise ValueError(
-                    f"Key {args.key!r} not found in {args.input} obsm (available: {sorted(adata.obsm.keys())})"
-                )
-            X_new = np.asarray(adata.obsm[args.key], dtype=np.float64)
-        elif "X_pca" in adata.obsm:
-            X_new = np.asarray(adata.obsm["X_pca"], dtype=np.float64)
-        elif "X_latent" in adata.obsm:
-            X_new = np.asarray(adata.obsm["X_latent"], dtype=np.float64)
-        else:
-            X_new = adata.X
-        res = m.transform(X_new)
-        adata.obs["rheon_pseudotime"] = np.asarray(res["pseudotime"], dtype=np.float64)
-        if res.get("root_distance") is not None:
-            adata.obs["rheon_root_distance"] = np.asarray(res["root_distance"], dtype=np.float64)
-        adata.obs["rheon_cyclic_phase"] = np.asarray(res["cyclic_phase"], dtype=np.float64)
-        adata.obs["rheon_growth_rate"] = np.asarray(res["growth_rate"], dtype=np.float64)
-        adata.obs["rheon_is_static"] = np.asarray(res["is_static"], dtype=bool)
-        adata.obs["rheon_p_id"] = np.asarray(res["p_id"], dtype=np.float64)
-        adata.obsm["rheon_fate_probs"] = np.asarray(res["fate_probs"], dtype=np.float64)
-        vel = res.get("velocity")
-        if isinstance(vel, Velocity):
-            v_left = vel.left if vel.rows is None else vel.left[vel.rows]
-            adata.obsm["rheon_velocity_left"] = np.asarray(v_left, dtype=np.float64)
-            adata.uns["rheon_velocity_right"] = np.asarray(vel.right, dtype=np.float64)
-        elif vel is not None:
-            adata.obsm["rheon_velocity"] = np.asarray(vel, dtype=np.float64)
-        adata.write_h5ad(args.out)
+        ad_out, res = transform_anndata(
+            m,
+            adata,
+            use_rep=args.key,
+            trust_basis=bool(args.trust_basis),
+        )
+        if out_path:
+            if out_is_h5ad:
+                ad_out.write_h5ad(out_path)
+            else:
+                _save_transform_npz(out_path, res)
     else:
         X_new, _ = _load_matrix_input(args.input, key=args.key)
         res = m.transform(X_new)
-        if args.out:
+        if out_path:
             if out_is_h5ad:
-                import anndata as ad
+                ad = _require_anndata()
+                import pandas as pd
 
                 n_q = int(len(res["pseudotime"]))
+                fp = np.asarray(res["fate_probs"], dtype=np.float64)
+                is_static = np.asarray(res["is_static"], dtype=bool)
+                branch = np.full(n_q, -1, dtype=int)
+                if fp.shape[1] > 0:
+                    has_fate = (~is_static) & (fp.sum(axis=1) > 0.0)
+                    if np.any(has_fate):
+                        branch[has_fate] = np.argmax(fp[has_fate], axis=1).astype(int)
+                elif np.any(~is_static):
+                    branch[~is_static] = 0
+                saved_names = getattr(m, "_fate_names_", None)
+                fate_cols = list(saved_names) if (isinstance(saved_names, list) and len(saved_names) == fp.shape[1]) else [f"fate_{j}" for j in range(fp.shape[1])]
                 adata = ad.AnnData(X=np.zeros((n_q, 0), dtype=np.float32))
                 adata.obs["rheon_pseudotime"] = np.asarray(res["pseudotime"], dtype=np.float64)
                 if res.get("root_distance") is not None:
                     adata.obs["rheon_root_distance"] = np.asarray(res["root_distance"], dtype=np.float64)
+                from .anndata_io import _fate_entropy_from_probs
+                from .field import Velocity
+
                 adata.obs["rheon_cyclic_phase"] = np.asarray(res["cyclic_phase"], dtype=np.float64)
+                adata.obs["rheon_fate_entropy"] = _fate_entropy_from_probs(fp, is_static)
                 adata.obs["rheon_growth_rate"] = np.asarray(res["growth_rate"], dtype=np.float64)
-                adata.obs["rheon_is_static"] = np.asarray(res["is_static"], dtype=bool)
+                adata.obs["rheon_branch"] = branch
+                adata.obs["rheon_is_static"] = is_static
                 adata.obs["rheon_p_id"] = np.asarray(res["p_id"], dtype=np.float64)
-                adata.obsm["rheon_fate_probs"] = np.asarray(res["fate_probs"], dtype=np.float64)
-                adata.write_h5ad(args.out)
+                adata.obsm["rheon_fate_probs"] = pd.DataFrame(fp, index=adata.obs_names, columns=pd.Index(fate_cols, dtype="object"))
+                vel = res.get("velocity")
+                if isinstance(vel, Velocity):
+                    v_left = vel.left if vel.rows is None else vel.left[vel.rows]
+                    adata.obsm["rheon_velocity_left"] = np.asarray(v_left, dtype=np.float64)
+                    adata.uns["rheon_velocity_right"] = np.asarray(vel.right, dtype=np.float64)
+                elif vel is not None:
+                    adata.obsm["rheon_velocity"] = np.asarray(vel, dtype=np.float64)
+                adata.uns["rheon"] = {
+                    "mode": "transform",
+                    "n_query": n_q,
+                    "median_p_id": float(np.nanmedian(res["p_id"])) if n_q else float("nan"),
+                    "fate_names": fate_cols,
+                }
+                adata.write_h5ad(out_path)
             else:
-                np.savez(
-                    args.out,
-                    **{k: np.asarray(v) for k, v in res.items() if v is not None and not isinstance(v, Velocity)},
-                )
+                _save_transform_npz(out_path, res)
+
     summary = {
         "n_query": int(len(res["pseudotime"])),
         "median_p_id": float(np.nanmedian(res["p_id"])) if len(res["p_id"]) else float("nan"),
@@ -252,8 +348,14 @@ def _cmd_transform(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pkg_version() -> str:
+    from . import __version__
+    return str(__version__)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rheon", description="Rheon trajectory inference CLI (.pbx, .h5ad, .npy, .npz)")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_pkg_version()}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ins = sub.add_parser("inspect", help="Inspect a .pbx file header and blocks")
@@ -279,12 +381,22 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("model", help="Saved Rheon model .npz")
     p_tr.add_argument("input", help="Query .pbx, .h5ad, .npy, or .npz path")
     p_tr.add_argument("--key", default=None, help="Array or obsm key for .npz/.h5ad")
+    p_tr.add_argument("--trust-basis", action="store_true", help="Trust query .h5ad obsm embedding without matching varm['PCs'] or uns['basis_id']")
     p_tr.add_argument("--threads", type=int, default=None, help="Maximum CPU worker threads")
     p_tr.add_argument("--out", default=None, help="Write transform output (.h5ad or .npz)")
     p_tr.set_defaults(func=_cmd_transform)
 
     args = ap.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ValueError, KeyError, FileNotFoundError, OSError, ModuleNotFoundError) as exc:
+        print(f"rheon: error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        if type(exc).__name__ == "PbxError":
+            print(f"rheon: error: {exc}", file=sys.stderr)
+            return 2
+        raise
 
 
 if __name__ == "__main__":

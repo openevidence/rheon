@@ -11,7 +11,6 @@ import time
 import numpy as np
 from scipy.special import expit
 from scipy.stats import spearmanr, pearsonr
-from sklearn.metrics import roc_auc_score, average_precision_score
 
 from rheon import Rheon
 
@@ -113,7 +112,8 @@ def run_scaling_benchmark(device: str = "auto", sizes=(10_000, 50_000, 200_000, 
     Z = np.column_stack([3.0 * s, y, 0.7 * np.sin(np.pi * s)]).astype(np.float32)
     Q, _ = np.linalg.qr(rng.standard_normal((D, 3)))
     X = (Z @ Q.T.astype(np.float32)) + rng.normal(0, 0.05, (N_max, D)).astype(np.float32)
-    X_new = X[:10_000] + rng.normal(0, 0.02, (10_000, D)).astype(np.float32)
+    n_q = min(10_000, N_max)
+    X_new = X[:n_q] + rng.normal(0, 0.02, (n_q, D)).astype(np.float32)
 
     out = {}
     for N_cur in sizes:
@@ -128,7 +128,7 @@ def run_scaling_benchmark(device: str = "auto", sizes=(10_000, 50_000, 200_000, 
         out[str(N_cur)] = {
             "fit_s": round(fit_s, 3),
             "transform_10k_ms": round(tr_ms, 2),
-            "n_landmarks": int(m.sub_["M"]),
+            "n_landmarks": int(m.summary()["n_landmarks"]),
             "spearman_t": round(float(spearmanr(s[:N_cur], m.pseudotime_)[0]), 4),
             "self_match_maxdiff": float(np.nanmax(np.abs(tr_self["pseudotime"] - m.pseudotime_[:500]))),
         }

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.20.2 - 2026-12-31
+
+### Hardening, packaging, and workflow fixes
+
+- **Compact source distribution (`7.92 MiB -> ~0.55 MiB`) and lighter installs:** Stopped bundling `docs/figures/*.png` in the PyPI source tarball (`MANIFEST.in`), removed the unused `scikit-learn` runtime dependency (`scipy.sparse.linalg.svds` replaces `TruncatedSVD` in `_pbx.py`), removed `scanpy` from the `[anndata]` extra via pure NumPy/SciPy auto-PCA, and added lazy module exports / lazy `ripser` loading (cutting `import rheon` to ~15 ms and `rheon --help` / `rheon --version` to ~65 ms).
+- **AnnData (`.h5ad`) `transform()` basis persistence & verification:** `embed_anndata()` now persists either the fitted auto-PCA projection (gene list, normalization flags, mean, components) or the representation basis fingerprint (`varm['PCs']` SHA-256 / `uns['basis_id']` / matrix digest) plus terminal fate names inside `model.save()` without pickling. `transform_anndata()` and `rheon transform` project raw-count query `.h5ad` files automatically, refuse unaligned query `obsm['X_pca']` bases instead of silently corrupting predictions, and emit a consistent output schema (`rheon_branch`, named `rheon_fate_probs` DataFrame, `uns['rheon']`).
+- **Raw integer UMI counts in `adata.X`:** `embed_anndata()` now detects raw integer UMI matrices stored directly in `adata.X` (when no explicit `counts_layer`, `layers['counts']`, `raw.X`, or `obs` total-count column is present) so depth-null certification runs automatically.
+- **Closed-loop & cycle-to-branch fate conditioning:** Pure closed loops (`n_cycles >= 1` with no non-loop endpoints, including multi-loop figure-8 manifolds) now report `n_terminals = 0` and `n_fates = 0`; loop-to-branch manifolds (`cycle_to_y_branch`) keep loop tracts as absorbing boundaries during the Markov committor solve before dropping loop columns and conditionally renormalizing off-loop terminal fates (`n_terminals = 2` with balanced branch assignments); multi-component pure cycles stay at `branch_labels_ = -1`. Fixed `benchmarks/run_benchmarks.py --scale-1m` (`m.summary()["n_landmarks"]`).
+- **CLI, validation, security & CI hardening:** Added `rheon --version`, clean exit-code-2 user error reporting with actionable install hints and zero raw tracebacks, strict `--out` extension validation (refusing `-` and `.gz` instead of writing `-.npz` / `*.gz.npz`), factored `Velocity` export in `transform --out *.npz`, guards for degenerate AnnData (`n_obs=1`, `n_vars=1`, all-zero `adata.X`), `driver_genes()` `gene_names` length checks, `root=all-True` validation, bounded `zlib`/`zstd` decompression caps on `.pbx` streams, multi-Python CI matrix, and clean-venv wheel smoke tests in `publish.yml`.
+
 ## v0.20.1 (2026-12-30)
 
 ### Fixed

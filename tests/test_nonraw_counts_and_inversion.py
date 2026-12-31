@@ -351,8 +351,14 @@ def test_anndata_declared_count_provenance_precedence():
         _, m6 = embed_anndata(ad6, embedding_key=None, device="cpu", random_state=0)
     assert m6.count_mode_ == "unrecoverable"
 
-    # 7. Undeclared adata.X (no layers['counts'], no raw, no obs total) is never silently sniffed
+    # 7a. Raw integer UMI counts directly in adata.X trigger depth-null certification
     ad7 = anndata.AnnData(X=C.copy())
     ad7.obsm["X_pca"] = X_pca
     _, m7 = embed_anndata(ad7, embedding_key=None, device="cpu", random_state=0)
-    assert m7.count_mode_ == "none" and ad7.uns["rheon"]["counts_source"] == "none"
+    assert m7.abstained_ is True and m7.count_mode_ == "raw_int" and ad7.uns["rheon"]["counts_source"] == "X"
+
+    # 7b. Undeclared non-raw (z-scored / logged) adata.X is never falsely treated as raw counts
+    ad8 = anndata.AnnData(X=X_z.copy())
+    ad8.obsm["X_pca"] = X_pca
+    _, m8 = embed_anndata(ad8, embedding_key=None, device="cpu", random_state=0)
+    assert m8.count_mode_ == "none" and ad8.uns["rheon"]["counts_source"] == "none"
